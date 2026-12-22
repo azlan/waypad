@@ -623,6 +623,125 @@ impl Document {
         self.anchor = None;
         self.finish_edit(caret_before, None, edits);
     }
+
+    // ---- line operations (familiar-editor style) ----
+
+    /// Duplicate the caret line below itself; the caret follows the copy.
+    pub fn duplicate_line(&mut self) {
+        let line = self.caret.line.min(self.buffer.line_count() - 1);
+        let col = self.caret.col;
+        let text = self.buffer.line(line).to_string();
+        let end = self.buffer.line_end(line);
+        self.set_caret(end, false);
+        self.insert(&format!("\n{text}"));
+        self.caret = Pos::new(line + 1, col.min(self.buffer.line_len(line + 1)));
+        self.mergeable = false;
+    }
+
+    /// Delete the caret line (or every line touched by the selection).
+    pub fn delete_lines(&mut self) {
+        let last = self.buffer.line_count() - 1;
+        let (start, end) = match self.selection_range() {
+            Some((lo, hi)) => {
+                // A selection ending at column 0 does not include that line.
+                let end_line = if hi.col == 0 && hi.line > lo.line {
+                    hi.line
+                } else {
+                    hi.line + 1
+                };
+                if end_line <= last {
+                    (Pos::new(lo.line, 0), Pos::new(end_line, 0))
+                } else if lo.line > 0 {
+                    (
+                        Pos::new(lo.line - 1, self.buffer.line_len(lo.line - 1)),
+                        self.buffer.doc_end(),
+                    )
+                } else {
+                    (Pos::new(0, 0), self.buffer.doc_end())
+                }
+            }
+            None => {
+                let line = self.caret.line.min(last);
+                if line < last {
+                    (Pos::new(line, 0), Pos::new(line + 1, 0))
+                } else if line > 0 {
+                    (
+                        Pos::new(line - 1, self.buffer.line_len(line - 1)),
+                        self.buffer.doc_end(),
+                    )
+                } else {
+                    (Pos::new(0, 0), self.buffer.doc_end())
+                }
+            }
+        };
+        self.replace_range(start, end, "");
+        let line = start.line.min(self.buffer.line_count() - 1);
+        self.caret = Pos::new(line, 0);
+        self.anchor = None;
+        self.mergeable = false;
+    }
+
+    /// Move the caret line up or down by one.
+    pub fn move_line(&mut self, up: bool) {
+        let line = self.caret.line.min(self.buffer.line_count() - 1);
+        let col = self.caret.col;
+        let target = if up {
+            line.checked_sub(1)
+        } else if line + 1 < self.buffer.line_count() {
+            Some(line + 1)
+        } else {
+            None
+        };
+        let Some(target) = target else { return };
+        let (a, b) = (line.min(target), line.max(target));
+        let a_text = self.buffer.line(a).to_string();
+        let b_text = self.buffer.line(b).to_string();
+        let lo = Pos::new(a, 0);
+        let hi = self.buffer.line_end(b);
+        self.replace_range(lo, hi, &format!("{b_text}\n{a_text}"));
+        self.caret = Pos::new(target, col.min(self.buffer.line_len(target)));
+        self.mergeable = false;
+    }
+
+    /// Upper-case / lower-case / invert-case the selection or the
+    /// current word.
+    pub fn transform_case(&mut self, mode: CaseMode) {
+        let (lo, hi) = match self.selection_range() {
+            Some(r) => r,
+            None => self.buffer.word_span(self.caret),
+        };
+        if lo == hi {
+            return;
+        }
+        let src = self.buffer.slice(lo, hi);
+        let out: String = match mode {
+            CaseMode::Upper => src.to_uppercase(),
+            CaseMode::Lower => src.to_lowercase(),
+            CaseMode::Swap => src
+                .chars()
+                .map(|c| {
+                    if c.is_lowercase() {
+                        c.to_uppercase().next().unwrap_or(c)
+                    } else if c.is_uppercase() {
+                        c.to_lowercase().next().unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        };
+        self.replace_range(lo, hi, &out);
+        self.anchor = Some(lo);
+        self.caret = advance(lo, &out);
+        self.mergeable = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseMode {
+    Upper,
+    Lower,
+    Swap,
 }
 
 /// Byte-aware helper re-exported for frontends doing their own rendering.
@@ -758,5 +877,79 @@ mod tests {
         d.undo();
         assert_eq!(d.text(), "abcdef");
         assert_eq!(d.selection_range(), Some((Pos::new(0, 1), Pos::new(0, 2))));
+    }
+
+    #[test]
+    fn duplicate_line_op() {
+        let mut d = doc("one\ntwo\nthree");
+        d.set_caret(Pos::new(1, 1), false);
+        d.duplicate_line();
+        assert_eq!(d.text(), "one\ntwo\ntwo\nthree");
+        assert_eq!(d.caret, Pos::new(2, 1));
+        d.undo();
+        assert_eq!(d.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn duplicate_last_line_without_newline() {
+        let mut d = doc("a\nb");
+        d.set_caret(Pos::new(1, 0), false);
+        d.duplicate_line();
+        assert_eq!(d.text(), "a\nb\nb");
+        assert_eq!(d.caret.line, 2);
+    }
+
+    #[test]
+    fn delete_line_op() {
+        let mut d = doc("one\ntwo\nthree");
+        d.set_caret(Pos::new(1, 2), false);
+        d.delete_lines();
+        assert_eq!(d.text(), "one\nthree");
+        assert_eq!(d.caret, Pos::new(1, 0));
+        d.delete_lines();
+        assert_eq!(d.text(), "one");
+        d.delete_lines();
+        assert_eq!(d.text(), "");
+        d.undo();
+        assert_eq!(d.text(), "one");
+    }
+
+    #[test]
+    fn delete_selected_lines() {
+        let mut d = doc("a\nb\nc\nd");
+        d.set_caret(Pos::new(1, 0), false);
+        d.set_caret(Pos::new(2, 5), true);
+        d.delete_lines();
+        assert_eq!(d.text(), "a\nd");
+    }
+
+    #[test]
+    fn move_line_op() {
+        let mut d = doc("a\nb\nc");
+        d.set_caret(Pos::new(1, 1), false);
+        d.move_line(true);
+        assert_eq!(d.text(), "b\na\nc");
+        assert_eq!(d.caret, Pos::new(0, 1));
+        d.move_line(false);
+        assert_eq!(d.text(), "a\nb\nc");
+        assert_eq!(d.caret, Pos::new(1, 1));
+        // No-op at the edges.
+        d.move_line(true);
+        d.move_line(true);
+        assert_eq!(d.text(), "b\na\nc");
+    }
+
+    #[test]
+    fn case_transforms() {
+        let mut d = doc("Hello World");
+        d.set_caret(Pos::new(0, 7), false);
+        d.transform_case(CaseMode::Upper);
+        assert_eq!(d.text(), "Hello WORLD");
+        assert_eq!(d.selected_text().unwrap(), "WORLD");
+        d.transform_case(CaseMode::Lower);
+        assert_eq!(d.text(), "Hello world");
+        d.transform_case(CaseMode::Swap);
+        // Swapping the selected lowercase word yields all caps.
+        assert_eq!(d.text(), "Hello WORLD");
     }
 }

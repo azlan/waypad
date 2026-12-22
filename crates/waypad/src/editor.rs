@@ -188,15 +188,61 @@ pub fn pos_at_point(
     Pos::new(line, col)
 }
 
+/// Vertical scrollbar geometry for an editor view: `(track, thumb)`.
+#[derive(Clone, Copy, Debug)]
+pub struct SbGeom {
+    pub track: Rect,
+    pub thumb: Rect,
+}
+
+/// Thumb rect inside `track` for a view of `view` px over `content`
+/// px at `scroll`. `None` when everything fits.
+pub fn thumb_rect(track: Rect, view: f64, content: f64, scroll: f64) -> Option<Rect> {
+    if content <= view + 0.5 {
+        return None;
+    }
+    let max = content - view;
+    let thumb_h = (track.h * view / content).clamp(24.0, track.h);
+    let t = (scroll / max).clamp(0.0, 1.0);
+    let y = track.y + (track.h - thumb_h) * t;
+    Some(Rect::new(track.x + 2.0, y, 6.0, thumb_h))
+}
+
+pub fn max_scroll(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> f64 {
+    let m = metrics(ui, doc, rect, style);
+    (doc.len_lines() as f64 * m.line_h - rect.h).max(0.0)
+}
+
+pub fn vscrollbar(
+    ui: &Ui,
+    doc: &Document,
+    rect: Rect,
+    scroll: f64,
+    style: &EditorStyle,
+) -> Option<SbGeom> {
+    let m = metrics(ui, doc, rect, style);
+    let content = doc.len_lines() as f64 * m.line_h;
+    let track = Rect::new(
+        rect.right() - 10.0,
+        rect.y + 2.0,
+        10.0,
+        (rect.h - 4.0).max(1.0),
+    );
+    let thumb = thumb_rect(track, rect.h, content, scroll)?;
+    Some(SbGeom { track, thumb })
+}
+
 fn rgba(c: crate::ui::Rgb, a: f64) -> (f64, f64, f64, f64) {
     (c.0, c.1, c.2, a)
 }
 
-/// Draw one editor view. `active` controls caret/current-line chrome.
+/// Draw one editor view. `active` controls caret/current-line chrome;
+/// `matches` are find-bar hits to tint (only for the active tab).
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
     doc: &Document,
+    matches: &[(Pos, Pos)],
     rect: Rect,
     scroll: f64,
     scroll_x: f64,
@@ -232,6 +278,35 @@ pub fn draw(
                 Rect::new(m.text_x, y, m.text_w, m.line_h),
                 rgba(pal.accent, 0.06),
             );
+        }
+        // Find-bar hits (amber wash under the selection).
+        for (mlo, mhi) in matches {
+            if line_i < mlo.line || line_i > mhi.line {
+                continue;
+            }
+            let start = if line_i == mlo.line {
+                display_col(line, mlo.col, m.tab_width)
+            } else {
+                0
+            };
+            let end = if line_i == mhi.line {
+                display_col(line, mhi.col, m.tab_width)
+            } else {
+                char_len(&expanded)
+            };
+            if end > start {
+                let x0 = m.text_x - scroll_x + x_of_display(ui, &expanded, start, m.font_size);
+                let x1 = m.text_x - scroll_x + x_of_display(ui, &expanded, end, m.font_size);
+                ui.fill_rgba(
+                    Rect::new(
+                        x0.max(m.text_x),
+                        y,
+                        (x1 - x0.max(m.text_x)).max(0.0),
+                        m.line_h,
+                    ),
+                    (0.95, 0.7, 0.1, 0.28),
+                );
+            }
         }
         if let Some((lo, hi)) = sel {
             if line_i >= lo.line && line_i <= hi.line {
@@ -295,6 +370,18 @@ pub fn draw(
         ui.fill(Rect::new(x, y + 1.0, 2.0, m.line_h - 2.0), pal.text);
     }
     let _ = ui.ctx.restore();
+    // Overlay scrollbar (drawn above the text clip).
+    if let Some(sb) = vscrollbar(ui, doc, rect, scroll, style) {
+        let hovered = ui.hovered(sb.track);
+        if hovered {
+            ui.fill_rrect_rgba(sb.track, 3.0, rgba(pal.border, 0.18));
+        }
+        ui.fill_rrect_rgba(
+            sb.thumb,
+            3.0,
+            rgba(pal.border_strong, if hovered { 0.95 } else { 0.55 }),
+        );
+    }
 }
 
 /// Effect of an editing key the app must perform (needs Wayland or
@@ -341,6 +428,22 @@ pub fn handle_key(
             }
             s if s == KEY_y => {
                 doc.redo();
+                EditEffect::Handled
+            }
+            s if s == KEY_d => {
+                doc.duplicate_line();
+                EditEffect::Handled
+            }
+            s if s == KEY_l => {
+                doc.delete_lines();
+                EditEffect::Handled
+            }
+            s if s == KEY_Up && shift => {
+                doc.move_line(true);
+                EditEffect::Handled
+            }
+            s if s == KEY_Down && shift => {
+                doc.move_line(false);
                 EditEffect::Handled
             }
             s if s == KEY_a => {
@@ -514,5 +617,25 @@ mod tests {
             4,
         );
         assert_eq!(d.text(), "ab  ");
+    }
+
+    #[test]
+    fn scrollbar_thumb_geometry() {
+        let track = Rect::new(100.0, 0.0, 10.0, 100.0);
+        // Everything fits: no thumb.
+        assert!(thumb_rect(track, 200.0, 100.0, 0.0).is_none());
+        // A quarter of the content is visible.
+        let t = thumb_rect(track, 100.0, 400.0, 0.0).unwrap();
+        assert_eq!(t.y, 0.0);
+        assert_eq!(t.h, 25.0);
+        // Fully scrolled: thumb at the bottom of the track.
+        let t = thumb_rect(track, 100.0, 400.0, 300.0).unwrap();
+        assert!((t.y - 75.0).abs() < 1e-9);
+        // Out-of-range scroll is clamped.
+        let t = thumb_rect(track, 100.0, 400.0, 9999.0).unwrap();
+        assert!((t.y - 75.0).abs() < 1e-9);
+        // Tiny content still gets a grabbable minimum thumb.
+        let t = thumb_rect(track, 100.0, 100_000.0, 0.0).unwrap();
+        assert_eq!(t.h, 24.0);
     }
 }

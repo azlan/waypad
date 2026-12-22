@@ -38,9 +38,9 @@ use xkbcommon::xkb::{
     STATE_MODS_LOCKED,
 };
 
-use app::{Dialog, FindState, Pane, SplitterHit};
+use app::{CtxMenu, Dialog, FindState, Pane, SplitterHit};
 use ui::UiState;
-use waypad_core::{Paths, Store};
+use waypad_core::{Paths, Pos, Store};
 
 // ---------------------------------------------------------------- SHM pool
 
@@ -161,6 +161,7 @@ pub struct App {
     // editor/app state shared with app.rs
     pub normal_size: (u32, u32),
     pub shift_down: bool,
+    pub ctrl_down: bool,
     pub press_double: bool,
     pub selecting: Option<(usize, usize)>,
     pub pending_ensure: bool,
@@ -170,6 +171,14 @@ pub struct App {
     pub session_lock: Option<File>,
     /// False when another instance owns the state (or --no-session).
     pub persist_enabled: bool,
+    /// Scrollbar drag: (pane, tab, grab offset inside the thumb).
+    pub sb_drag: Option<(usize, usize, f64)>,
+    /// Right-click menu over the editor.
+    pub ctx_menu: Option<CtxMenu>,
+    /// Find-bar hits of the active tab (cache key: tab id, doc
+    /// revision, query, match case, whole word).
+    pub find_matches: Vec<(Pos, Pos)>,
+    pub find_cache_key: Option<(String, u64, String, bool, bool)>,
 }
 
 // ---------------------------------------------------------------- timers
@@ -967,6 +976,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         STATE_MODS_DEPRESSED | STATE_MODS_LATCHED | STATE_MODS_LOCKED,
                     );
                     state.shift_down = kbd.shift_mask != 0 && m & kbd.shift_mask != 0;
+                    state.ctrl_down = kbd.ctrl_mask != 0 && m & kbd.ctrl_mask != 0;
                 }
             }
             wl_keyboard::Event::Key {
@@ -1133,6 +1143,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         state.ui.on_release(x, y);
                         state.left_down = false;
                         state.dragging_split = None;
+                        state.sb_drag = None;
                     }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {}
                     _ => {}
@@ -1140,14 +1151,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             }
             wl_pointer::Event::AxisDiscrete { axis, discrete } => {
                 if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) {
-                    state.ui.on_wheel(discrete as i64);
+                    if state.ctrl_down {
+                        // Ctrl+wheel zooms, like every text editor.
+                        let fs = (state.settings.font_size + f64::from(discrete.signum()))
+                            .clamp(8.0, 32.0);
+                        state.settings.font_size = fs;
+                        state.session_dirty = true;
+                    } else {
+                        state.ui.on_wheel(discrete as i64);
+                    }
                 } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
                     state.ui.on_wheel_x(discrete as i64);
                 }
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) && value.abs() >= 10.0 {
-                    state.ui.on_wheel(if value > 0.0 { 1 } else { -1 });
+                    if state.ctrl_down {
+                        let fs = (state.settings.font_size + if value > 0.0 { -1.0 } else { 1.0 })
+                            .clamp(8.0, 32.0);
+                        state.settings.font_size = fs;
+                        state.session_dirty = true;
+                    } else {
+                        state.ui.on_wheel(if value > 0.0 { 1 } else { -1 });
+                    }
                 } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
                     state.ui.wheel_x_acc += value / 10.0;
                     let steps = state.ui.wheel_x_acc.trunc() as i64;

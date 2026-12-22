@@ -11,6 +11,6 @@ pub mod persist;
 pub mod session;
 
 pub use buffer::{Pos, TextBuffer};
-pub use document::{Document, LineEnding, Movement};
+pub use document::{CaseMode, Document, LineEnding, Movement};
 pub use persist::{Paths, Store};
 pub use session::{EditorSettings, LayoutNode, PaneSession, Session, SplitDir, TabSession};

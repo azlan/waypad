@@ -116,6 +116,50 @@ pub enum Dialog {
     },
 }
 
+/// Floating right-click menu over the editor.
+pub struct CtxMenu {
+    pub x: f64,
+    pub y: f64,
+    pub items: Vec<CtxItem>,
+}
+
+pub enum CtxItem {
+    Sep,
+    Act {
+        label: &'static str,
+        action: Action,
+        enabled: bool,
+    },
+}
+
+impl CtxItem {
+    fn act(label: &'static str, action: Action, enabled: bool) -> Self {
+        CtxItem::Act {
+            label,
+            action,
+            enabled,
+        }
+    }
+}
+
+fn ctx_items(tab: &Tab) -> Vec<CtxItem> {
+    let has_sel = tab.doc.selection_range().is_some();
+    vec![
+        CtxItem::act("Undo", Action::Undo, tab.doc.can_undo()),
+        CtxItem::act("Redo", Action::Redo, tab.doc.can_redo()),
+        CtxItem::Sep,
+        CtxItem::act("Cut", Action::Cut, has_sel),
+        CtxItem::act("Copy", Action::Copy, has_sel),
+        CtxItem::act("Paste", Action::Paste, true),
+        CtxItem::act("Select All", Action::SelectAll, true),
+        CtxItem::Sep,
+        CtxItem::act("Duplicate Line", Action::DuplicateLine, true),
+        CtxItem::act("Delete Line", Action::DeleteLine, true),
+        CtxItem::Sep,
+        CtxItem::act("Find...", Action::Find, true),
+    ]
+}
+
 enum DialogAction {
     None,
     Close,
@@ -160,12 +204,20 @@ pub enum Action {
     ResetZoom,
     About,
     ActivateTab(usize, usize),
+    DuplicateLine,
+    DeleteLine,
+    MoveLineUp,
+    MoveLineDown,
+    UpperCase,
+    LowerCase,
 }
 
 struct FrameCtx<'a> {
     actions: &'a mut Vec<Action>,
     selecting: &'a mut Option<(usize, usize)>,
     pending_ensure: &'a mut bool,
+    sb_drag: &'a mut Option<(usize, usize, f64)>,
+    ctx_menu: &'a mut Option<CtxMenu>,
     press_double: bool,
     shift: bool,
     left_down: bool,
@@ -309,6 +361,7 @@ impl App {
             file_counter: 0,
             normal_size,
             shift_down: false,
+            ctrl_down: false,
             press_double: false,
             selecting: None,
             pending_ensure: false,
@@ -316,6 +369,10 @@ impl App {
             qh_stored: None,
             session_lock: lock,
             persist_enabled,
+            sb_drag: None,
+            ctx_menu: None,
+            find_matches: Vec::new(),
+            find_cache_key: None,
         };
         app.active_pane = app.active_pane.min(app.panes.len() - 1);
         if restore {
@@ -702,6 +759,10 @@ impl App {
         use xkbcommon::xkb::keysyms::*;
         // Escape closes transient UI first.
         if sym == KEY_Escape {
+            if self.ctx_menu.is_some() {
+                self.ctx_menu = None;
+                return;
+            }
             if self.ui.open_menu.is_some() {
                 self.ui.open_menu = None;
                 self.ui.open_submenu = None;
@@ -994,6 +1055,46 @@ impl App {
                     self.session_dirty = true;
                 }
             }
+            Action::DuplicateLine => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.duplicate_line();
+                }
+                self.pending_ensure = true;
+                self.backup_due = true;
+            }
+            Action::DeleteLine => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.delete_lines();
+                }
+                self.pending_ensure = true;
+                self.backup_due = true;
+            }
+            Action::MoveLineUp => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.move_line(true);
+                }
+                self.pending_ensure = true;
+                self.backup_due = true;
+            }
+            Action::MoveLineDown => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.move_line(false);
+                }
+                self.pending_ensure = true;
+                self.backup_due = true;
+            }
+            Action::UpperCase => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.transform_case(waypad_core::CaseMode::Upper);
+                }
+                self.backup_due = true;
+            }
+            Action::LowerCase => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.transform_case(waypad_core::CaseMode::Lower);
+                }
+                self.backup_due = true;
+            }
         }
         self.dirty = true;
     }
@@ -1194,6 +1295,7 @@ impl App {
     // ---- drawing ----
 
     pub fn draw_frame(&mut self, ctx: &cairo::Context, w: f64, h: f64) {
+        self.refresh_find_matches();
         let menus = self.build_menus();
         let style = EditorStyle {
             font_size: self.settings.font_size,
@@ -1257,15 +1359,19 @@ impl App {
             let press_double = std::mem::take(&mut self.press_double);
             let mut selecting = self.selecting;
             let mut pending = self.pending_ensure;
+            let mut sb_drag = self.sb_drag;
             let active_pane = self.active_pane;
             let blink = self.blink_visible;
             let shift = self.shift_down;
             let left_down = self.left_down;
+            let find_matches = &self.find_matches;
             {
                 let mut fcx = FrameCtx {
                     actions: &mut actions,
                     selecting: &mut selecting,
                     pending_ensure: &mut pending,
+                    sb_drag: &mut sb_drag,
+                    ctx_menu: &mut self.ctx_menu,
                     press_double,
                     shift,
                     left_down,
@@ -1274,11 +1380,12 @@ impl App {
                     modal,
                 };
                 for (pi, pane) in self.panes.iter_mut().enumerate() {
-                    draw_pane(&mut ui, pane, pi, &style, &mut fcx);
+                    draw_pane(&mut ui, pane, pi, &style, find_matches, &mut fcx);
                 }
             }
             self.selecting = selecting;
             self.pending_ensure = pending;
+            self.sb_drag = sb_drag;
             if ui.st.release.is_some() {
                 self.selecting = None;
             }
@@ -1358,6 +1465,13 @@ impl App {
                         ui.st.open_submenu = None;
                     }
                 }
+            }
+
+            // ---- context menu ----
+            {
+                let mut ctx = self.ctx_menu.take();
+                draw_ctx_menu(&mut ui, &mut ctx, &mut actions, w, h);
+                self.ctx_menu = ctx;
             }
 
             // ---- dialog ----
@@ -1459,6 +1573,14 @@ impl App {
                     MenuItem::action("Paste", "Ctrl+V"),
                     MenuItem::action("Select All", "Ctrl+A"),
                     MenuItem::sep(),
+                    MenuItem::action("Duplicate Line", "Ctrl+D"),
+                    MenuItem::action("Delete Line", "Ctrl+L"),
+                    MenuItem::action("Move Line Up", "Ctrl+Shift+Up"),
+                    MenuItem::action("Move Line Down", "Ctrl+Shift+Down"),
+                    MenuItem::sep(),
+                    MenuItem::action("Uppercase", ""),
+                    MenuItem::action("Lowercase", ""),
+                    MenuItem::sep(),
                     MenuItem::action("Find...", "Ctrl+F"),
                     MenuItem::action("Replace...", "Ctrl+H"),
                     MenuItem::action("Go to Line...", "Ctrl+G"),
@@ -1546,6 +1668,93 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
 
 // ---------------------------------------------------------------- find
 
+/// Recompute the active tab's find hits when anything relevant changed.
+impl App {
+    fn refresh_find_matches(&mut self) {
+        let Some(tab) = self
+            .panes
+            .get(self.active_pane)
+            .and_then(|p| p.tabs.get(p.active))
+        else {
+            self.find_matches.clear();
+            self.find_cache_key = None;
+            return;
+        };
+        if !self.find.open || self.find.query.is_empty() {
+            self.find_matches.clear();
+            self.find_cache_key = None;
+            return;
+        }
+        let key = (
+            tab.doc.id.clone(),
+            tab.doc.revision,
+            self.find.query.clone(),
+            self.find.match_case,
+            self.find.whole_word,
+        );
+        if self.find_cache_key.as_ref() != Some(&key) {
+            self.find_matches = collect_matches(
+                &tab.doc,
+                &self.find.query,
+                self.find.match_case,
+                self.find.whole_word,
+            );
+            self.find_cache_key = Some(key);
+        }
+    }
+}
+
+/// All hits of `query` in `doc` (capped - this feeds highlighting only).
+fn collect_matches(
+    doc: &Document,
+    query: &str,
+    match_case: bool,
+    whole_word: bool,
+) -> Vec<(Pos, Pos)> {
+    const CAP: usize = 2000;
+    let mut out = Vec::new();
+    let qlen = char_len(query);
+    if qlen == 0 {
+        return out;
+    }
+    for line in 0..doc.len_lines() {
+        let text = doc.buffer.line(line);
+        let llen = char_len(text);
+        if llen < qlen {
+            continue;
+        }
+        for col in 0..=(llen - qlen) {
+            if match_at(text, col, query, match_case)
+                && word_boundary_ok(text, col, qlen, whole_word)
+            {
+                out.push((Pos::new(line, col), Pos::new(line, col + qlen)));
+                if out.len() >= CAP {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn word_boundary_ok(text: &str, col: usize, qlen: usize, whole_word: bool) -> bool {
+    if !whole_word {
+        return true;
+    }
+    let before = if col == 0 {
+        None
+    } else {
+        text.chars().nth(col - 1)
+    };
+    let after = text.chars().nth(col + qlen);
+    !before
+        .map(waypad_core::buffer::is_word_char)
+        .unwrap_or(false)
+        && !after
+            .map(waypad_core::buffer::is_word_char)
+            .unwrap_or(false)
+}
+
 fn find_in_doc(
     doc: &Document,
     query: &str,
@@ -1570,22 +1779,8 @@ fn find_in_doc(
             if !match_at(text, col, query, match_case) {
                 continue;
             }
-            if whole_word {
-                let before = if col == 0 {
-                    None
-                } else {
-                    text.chars().nth(col - 1)
-                };
-                let after = text.chars().nth(col + qlen);
-                if before
-                    .map(waypad_core::buffer::is_word_char)
-                    .unwrap_or(false)
-                    || after
-                        .map(waypad_core::buffer::is_word_char)
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
+            if !word_boundary_ok(text, col, qlen, whole_word) {
+                continue;
             }
             let lo = Pos::new(line, col);
             let hi = Pos::new(line, col + qlen);
@@ -1729,6 +1924,7 @@ fn draw_pane(
     pane: &mut Pane,
     pane_idx: usize,
     style: &EditorStyle,
+    find_matches: &[(Pos, Pos)],
     fcx: &mut FrameCtx,
 ) {
     let strip = pane.strip_rect;
@@ -1864,6 +2060,45 @@ fn draw_pane(
             );
             *fcx.pending_ensure = false;
         }
+        // Scrollbar: claims the press before the text underneath.
+        if !fcx.modal {
+            if let Some(g) = editor::vscrollbar(ui, &tab.doc, editor_rect, tab.scroll, style) {
+                if let Some((px, py)) = ui.st.press {
+                    if g.track.contains(px, py) && !ui.st.press_claimed {
+                        ui.st.press_claimed = true;
+                        if g.thumb.contains(px, py) {
+                            *fcx.sb_drag = Some((pane_idx, i, py - g.thumb.y));
+                        } else if py < g.thumb.y {
+                            tab.scroll -= editor_rect.h;
+                        } else {
+                            tab.scroll += editor_rect.h;
+                        }
+                        editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+                    }
+                }
+                if fcx.left_down {
+                    if let Some((sp, st, grab)) = *fcx.sb_drag {
+                        if sp == pane_idx && st == i {
+                            let (_, py) = ui.st.pointer;
+                            let span = (g.track.h - g.thumb.h).max(1.0);
+                            let t = ((py - g.track.y - grab) / span).clamp(0.0, 1.0);
+                            let max = editor::max_scroll(ui, &tab.doc, editor_rect, style);
+                            tab.scroll = t * max;
+                        }
+                    }
+                }
+            }
+        }
+        // Right-click opens the editor context menu.
+        if let Some((px, py)) = ui.st.right_press {
+            if editor_rect.contains(px, py) && !fcx.modal {
+                *fcx.ctx_menu = Some(CtxMenu {
+                    x: px,
+                    y: py,
+                    items: ctx_items(tab),
+                });
+            }
+        }
         // Click / drag selection.
         if !fcx.modal {
             let mut press: Option<(f64, f64)> = None;
@@ -1936,6 +2171,7 @@ fn draw_pane(
         editor::draw(
             ui,
             &tab.doc,
+            if is_focused_pane { find_matches } else { &[] },
             editor_rect,
             tab.scroll,
             tab.scroll_x,
@@ -2024,8 +2260,85 @@ fn draw_find_bar(ui: &mut Ui, find: &mut FindState, r: Rect, actions: &mut Vec<A
     }
 }
 
-// ---------------------------------------------------------------- status bar
+// ---------------------------------------------------------------- context menu
 
+fn draw_ctx_menu(
+    ui: &mut Ui,
+    menu: &mut Option<CtxMenu>,
+    actions: &mut Vec<Action>,
+    w: f64,
+    h: f64,
+) {
+    let Some(m) = menu.as_mut() else { return };
+    let item_h = 24.0;
+    let width = 220.0;
+    let height: f64 = m
+        .items
+        .iter()
+        .map(|i| match i {
+            CtxItem::Sep => 9.0,
+            _ => item_h,
+        })
+        .sum::<f64>()
+        + 8.0;
+    let x = m.x.min(w - width - 4.0).max(4.0);
+    let y = m.y.min(h - height - 4.0).max(4.0);
+    let r = Rect::new(x, y, width, height);
+    ui.block_press(r);
+    ui.panel_shadow(r, 6.0);
+    ui.fill_rrect(r, 6.0, ui.st.palette.surface);
+    ui.stroke_rrect(r, 6.0, ui.st.palette.border, 1.0);
+    let mut iy = r.y + 4.0;
+    let mut chosen: Option<Action> = None;
+    for (idx, item) in m.items.iter().enumerate() {
+        match item {
+            CtxItem::Sep => iy += 9.0,
+            CtxItem::Act {
+                label,
+                action,
+                enabled,
+            } => {
+                let ir = Rect::new(r.x + 4.0, iy, r.w - 8.0, item_h - 2.0);
+                let hov = *enabled && ui.hovered(ir);
+                if hov {
+                    ui.fill_rrect(ir, 4.0, ui.st.palette.sel_bg);
+                }
+                let fg = if !*enabled {
+                    ui.st.palette.text_dim
+                } else if hov {
+                    ui.st.palette.on_accent
+                } else {
+                    ui.st.palette.text
+                };
+                ui.text(
+                    ir.x + 10.0,
+                    ui.line_top(ir, 13.0),
+                    label,
+                    FontKind::Sans,
+                    13.0,
+                    fg,
+                );
+                if *enabled && ui.pressed(&format!("ctx-{idx}"), ir) {
+                    chosen = Some(action.clone());
+                }
+                iy += item_h;
+            }
+        }
+    }
+    if let Some(a) = chosen {
+        actions.push(a);
+        *menu = None;
+        return;
+    }
+    // A press anywhere else closes it (the click also does its own job).
+    if let Some((px, py)) = ui.st.press {
+        if !r.contains(px, py) {
+            *menu = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- status bar
 fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     ui.fill(r, ui.st.palette.panel);
     ui.hline(r.x, r.right(), r.y + 0.5, ui.st.palette.border);
@@ -2091,6 +2404,12 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Copy") => Action::Copy,
         ("Edit", "Paste") => Action::Paste,
         ("Edit", "Select All") => Action::SelectAll,
+        ("Edit", "Duplicate Line") => Action::DuplicateLine,
+        ("Edit", "Delete Line") => Action::DeleteLine,
+        ("Edit", "Move Line Up") => Action::MoveLineUp,
+        ("Edit", "Move Line Down") => Action::MoveLineDown,
+        ("Edit", "Uppercase") => Action::UpperCase,
+        ("Edit", "Lowercase") => Action::LowerCase,
         ("Edit", "Find...") => Action::Find,
         ("Edit", "Replace...") => Action::Replace,
         ("Edit", "Go to Line...") => Action::Goto,
@@ -2390,6 +2709,52 @@ mod tests {
         let path = std::env::temp_dir().join("waypad-draw-rich.png");
         let mut f = std::fs::File::create(&path).unwrap();
         surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
+    fn screenshot_scene() {
+        let store = temp_store("shot");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            let mut src = String::from("// waypad - a fast, small text editor for Wayland\n");
+            src.push_str("fn main() {\n");
+            for i in 0..70 {
+                src.push_str(&format!(
+                    "    let value_{i} = compute({i}); // waypad helper {i}\n"
+                ));
+            }
+            src.push_str("}\n");
+            doc.insert(&src);
+            doc.set_caret(Pos::new(8, 4), false);
+            doc.move_caret(waypad_core::Movement::End, true, 10);
+        }
+        app.split_pane(SplitDir::Row);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("// second pane\nlet x = 42;\nlet y = x * 2;\n");
+        app.find.open = true;
+        app.find.replace = true;
+        app.find.query = "waypad".into();
+        app.find.replacement = "WAYPAD".into();
+        app.settings.dark_theme = true;
+        // Highlight the pane that contains the matches.
+        app.active_pane = 0;
+        app.ctx_menu = Some(CtxMenu {
+            x: 320.0,
+            y: 180.0,
+            items: ctx_items(&app.panes[0].tabs[0]),
+        });
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1100, 760).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 1100.0, 760.0);
+        }
+        let path = std::env::temp_dir().join("waypad-screenshot.png");
+        let mut f = std::fs::File::create(&path).unwrap();
+        surf.write_to_png(&mut f).unwrap();
+        // The find highlights must be in the cache after the draw.
+        assert!(!app.find_matches.is_empty(), "expected find highlights");
     }
 
     #[test]
