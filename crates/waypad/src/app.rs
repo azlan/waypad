@@ -213,6 +213,7 @@ pub enum Action {
     MoveLineDown,
     UpperCase,
     LowerCase,
+    SetEncoding(waypad_core::Encoding),
 }
 
 struct FrameCtx<'a> {
@@ -1099,6 +1100,13 @@ impl App {
                 }
                 self.backup_due = true;
             }
+            Action::SetEncoding(enc) => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.set_encoding(enc);
+                }
+                self.backup_due = true;
+                self.session_dirty = true;
+            }
         }
         self.dirty = true;
     }
@@ -1227,6 +1235,7 @@ impl App {
                             scroll: t.scroll,
                             scroll_x: t.scroll_x,
                             line_ending: le_str(t.doc.line_ending).to_string(),
+                            encoding: t.doc.encoding.key().to_string(),
                             bom: t.doc.bom,
                         })
                         .collect(),
@@ -1614,6 +1623,21 @@ impl App {
                 ],
             },
             MenuDef {
+                label: "Encoding",
+                items: {
+                    let cur = self.active_doc().map(|d| d.encoding).unwrap_or_default();
+                    [
+                        waypad_core::Encoding::Utf8,
+                        waypad_core::Encoding::Utf16Le,
+                        waypad_core::Encoding::Utf16Be,
+                        waypad_core::Encoding::Latin1,
+                    ]
+                    .into_iter()
+                    .map(|e| MenuItem::radio(e.label(), cur == e))
+                    .collect()
+                },
+            },
+            MenuDef {
                 label: "Help",
                 items: vec![MenuItem::action("About waypad", "")],
             },
@@ -1653,6 +1677,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         }
     });
     doc.line_ending = parse_le(&ts.line_ending);
+    doc.encoding = waypad_core::Encoding::from_key(&ts.encoding);
     doc.bom = ts.bom;
     doc.untitled_title = ts.title.clone();
     doc.caret = doc.buffer.clamp(Pos::new(ts.caret.0, ts.caret.1));
@@ -2372,7 +2397,7 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
         parts.push(format!("Sel {chars}"));
     }
     parts.push(format!("{} lines", doc.len_lines()));
-    parts.push("UTF-8".to_string());
+    parts.push(doc.encoding.label().to_string());
     parts.push(doc.line_ending.label().to_string());
     let lang = crate::syntax::detect(doc.path.as_deref());
     if lang != crate::syntax::Lang::Plain {
@@ -2440,6 +2465,10 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Tabs", "Next Tab") => Action::NextTab,
         ("Tabs", "Previous Tab") => Action::PrevTab,
         ("Tabs", "Move to Other View") => Action::MoveTabOther,
+        ("Encoding", "UTF-8") => Action::SetEncoding(waypad_core::Encoding::Utf8),
+        ("Encoding", "UTF-16 LE") => Action::SetEncoding(waypad_core::Encoding::Utf16Le),
+        ("Encoding", "UTF-16 BE") => Action::SetEncoding(waypad_core::Encoding::Utf16Be),
+        ("Encoding", "ISO-8859-1") => Action::SetEncoding(waypad_core::Encoding::Latin1),
         ("Help", "About waypad") => Action::About,
         _ => return None,
     })

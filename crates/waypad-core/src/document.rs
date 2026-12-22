@@ -12,6 +12,137 @@ use std::path::{Path, PathBuf};
 use crate::buffer::{byte_of, char_len, Pos, TextBuffer};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    Latin1,
+}
+
+impl Encoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Latin1 => "ISO-8859-1",
+        }
+    }
+
+    /// Stable key for the session file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "utf-8",
+            Encoding::Utf16Le => "utf-16le",
+            Encoding::Utf16Be => "utf-16be",
+            Encoding::Latin1 => "latin1",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Encoding {
+        match s {
+            "utf-16le" => Encoding::Utf16Le,
+            "utf-16be" => Encoding::Utf16Be,
+            "latin1" => Encoding::Latin1,
+            _ => Encoding::Utf8,
+        }
+    }
+
+    /// Detect the encoding of raw file bytes. Returns the encoding
+    /// and whether a BOM was present.
+    pub fn detect(bytes: &[u8]) -> (Encoding, bool) {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return (Encoding::Utf8, true);
+        }
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            return (Encoding::Utf16Le, true);
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            return (Encoding::Utf16Be, true);
+        }
+        // BOM-less UTF-16 often shows NUL bytes on one byte parity.
+        // Checked before UTF-8 validity: "h\0i\0" is technically valid
+        // UTF-8 but almost certainly UTF-16. The 1/3 threshold keeps
+        // ordinary text with the odd NUL byte from matching.
+        if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+            let zeros_even = bytes.iter().step_by(2).filter(|b| **b == 0).count();
+            let zeros_odd = bytes[1..].iter().step_by(2).filter(|b| **b == 0).count();
+            let half = bytes.len() / 2;
+            if zeros_odd * 3 >= half {
+                return (Encoding::Utf16Le, false);
+            }
+            if zeros_even * 3 >= half {
+                return (Encoding::Utf16Be, false);
+            }
+        }
+        if std::str::from_utf8(bytes).is_ok() {
+            return (Encoding::Utf8, false);
+        }
+        (Encoding::Latin1, false)
+    }
+
+    /// Decode file bytes to text (BOM stripped).
+    pub fn decode(self, bytes: &[u8]) -> String {
+        match self {
+            Encoding::Utf8 => {
+                let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+                String::from_utf8_lossy(b).into_owned()
+            }
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                let b = bytes
+                    .strip_prefix(&[0xFF, 0xFE])
+                    .or_else(|| bytes.strip_prefix(&[0xFE, 0xFF]))
+                    .unwrap_or(bytes);
+                let units: Vec<u16> = b
+                    .chunks_exact(2)
+                    .map(|c| match self {
+                        Encoding::Utf16Le => u16::from_le_bytes([c[0], c[1]]),
+                        _ => u16::from_be_bytes([c[0], c[1]]),
+                    })
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+            Encoding::Latin1 => bytes.iter().map(|b| *b as char).collect(),
+        }
+    }
+
+    /// Encode text for saving. `bom` is honoured where meaningful.
+    pub fn encode(self, text: &str, bom: bool) -> Vec<u8> {
+        match self {
+            Encoding::Utf8 => {
+                let mut out = Vec::with_capacity(text.len() + 3);
+                if bom {
+                    out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                }
+                out.extend_from_slice(text.as_bytes());
+                out
+            }
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                let mut out = Vec::with_capacity(text.len() * 2 + 2);
+                if bom {
+                    match self {
+                        Encoding::Utf16Le => out.extend_from_slice(&[0xFF, 0xFE]),
+                        _ => out.extend_from_slice(&[0xFE, 0xFF]),
+                    }
+                }
+                for u in text.encode_utf16() {
+                    match self {
+                        Encoding::Utf16Le => out.extend_from_slice(&u.to_le_bytes()),
+                        _ => out.extend_from_slice(&u.to_be_bytes()),
+                    }
+                }
+                out
+            }
+            Encoding::Latin1 => text
+                .chars()
+                .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LineEnding {
     #[default]
     Lf,
@@ -124,6 +255,7 @@ pub struct Document {
     pub caret: Pos,
     pub anchor: Option<Pos>,
     pub line_ending: LineEnding,
+    pub encoding: Encoding,
     pub bom: bool,
     /// Shown in the tab for untitled buffers.
     pub untitled_title: String,
@@ -147,6 +279,7 @@ impl Document {
             caret: Pos::default(),
             anchor: None,
             line_ending: LineEnding::Lf,
+            encoding: Encoding::Utf8,
             bom: false,
             untitled_title: title.into(),
             revision: 0,
@@ -168,13 +301,14 @@ impl Document {
 
     pub fn open(id: impl Into<String>, path: &Path) -> io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let text = String::from_utf8_lossy(if bom { &bytes[3..] } else { &bytes }).into_owned();
+        let (encoding, bom) = Encoding::detect(&bytes);
+        let text = encoding.decode(&bytes);
         let le = LineEnding::detect(&text);
         let mut doc = Self::new_untitled(id, "new");
         doc.buffer = TextBuffer::from_text(&le.normalize(&text));
         doc.path = Some(path.to_path_buf());
         doc.line_ending = le;
+        doc.encoding = encoding;
         doc.bom = bom;
         Ok(doc)
     }
@@ -210,11 +344,9 @@ impl Document {
                 "buffer has no file name",
             ));
         };
-        let mut bytes = Vec::new();
-        if self.bom {
-            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-        }
-        bytes.extend_from_slice(self.text_with_line_ending().as_bytes());
+        let bytes = self
+            .encoding
+            .encode(&self.text_with_line_ending(), self.bom);
         std::fs::write(&path, bytes)?;
         self.dirty = false;
         Ok(())
@@ -223,6 +355,22 @@ impl Document {
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
         self.path = Some(path.to_path_buf());
         self.save()
+    }
+
+    /// Re-encode the document (the text stays the same; bytes on disk
+    /// change on the next save). UTF-16 gets a BOM, Latin-1 none.
+    pub fn set_encoding(&mut self, enc: Encoding) {
+        if self.encoding == enc {
+            return;
+        }
+        self.encoding = enc;
+        self.bom = match enc {
+            Encoding::Utf16Le | Encoding::Utf16Be => true,
+            Encoding::Utf8 => self.bom,
+            Encoding::Latin1 => false,
+        };
+        self.dirty = true;
+        self.revision += 1;
     }
 
     // ---- selection ----
@@ -937,6 +1085,61 @@ mod tests {
         d.move_line(true);
         d.move_line(true);
         assert_eq!(d.text(), "b\na\nc");
+    }
+
+    #[test]
+    fn encoding_detection() {
+        assert_eq!(Encoding::detect(b"hello"), (Encoding::Utf8, false));
+        assert_eq!(
+            Encoding::detect(&[0xEF, 0xBB, 0xBF, b'h']),
+            (Encoding::Utf8, true)
+        );
+        assert_eq!(
+            Encoding::detect(&[0xFF, 0xFE, b'h', 0]),
+            (Encoding::Utf16Le, true)
+        );
+        assert_eq!(
+            Encoding::detect(&[0xFE, 0xFF, 0, b'h']),
+            (Encoding::Utf16Be, true)
+        );
+        // BOM-less UTF-16 LE ("hi" = 68 00 69 00).
+        assert_eq!(
+            Encoding::detect(&[b'h', 0, b'i', 0]),
+            (Encoding::Utf16Le, false)
+        );
+        // Invalid UTF-8 falls back to Latin-1.
+        assert_eq!(Encoding::detect(&[0xE9]), (Encoding::Latin1, false));
+    }
+
+    #[test]
+    fn encoding_roundtrips() {
+        let text = "héllo → wörld\n";
+        for enc in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+            let bytes = enc.encode(text, true);
+            assert_eq!(enc.decode(&bytes), text, "{enc:?}");
+        }
+        let latin = Encoding::Latin1.encode("héllo", false);
+        assert_eq!(latin, vec![b'h', 0xE9, b'l', b'l', b'o']);
+        assert_eq!(Encoding::Latin1.decode(&latin), "héllo");
+        // Non-Latin-1 chars degrade to '?'.
+        assert_eq!(Encoding::Latin1.encode("→", false), vec![b'?']);
+    }
+
+    #[test]
+    fn document_saves_utf16() {
+        let dir = std::env::temp_dir().join(format!("waypad-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("u16.txt");
+        let mut d = doc("abc");
+        d.set_encoding(Encoding::Utf16Le);
+        d.path = Some(path.clone());
+        d.save().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let d2 = Document::open("x", &path).unwrap();
+        assert_eq!(d2.text(), "abc");
+        assert_eq!(d2.encoding, Encoding::Utf16Le);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

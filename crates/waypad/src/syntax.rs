@@ -204,79 +204,284 @@ struct Spec {
 }
 
 const C_KW: &[&str] = &[
-    "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
-    "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
-    "register", "return", "short", "signed", "sizeof", "static", "struct", "switch",
-    "typedef", "union", "unsigned", "void", "volatile", "while", "NULL", "true", "false",
-    "bool", "include", "define", "ifdef", "ifndef", "endif", "pragma",
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
+    "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "return",
+    "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned",
+    "void", "volatile", "while", "NULL", "true", "false", "bool", "include", "define", "ifdef",
+    "ifndef", "endif", "pragma",
 ];
 
 const RUST_KW: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
-    "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
-    "trait", "true", "type", "unsafe", "use", "where", "while", "union", "i8", "i16",
-    "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32",
-    "f64", "bool", "char", "str", "String", "Vec", "Option", "Result", "Some", "None",
-    "Ok", "Err",
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "union", "i8", "i16", "i32", "i64", "i128", "isize", "u8",
+    "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str", "String", "Vec",
+    "Option", "Result", "Some", "None", "Ok", "Err",
 ];
 
 const PY_KW: &[&str] = &[
-    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
-    "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return",
-    "True", "try", "while", "with", "yield", "match", "case",
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while",
+    "with", "yield", "match", "case",
 ];
 
 const JS_KW: &[&str] = &[
-    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
-    "default", "delete", "do", "else", "export", "extends", "false", "finally", "for",
-    "function", "if", "import", "in", "instanceof", "let", "new", "null", "of", "return",
-    "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined",
-    "var", "void", "while", "with", "yield", "interface", "type", "enum", "implements",
-    "private", "public", "protected", "readonly",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "of",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "interface",
+    "type",
+    "enum",
+    "implements",
+    "private",
+    "public",
+    "protected",
+    "readonly",
 ];
 
 const SHELL_KW: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
-    "esac", "in", "function", "return", "local", "export", "readonly", "shift", "source",
-    "echo", "cd", "exit", "set", "unset", "trap", "wait", "exec",
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+    "in", "function", "return", "local", "export", "readonly", "shift", "source", "echo", "cd",
+    "exit", "set", "unset", "trap", "wait", "exec",
 ];
 
 const TOML_KW: &[&str] = &["true", "false", "inf", "nan"];
 
 const GO_KW: &[&str] = &[
-    "break", "case", "chan", "const", "continue", "default", "defer", "else",
-    "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map",
-    "package", "range", "return", "select", "struct", "switch", "type", "var", "nil",
-    "true", "false", "int", "int64", "uint", "string", "bool", "byte", "rune",
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+    "nil",
+    "true",
+    "false",
+    "int",
+    "int64",
+    "uint",
+    "string",
+    "bool",
+    "byte",
+    "rune",
 ];
 
 const JAVA_KW: &[&str] = &[
-    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
-    "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
-    "finally", "float", "for", "if", "implements", "import", "instanceof", "int",
-    "interface", "long", "new", "package", "private", "protected", "public", "return",
-    "short", "static", "super", "switch", "synchronized", "this", "throw", "throws",
-    "try", "void", "volatile", "while", "true", "false", "null", "var", "record",
-    "fun", "val",
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+    "var",
+    "record",
+    "fun",
+    "val",
 ];
 
 const SQL_KW: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
-    "CREATE", "TABLE", "DROP", "ALTER", "ADD", "INDEX", "JOIN", "LEFT", "RIGHT", "INNER",
-    "OUTER", "ON", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "AS", "AND", "OR",
-    "NOT", "NULL", "IS", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END",
-    "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DISTINCT", "UNION", "ALL", "EXISTS",
-    "select", "from", "where", "insert", "into", "values", "update", "set", "delete",
-    "create", "table", "join", "on", "group", "by", "order", "limit", "as", "and", "or",
-    "not", "null",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "CREATE",
+    "TABLE",
+    "DROP",
+    "ALTER",
+    "ADD",
+    "INDEX",
+    "JOIN",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "OUTER",
+    "ON",
+    "GROUP",
+    "BY",
+    "ORDER",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "AS",
+    "AND",
+    "OR",
+    "NOT",
+    "NULL",
+    "IS",
+    "IN",
+    "LIKE",
+    "BETWEEN",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "PRIMARY",
+    "KEY",
+    "FOREIGN",
+    "REFERENCES",
+    "DISTINCT",
+    "UNION",
+    "ALL",
+    "EXISTS",
+    "select",
+    "from",
+    "where",
+    "insert",
+    "into",
+    "values",
+    "update",
+    "set",
+    "delete",
+    "create",
+    "table",
+    "join",
+    "on",
+    "group",
+    "by",
+    "order",
+    "limit",
+    "as",
+    "and",
+    "or",
+    "not",
+    "null",
 ];
 
 const CSS_KW: &[&str] = &[
-    "important", "media", "import", "supports", "keyframes", "from", "to", "px", "em",
-    "rem", "vh", "vw", "auto", "none", "block", "flex", "grid", "inline", "absolute",
-    "relative", "fixed", "sticky", "inherit", "initial", "unset",
+    "important",
+    "media",
+    "import",
+    "supports",
+    "keyframes",
+    "from",
+    "to",
+    "px",
+    "em",
+    "rem",
+    "vh",
+    "vw",
+    "auto",
+    "none",
+    "block",
+    "flex",
+    "grid",
+    "inline",
+    "absolute",
+    "relative",
+    "fixed",
+    "sticky",
+    "inherit",
+    "initial",
+    "unset",
 ];
 
 const YAML_KW: &[&str] = &["true", "false", "null", "yes", "no", "on", "off"];
@@ -299,15 +504,43 @@ fn spec(lang: Lang) -> Option<&'static Spec> {
         Lang::C => spec!(&["//"], Some(("/*", "*/")), &['"'], C_KW, true, false),
         Lang::Cpp => spec!(&["//"], Some(("/*", "*/")), &['"'], C_KW, true, false),
         Lang::Python => spec!(&["#"], None, &['"', '\''], PY_KW, false, true),
-        Lang::JavaScript => spec!(&["//"], Some(("/*", "*/")), &['"', '\'', '`'], JS_KW, false, false),
-        Lang::TypeScript => spec!(&["//"], Some(("/*", "*/")), &['"', '\'', '`'], JS_KW, false, false),
+        Lang::JavaScript => spec!(
+            &["//"],
+            Some(("/*", "*/")),
+            &['"', '\'', '`'],
+            JS_KW,
+            false,
+            false
+        ),
+        Lang::TypeScript => spec!(
+            &["//"],
+            Some(("/*", "*/")),
+            &['"', '\'', '`'],
+            JS_KW,
+            false,
+            false
+        ),
         Lang::Json => spec!(&[], None, &['"'], &["true", "false", "null"], false, false),
         Lang::Shell => spec!(&["#"], None, &['"', '\''], SHELL_KW, false, false),
         Lang::Toml => spec!(&["#"], None, &['"', '\''], TOML_KW, false, false),
-        Lang::Go => spec!(&["//"], Some(("/*", "*/")), &['"', '`'], GO_KW, false, false),
+        Lang::Go => spec!(
+            &["//"],
+            Some(("/*", "*/")),
+            &['"', '`'],
+            GO_KW,
+            false,
+            false
+        ),
         Lang::Java => spec!(&["//"], Some(("/*", "*/")), &['"'], JAVA_KW, false, false),
         Lang::Css => spec!(&[], Some(("/*", "*/")), &['"', '\''], CSS_KW, false, false),
-        Lang::Sql => spec!(&["--"], Some(("/*", "*/")), &['\'', '"'], SQL_KW, false, false),
+        Lang::Sql => spec!(
+            &["--"],
+            Some(("/*", "*/")),
+            &['\'', '"'],
+            SQL_KW,
+            false,
+            false
+        ),
         Lang::Yaml => spec!(&["#"], None, &['"', '\''], YAML_KW, false, false),
         _ => return None,
     };
@@ -439,10 +672,7 @@ pub fn lex_line(lang: Lang, line: &str, st: &mut LexState) -> Vec<(usize, usize,
             continue;
         }
         // Preprocessor directive.
-        if sp.preproc_hash
-            && c == '#'
-            && chars[..i].iter().all(|ch| ch.is_whitespace())
-        {
+        if sp.preproc_hash && c == '#' && chars[..i].iter().all(|ch| ch.is_whitespace()) {
             out.push((i, len, TokenKind::Preproc));
             i = len;
             break;
@@ -455,8 +685,7 @@ pub fn lex_line(lang: Lang, line: &str, st: &mut LexState) -> Vec<(usize, usize,
                 && (chars[i].is_ascii_alphanumeric()
                     || chars[i] == '.'
                     || chars[i] == '_'
-                    || ((chars[i] == '+' || chars[i] == '-')
-                        && matches!(chars[i - 1], 'e' | 'E')))
+                    || ((chars[i] == '+' || chars[i] == '-') && matches!(chars[i - 1], 'e' | 'E')))
             {
                 i += 1;
             }
@@ -592,7 +821,13 @@ fn lex_html(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)> {
                 j += 1;
             }
             let name_start = j;
-            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '-' || chars[j] == '_' || chars[j] == ':' || chars[j] == '!') {
+            while j < chars.len()
+                && (chars[j].is_alphanumeric()
+                    || chars[j] == '-'
+                    || chars[j] == '_'
+                    || chars[j] == ':'
+                    || chars[j] == '!')
+            {
                 j += 1;
             }
             out.push((i, j, TokenKind::Plain));
@@ -617,7 +852,8 @@ fn lex_html(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)> {
                 } else {
                     let start = j;
                     j += 1;
-                    while j < chars.len() && chars[j] != '>' && chars[j] != '"' && chars[j] != '\'' {
+                    while j < chars.len() && chars[j] != '>' && chars[j] != '"' && chars[j] != '\''
+                    {
                         j += 1;
                     }
                     out.push((start, j, TokenKind::Plain));
@@ -662,7 +898,11 @@ mod tests {
     fn rust_line_tokens() {
         let spans = kinds(Lang::Rust, "let x = 42; // answer");
         let word = |s: usize, e: usize| -> String {
-            "let x = 42; // answer".chars().skip(s).take(e - s).collect()
+            "let x = 42; // answer"
+                .chars()
+                .skip(s)
+                .take(e - s)
+                .collect()
         };
         assert!(spans
             .iter()
@@ -670,7 +910,9 @@ mod tests {
         assert!(spans
             .iter()
             .any(|(s, e, k)| *k == TokenKind::Number && word(*s, *e) == "42"));
-        assert!(spans.iter().any(|(s, _, k)| *k == TokenKind::Comment && *s == 12));
+        assert!(spans
+            .iter()
+            .any(|(s, _, k)| *k == TokenKind::Comment && *s == 12));
     }
 
     #[test]
@@ -722,10 +964,22 @@ mod tests {
     #[test]
     fn markdown_fence_state() {
         let mut st = LexState::default();
-        assert_eq!(lex_line(Lang::Markdown, "```rust", &mut st)[0].2, TokenKind::Keyword);
-        assert_eq!(lex_line(Lang::Markdown, "let x = 1;", &mut st)[0].2, TokenKind::Str);
-        assert_eq!(lex_line(Lang::Markdown, "```", &mut st)[0].2, TokenKind::Keyword);
-        assert_eq!(lex_line(Lang::Markdown, "# Title", &mut st)[0].2, TokenKind::Keyword);
+        assert_eq!(
+            lex_line(Lang::Markdown, "```rust", &mut st)[0].2,
+            TokenKind::Keyword
+        );
+        assert_eq!(
+            lex_line(Lang::Markdown, "let x = 1;", &mut st)[0].2,
+            TokenKind::Str
+        );
+        assert_eq!(
+            lex_line(Lang::Markdown, "```", &mut st)[0].2,
+            TokenKind::Keyword
+        );
+        assert_eq!(
+            lex_line(Lang::Markdown, "# Title", &mut st)[0].2,
+            TokenKind::Keyword
+        );
     }
 
     #[test]
@@ -762,7 +1016,10 @@ mod tests {
         assert_eq!(cache.lexed_lines(), 3);
         // Line 1 starts inside a block comment; line 2 does not.
         let mut st = cache.start_state(1);
-        assert_eq!(lex_line(Lang::Rust, "b */", &mut st)[0].2, TokenKind::Comment);
+        assert_eq!(
+            lex_line(Lang::Rust, "b */", &mut st)[0].2,
+            TokenKind::Comment
+        );
         // A revision change drops the cache.
         cache.reset_if_needed(Lang::Rust, 8);
         assert_eq!(cache.lexed_lines(), 1);
