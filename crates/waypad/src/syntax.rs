@@ -55,7 +55,54 @@ impl Lang {
             Lang::Java => "Java",
         }
     }
+
+    /// Stable key for the session file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Lang::Plain => "plain",
+            Lang::Rust => "rust",
+            Lang::C => "c",
+            Lang::Cpp => "cpp",
+            Lang::Python => "python",
+            Lang::JavaScript => "javascript",
+            Lang::TypeScript => "typescript",
+            Lang::Json => "json",
+            Lang::Shell => "shell",
+            Lang::Toml => "toml",
+            Lang::Markdown => "markdown",
+            Lang::Html => "html",
+            Lang::Css => "css",
+            Lang::Sql => "sql",
+            Lang::Yaml => "yaml",
+            Lang::Go => "go",
+            Lang::Java => "java",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Lang> {
+        ALL.iter().copied().find(|l| l.key() == s)
+    }
 }
+
+pub const ALL: &[Lang] = &[
+    Lang::Plain,
+    Lang::Rust,
+    Lang::C,
+    Lang::Cpp,
+    Lang::Python,
+    Lang::JavaScript,
+    Lang::TypeScript,
+    Lang::Json,
+    Lang::Shell,
+    Lang::Toml,
+    Lang::Markdown,
+    Lang::Html,
+    Lang::Css,
+    Lang::Sql,
+    Lang::Yaml,
+    Lang::Go,
+    Lang::Java,
+];
 
 /// Language from a file name/extension.
 pub fn detect(path: Option<&Path>) -> Lang {
@@ -883,6 +930,14 @@ mod tests {
     fn kinds(lang: Lang, line: &str) -> Vec<(usize, usize, TokenKind)> {
         let mut st = LexState::default();
         lex_line(lang, line, &mut st)
+    }
+
+    #[test]
+    fn lang_keys_roundtrip() {
+        for l in ALL {
+            assert_eq!(Lang::from_key(l.key()), Some(*l), "{l:?}");
+        }
+        assert_eq!(Lang::from_key("nope"), None);
     }
 
     #[test]

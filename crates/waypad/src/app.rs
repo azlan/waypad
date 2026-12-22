@@ -46,6 +46,8 @@ pub struct Tab {
     pub lex: crate::syntax::LexCache,
     /// Per-line visual row counts (word wrap).
     pub wrap: crate::editor::WrapCache,
+    /// Syntax override (None = detect from the file name).
+    pub lang: Option<crate::syntax::Lang>,
 }
 
 impl Tab {
@@ -59,6 +61,7 @@ impl Tab {
             backup_rev: rev,
             lex: crate::syntax::LexCache::new(),
             wrap: crate::editor::WrapCache::new(),
+            lang: None,
         }
     }
 }
@@ -121,6 +124,11 @@ pub enum Dialog {
         tab: usize,
         title: String,
     },
+    /// Bulk close: `count` modified tabs would be discarded.
+    ConfirmDiscard {
+        count: usize,
+        keep: Option<(usize, usize)>,
+    },
 }
 
 /// Floating right-click menu over the editor.
@@ -173,6 +181,7 @@ enum DialogAction {
     GoTo(String),
     SaveClose(usize, usize),
     DiscardClose(usize, usize),
+    DiscardBulk(Option<(usize, usize)>),
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +222,11 @@ pub enum Action {
     About,
     ActivateTab(usize, usize),
     OpenRecent(usize),
+    CloseOthers(usize, usize),
+    CloseAllTabs,
+    MoveTabFrom(usize, usize),
+    CopyPath(usize, usize),
+    SetLanguage(Option<crate::syntax::Lang>),
     DuplicateLine,
     DeleteLine,
     MoveLineUp,
@@ -234,6 +248,7 @@ struct FrameCtx<'a> {
     blink: bool,
     active_pane: usize,
     modal: bool,
+    multi_pane: bool,
 }
 
 fn now_nanos() -> u128 {
@@ -436,6 +451,7 @@ impl App {
                 backup_rev: 0,
                 lex: crate::syntax::LexCache::new(),
                 wrap: crate::editor::WrapCache::new(),
+                lang: None,
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -693,17 +709,15 @@ impl App {
     }
 
     fn move_tab_to_other(&mut self) {
-        if self.panes.len() <= 1 {
+        let tab = self.panes[self.active_pane].active;
+        self.move_tab_from(self.active_pane, tab);
+    }
+
+    /// Move a tab to the next pane in layout order.
+    fn move_tab_from(&mut self, src: usize, tab: usize) {
+        if self.panes.len() <= 1 || src >= self.panes.len() || tab >= self.panes[src].tabs.len() {
             return;
         }
-        let src = self.active_pane;
-        let tab = {
-            let pane = &self.panes[src];
-            if pane.tabs.is_empty() {
-                return;
-            }
-            pane.active
-        };
         let target = self
             .layout
             .leaves()
@@ -724,6 +738,52 @@ impl App {
         }
         self.pending_ensure = true;
         self.session_dirty = true;
+    }
+
+    /// Close every tab except `keep` (or all tabs) - asking once
+    /// when modified tabs would be discarded.
+    fn request_bulk_close(&mut self, keep: Option<(usize, usize)>) {
+        let mut targets = 0usize;
+        let mut dirty = 0usize;
+        for (pi, pane) in self.panes.iter().enumerate() {
+            for ti in 0..pane.tabs.len() {
+                if Some((pi, ti)) == keep {
+                    continue;
+                }
+                targets += 1;
+                if pane.tabs[ti].doc.dirty {
+                    dirty += 1;
+                }
+            }
+        }
+        if targets == 0 {
+            return;
+        }
+        if dirty > 0 {
+            self.dialog = Some(Dialog::ConfirmDiscard { count: dirty, keep });
+        } else {
+            self.close_targets(keep);
+        }
+    }
+
+    /// Close all tabs except `keep`. Indices are processed from the
+    /// end so removals never invalidate the remaining targets.
+    fn close_targets(&mut self, keep: Option<(usize, usize)>) {
+        let mut targets = Vec::new();
+        for (pi, pane) in self.panes.iter().enumerate() {
+            for ti in 0..pane.tabs.len() {
+                if Some((pi, ti)) == keep {
+                    continue;
+                }
+                targets.push((pi, ti));
+            }
+        }
+        targets.sort();
+        for (pi, ti) in targets.into_iter().rev() {
+            if pi < self.panes.len() && ti < self.panes[pi].tabs.len() {
+                self.close_tab_now(pi, ti);
+            }
+        }
     }
 
     fn cycle_tab(&mut self, delta: isize) {
@@ -1114,6 +1174,33 @@ impl App {
                     }
                 }
             }
+            Action::CloseOthers(p, t) => {
+                self.active_pane = p.min(self.panes.len().saturating_sub(1));
+                self.request_bulk_close(Some((p, t)));
+            }
+            Action::CloseAllTabs => self.request_bulk_close(None),
+            Action::MoveTabFrom(p, t) => self.move_tab_from(p, t),
+            Action::CopyPath(p, t) => {
+                let text = self.panes.get(p).and_then(|x| x.tabs.get(t)).map(|tab| {
+                    tab.doc
+                        .path
+                        .as_ref()
+                        .map(|x| x.display().to_string())
+                        .unwrap_or_else(|| tab.doc.title())
+                });
+                if let (Some(text), Some(qh)) = (text, self.qh_stored.clone()) {
+                    self.set_clipboard(&qh, text);
+                }
+            }
+            Action::SetLanguage(l) => {
+                if let Some(pane) = self.panes.get_mut(self.active_pane) {
+                    let i = pane.active;
+                    if let Some(tab) = pane.tabs.get_mut(i) {
+                        tab.lang = l;
+                    }
+                }
+                self.session_dirty = true;
+            }
             Action::ActivateTab(p, t) => {
                 if p < self.panes.len() && t < self.panes[p].tabs.len() {
                     self.panes[p].active = t;
@@ -1298,6 +1385,7 @@ impl App {
                             scroll_x: t.scroll_x,
                             line_ending: le_str(t.doc.line_ending).to_string(),
                             encoding: t.doc.encoding.key().to_string(),
+                            language: t.lang.map(|l| l.key().to_string()).unwrap_or_default(),
                             bom: t.doc.bom,
                         })
                         .collect(),
@@ -1463,6 +1551,7 @@ impl App {
                     blink,
                     active_pane,
                     modal,
+                    multi_pane: self.panes.len() > 1,
                 };
                 for (pi, pane) in self.panes.iter_mut().enumerate() {
                     draw_pane(&mut ui, pane, pi, &style, find_matches, &mut fcx);
@@ -1558,6 +1647,14 @@ impl App {
                     {
                         actions.push(Action::OpenRecent(idx));
                     }
+                } else if hit.path.len() == 3 && hit.path[0] == "View" && hit.path[1] == "Language"
+                {
+                    let name = &hit.path[2];
+                    if name == "Auto Detect" {
+                        actions.push(Action::SetLanguage(None));
+                    } else if let Some(l) = crate::syntax::ALL.iter().find(|l| l.name() == name) {
+                        actions.push(Action::SetLanguage(Some(*l)));
+                    }
                 }
             }
             if ui.st.open_menu.is_some() {
@@ -1621,6 +1718,11 @@ impl App {
             DialogAction::DiscardClose(p, t) => {
                 self.ui.focus = None;
                 self.close_tab_now(p, t);
+                None
+            }
+            DialogAction::DiscardBulk(keep) => {
+                self.ui.focus = None;
+                self.close_targets(keep);
                 None
             }
         };
@@ -1714,6 +1816,18 @@ impl App {
                     MenuItem::check_sc("Line Numbers", "", self.settings.show_line_numbers),
                     MenuItem::check_sc("Word Wrap", "", self.settings.word_wrap),
                     MenuItem::check_sc("Dark Theme", "", self.settings.dark_theme),
+                    MenuItem::sub("Language", {
+                        let cur = self
+                            .panes
+                            .get(self.active_pane)
+                            .and_then(|p| p.tabs.get(p.active))
+                            .and_then(|t| t.lang);
+                        let mut items = vec![MenuItem::check("Auto Detect", cur.is_none())];
+                        for l in crate::syntax::ALL {
+                            items.push(MenuItem::check(l.name(), cur == Some(*l)));
+                        }
+                        items
+                    }),
                     MenuItem::sep(),
                     MenuItem::action("Zoom In", "Ctrl++"),
                     MenuItem::action("Zoom Out", "Ctrl+-"),
@@ -1797,6 +1911,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         },
         lex: crate::syntax::LexCache::new(),
         wrap: crate::editor::WrapCache::new(),
+        lang: crate::syntax::Lang::from_key(&ts.language),
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2148,6 +2263,27 @@ fn draw_pane(
                     fcx.actions.push(Action::CloseTabAt(pane_idx, i));
                 }
             }
+            if let Some((mx, my)) = ui.st.right_press {
+                if tr.contains(mx, my) && !fcx.modal {
+                    let has_path = pane.tabs[i].doc.path.is_some();
+                    *fcx.ctx_menu = Some(CtxMenu {
+                        x: mx,
+                        y: my,
+                        items: vec![
+                            CtxItem::act("Close", Action::CloseTabAt(pane_idx, i), true),
+                            CtxItem::act("Close Others", Action::CloseOthers(pane_idx, i), true),
+                            CtxItem::act("Close All", Action::CloseAllTabs, true),
+                            CtxItem::Sep,
+                            CtxItem::act(
+                                "Move to Other View",
+                                Action::MoveTabFrom(pane_idx, i),
+                                fcx.multi_pane,
+                            ),
+                            CtxItem::act("Copy Path", Action::CopyPath(pane_idx, i), has_path),
+                        ],
+                    });
+                }
+            }
         }
         x += tw + 2.0;
     }
@@ -2341,7 +2477,9 @@ fn draw_pane(
             }
         }
         let active = is_focused_pane && is_current && !fcx.modal;
-        let lang = crate::syntax::detect(tab.doc.path.as_deref());
+        let lang = tab
+            .lang
+            .unwrap_or_else(|| crate::syntax::detect(tab.doc.path.as_deref()));
         let syn = if lang == crate::syntax::Lang::Plain {
             None
         } else {
@@ -2834,7 +2972,9 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     parts.push(format!("{} lines", doc.len_lines()));
     parts.push(doc.encoding.label().to_string());
     parts.push(doc.line_ending.label().to_string());
-    let lang = crate::syntax::detect(doc.path.as_deref());
+    let lang = tab
+        .lang
+        .unwrap_or_else(|| crate::syntax::detect(doc.path.as_deref()));
     if lang != crate::syntax::Lang::Plain {
         parts.push(lang.name().to_string());
     }
@@ -2921,6 +3061,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
         Dialog::GoTo { .. } => (140.0, "Go to Line".into()),
         Dialog::Message { title, .. } => (170.0, title.clone()),
         Dialog::ConfirmClose { title, .. } => (160.0, format!("Save changes to \"{title}\"?")),
+        Dialog::ConfirmDiscard { .. } => (160.0, "Discard unsaved changes?".into()),
     };
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     ui.panel_shadow(r, 8.0);
@@ -3047,6 +3188,32 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
                 true,
             ) {
                 action = DialogAction::DiscardClose(*pane, *tab);
+            }
+            if ui.button(
+                "dlg_cancel",
+                Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
+                "Cancel",
+                true,
+            ) {
+                close = true;
+            }
+        }
+        Dialog::ConfirmDiscard { count, keep } => {
+            ui.text(
+                r.x + 20.0,
+                r.y + 18.0,
+                &format!("{count} modified tab(s) will be closed without saving."),
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text_dim,
+            );
+            if ui.button(
+                "dlg_discard_all",
+                Rect::new(r.right() - 300.0, r.bottom() - 42.0, 170.0, 26.0),
+                "Discard and Close",
+                true,
+            ) {
+                action = DialogAction::DiscardBulk(*keep);
             }
             if ui.button(
                 "dlg_cancel",
@@ -3290,6 +3457,21 @@ mod tests {
         let doc = app2.active_doc().unwrap();
         assert_eq!(doc.text(), "persist me");
         assert_eq!(doc.caret, Pos::new(0, 3));
+    }
+
+    #[test]
+    fn bulk_close_keeps_one_tab() {
+        let store = temp_store("close");
+        let mut app = App::new(store, false, true, &[]);
+        app.new_tab_in(0);
+        app.new_tab_in(0);
+        assert_eq!(app.panes[0].tabs.len(), 3);
+        app.close_targets(Some((0, 1)));
+        assert_eq!(app.panes[0].tabs.len(), 1);
+        // Closing everything leaves one pane with a fresh buffer.
+        app.close_targets(None);
+        assert_eq!(app.panes.len(), 1);
+        assert_eq!(app.panes[0].tabs.len(), 1);
     }
 
     #[test]

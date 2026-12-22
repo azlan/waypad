@@ -162,6 +162,8 @@ pub struct TabSession {
     pub line_ending: String,
     /// "utf-8" | "utf-16le" | "utf-16be" | "latin1"
     pub encoding: String,
+    /// Syntax override ("" = auto detect from the file name).
+    pub language: String,
     pub bom: bool,
 }
 
@@ -179,6 +181,7 @@ impl Default for TabSession {
             scroll_x: 0.0,
             line_ending: "lf".into(),
             encoding: "utf-8".into(),
+            language: String::new(),
             bom: false,
         }
     }
