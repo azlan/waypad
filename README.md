@@ -18,6 +18,9 @@ like familiar editors and Sublime Text.
   type, so even a crash or `kill -9` keeps your text.
 - **Tabbed files** with a close button, middle-click close and
   overflow scrolling.
+- ** icon toolbar** (Cairo-drawn icons): new, open,
+  save, save as, close, cut/copy/paste, undo/redo, find/replace,
+  zoom, word wrap, split views - with hover tooltips.
 - **Multiple panes** - split right/down, drag the splitter to
   resize, move tabs between views, merge a pane back.
 - Editing: undo/redo (grouped like familiar editors), selection (mouse,

@@ -16,6 +16,8 @@ pub struct Session {
     pub settings: EditorSettings,
     /// Monotonic counter behind "Untitled-N" names.
     pub untitled_counter: usize,
+    /// Most recently opened/saved paths, newest first.
+    pub recent_files: Vec<String>,
 }
 
 impl Default for Session {
@@ -28,6 +30,7 @@ impl Default for Session {
             active_pane: 0,
             settings: EditorSettings::default(),
             untitled_counter: 0,
+            recent_files: Vec::new(),
         }
     }
 }

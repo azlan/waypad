@@ -284,6 +284,96 @@ fn x_of_display(ui: &Ui, expanded: &str, dcol: usize, font_size: f64) -> f64 {
     ui.measure(&expanded[..b], FontKind::Mono, font_size)
 }
 
+fn bracket_open(c: char) -> Option<char> {
+    match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
+fn bracket_close(c: char) -> Option<char> {
+    match c {
+        ')' => Some('('),
+        ']' => Some('['),
+        '}' => Some('{'),
+        _ => None,
+    }
+}
+
+/// If the caret touches a bracket, the positions of the matching pair.
+/// Scans at most `CAP` characters so an unmatched bracket in a huge
+/// file cannot stall a frame.
+pub fn bracket_pair(doc: &Document, caret: Pos) -> Option<(Pos, Pos)> {
+    const CAP: usize = 50_000;
+    let at = doc.buffer.char_at(caret);
+    let prev = {
+        let p = doc.buffer.prev_pos(caret);
+        if p != caret {
+            doc.buffer.char_at(p)
+        } else {
+            None
+        }
+    };
+    let (pos, c) = match at {
+        Some(c) if bracket_open(c).is_some() || bracket_close(c).is_some() => (caret, c),
+        _ => match prev {
+            Some(c) if bracket_open(c).is_some() || bracket_close(c).is_some() => {
+                (doc.buffer.prev_pos(caret), c)
+            }
+            _ => return None,
+        },
+    };
+    if let Some(close) = bracket_open(c) {
+        let mut depth = 0i64;
+        let mut p = pos;
+        for _ in 0..CAP {
+            match doc.buffer.char_at(p) {
+                Some(ch) if ch == c => depth += 1,
+                Some(ch) if ch == close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((pos, p));
+                    }
+                }
+                Some(_) => {}
+                // End-of-line is a valid caret slot, not the end of
+                // the document; the next_pos check below terminates.
+                None => {}
+            }
+            let n = doc.buffer.next_pos(p);
+            if n == p {
+                return None;
+            }
+            p = n;
+        }
+        None
+    } else {
+        let open = bracket_close(c)?;
+        let mut depth = 0i64;
+        let mut p = pos;
+        for _ in 0..CAP {
+            match doc.buffer.char_at(p) {
+                Some(ch) if ch == c => depth += 1,
+                Some(ch) if ch == open => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((p, pos));
+                    }
+                }
+                Some(_) => {}
+                None => {}
+            }
+            if p == Pos::new(0, 0) {
+                return None;
+            }
+            p = doc.buffer.prev_pos(p);
+        }
+        None
+    }
+}
+
 /// Columns of text that fit in the editor's text area.
 pub fn text_cols(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> usize {
     let m = metrics(ui, doc, rect, style);
@@ -519,6 +609,11 @@ pub fn draw(
     let sel = doc.selection_range();
     let caret_line = doc.caret.line;
     let dark = pal.field_bg.0 + pal.field_bg.1 + pal.field_bg.2 < 1.5;
+    let brackets = if active {
+        bracket_pair(doc, doc.caret)
+    } else {
+        None
+    };
     let (syn_lang, mut syn_cache) = match syntax {
         Some((l, c)) => (l, Some(c)),
         None => (crate::syntax::Lang::Plain, None),
@@ -621,6 +716,21 @@ pub fn draw(
                     char_len(&expanded)
                 };
                 wash(ui, ss, se, rgba(pal.sel_bg, 0.30));
+            }
+        }
+        if let Some((ba, bb)) = brackets {
+            for bp in [ba, bb] {
+                if bp.line == line_i {
+                    let dc = display_col(line, bp.col, m.tab_width);
+                    if dc >= start && dc < end {
+                        let x0 = x_at(ui, dc);
+                        let x1 = x_at(ui, dc + 1);
+                        ui.fill_rgba(
+                            Rect::new(x0, y + 1.0, (x1 - x0).max(2.0), m.line_h - 2.0),
+                            rgba(pal.accent, 0.30),
+                        );
+                    }
+                }
             }
         }
         let text_y = y + (m.line_h - m.text_h) / 2.0;
@@ -985,6 +1095,36 @@ mod tests {
         doc2.insert("longer ");
         w.ensure(&doc2, 4, 4);
         assert!(w.total_rows() > 3);
+    }
+
+    #[test]
+    fn bracket_matching() {
+        let d = Document::from_text("t", "fn main() {\n    let v = [1, (2)];\n}", None);
+        // On '(': matches ')'.
+        assert_eq!(
+            bracket_pair(&d, Pos::new(0, 7)),
+            Some((Pos::new(0, 7), Pos::new(0, 8)))
+        );
+        // On '{' after the caret on it: matches the final '}'.
+        assert_eq!(
+            bracket_pair(&d, Pos::new(0, 10)),
+            Some((Pos::new(0, 10), Pos::new(2, 0)))
+        );
+        // Caret just after a bracket matches it too.
+        assert_eq!(
+            bracket_pair(&d, Pos::new(2, 1)),
+            Some((Pos::new(0, 10), Pos::new(2, 0)))
+        );
+        // Nested brackets pair with their own level.
+        assert_eq!(
+            bracket_pair(&d, Pos::new(1, 12)),
+            Some((Pos::new(1, 12), Pos::new(1, 19)))
+        );
+        // Not a bracket.
+        assert_eq!(bracket_pair(&d, Pos::new(0, 0)), None);
+        // Unmatched.
+        let d = Document::from_text("t", "(((", None);
+        assert_eq!(bracket_pair(&d, Pos::new(0, 0)), None);
     }
 
     #[test]

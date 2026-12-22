@@ -100,7 +100,8 @@ offers them (KWin/sway/…), custom CSD titlebar fallback planned for
 GNOME/Mutter. Layout per frame:
 
 ```
-menu bar (File Edit View Search Tabs Help)
+menu bar (File Edit View Tabs Encoding Help)
+toolbar (Cairo-drawn icons, hover tooltips)
 pane area ── layout tree of panes separated by draggable splitters
   each pane: tab strip (tabs + × + "+" ) over the editor view
 find/replace bar (when open)

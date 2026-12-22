@@ -176,6 +176,8 @@ pub struct App {
     pub sb_drag: Option<(usize, usize, f64)>,
     /// Right-click menu over the editor.
     pub ctx_menu: Option<CtxMenu>,
+    /// Recently opened/saved paths, newest first.
+    pub recent_files: Vec<String>,
     /// Find-bar hits of the active tab (cache key: tab id, doc
     /// revision, query, match case, whole word).
     pub find_matches: Vec<(Pos, Pos)>,

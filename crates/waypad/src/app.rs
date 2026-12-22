@@ -24,6 +24,7 @@ use crate::App;
 
 pub const TAB_H: f64 = 30.0;
 pub const MENU_H: f64 = 26.0;
+pub const TOOLBAR_H: f64 = 30.0;
 pub const STATUS_H: f64 = 24.0;
 pub const SPLIT_GAP: f64 = 8.0;
 
@@ -211,6 +212,7 @@ pub enum Action {
     ToggleWordWrap,
     About,
     ActivateTab(usize, usize),
+    OpenRecent(usize),
     DuplicateLine,
     DeleteLine,
     MoveLineUp,
@@ -283,6 +285,7 @@ impl App {
         let mut maximized = false;
         let mut active_pane = 0usize;
         let mut referenced: HashSet<String> = HashSet::new();
+        let mut recent_files: Vec<String> = Vec::new();
         if let Some(s) = &session {
             settings = s.settings.clone();
             untitled_counter = s.untitled_counter;
@@ -290,6 +293,7 @@ impl App {
             maximized = s.window.maximized;
             active_pane = s.active_pane;
             layout = s.layout.clone();
+            recent_files = s.recent_files.clone();
             for ps in &s.panes {
                 let mut pane = Pane::default();
                 for ts in &ps.tabs {
@@ -379,6 +383,7 @@ impl App {
             persist_enabled,
             sb_drag: None,
             ctx_menu: None,
+            recent_files,
             find_matches: Vec::new(),
             find_cache_key: None,
         };
@@ -497,6 +502,7 @@ impl App {
                 pane.active = pane.tabs.len() - 1;
                 self.pending_ensure = true;
                 self.session_dirty = true;
+                self.note_recent(path);
             }
             Err(e) => {
                 self.dialog = Some(Dialog::Message {
@@ -505,6 +511,14 @@ impl App {
                 });
             }
         }
+    }
+
+    fn note_recent(&mut self, path: &Path) {
+        let s = path.to_string_lossy().into_owned();
+        self.recent_files.retain(|p| p != &s);
+        self.recent_files.insert(0, s);
+        self.recent_files.truncate(20);
+        self.session_dirty = true;
     }
 
     fn open_files_dialog(&mut self) {
@@ -536,6 +550,7 @@ impl App {
                     self.panes[pane_idx].tabs[tab_idx].doc.revision;
                 self.status_msg = Some(format!("Saved {}", path.display()));
                 self.session_dirty = true;
+                self.note_recent(&path);
                 true
             }
             Err(e) => {
@@ -578,6 +593,7 @@ impl App {
                     self.panes[pane_idx].tabs[tab_idx].doc.revision;
                 self.status_msg = Some(format!("Saved {}", path.display()));
                 self.session_dirty = true;
+                self.note_recent(&path);
                 true
             }
             Err(e) => {
@@ -1083,6 +1099,21 @@ impl App {
             Action::About => {
                 self.dialog = Some(Dialog::About);
             }
+            Action::OpenRecent(i) => {
+                if let Some(p) = self.recent_files.get(i).cloned() {
+                    let path = PathBuf::from(&p);
+                    if path.is_file() {
+                        self.open_path(&path);
+                    } else {
+                        self.recent_files.remove(i);
+                        self.session_dirty = true;
+                        self.dialog = Some(Dialog::Message {
+                            title: "File not found".into(),
+                            text: p,
+                        });
+                    }
+                }
+            }
             Action::ActivateTab(p, t) => {
                 if p < self.panes.len() && t < self.panes[p].tabs.len() {
                     self.panes[p].active = t;
@@ -1276,6 +1307,7 @@ impl App {
             active_pane: self.active_pane,
             settings: self.settings.clone(),
             untitled_counter: self.untitled_counter,
+            recent_files: self.recent_files.clone(),
         }
     }
 
@@ -1373,7 +1405,12 @@ impl App {
             } else {
                 0.0
             };
-            let content = Rect::new(0.0, MENU_H, w, (h - MENU_H - STATUS_H - find_h).max(0.0));
+            let content = Rect::new(
+                0.0,
+                MENU_H + TOOLBAR_H,
+                w,
+                (h - MENU_H - TOOLBAR_H - STATUS_H - find_h).max(0.0),
+            );
 
             // ---- layout ----
             let mut rects = vec![Rect::default(); self.panes.len()];
@@ -1399,6 +1436,9 @@ impl App {
             // ---- menu bar ----
             ui.menu_bar(0.0, 0.0, w, &menus);
             ui.block_open_menu(&menus, MENU_H);
+
+            // ---- toolbar ----
+            let tool_hint = self.draw_toolbar(&mut ui, w, &mut actions);
 
             let modal = dialog_taken.is_some();
             let press_double = std::mem::take(&mut self.press_double);
@@ -1478,13 +1518,18 @@ impl App {
             // ---- find bar ----
             if self.find.open {
                 let fr = Rect::new(0.0, content.bottom(), w, find_h);
+                let count = self.find_matches.len();
                 let mut find = std::mem::take(&mut self.find);
-                draw_find_bar(&mut ui, &mut find, fr, &mut actions);
+                draw_find_bar(&mut ui, &mut find, fr, &mut actions, count);
                 self.find = find;
             }
 
             // ---- status bar ----
             draw_status_bar(&mut ui, self, Rect::new(0.0, h - STATUS_H, w, STATUS_H));
+            // Toolbar tooltip above everything except menus/dialogs.
+            if let Some((label, br)) = tool_hint {
+                draw_tooltip(&mut ui, &label, br);
+            }
             if let Some(msg) = &self.status_msg {
                 let mw = ui.measure(msg, FontKind::Sans, 12.0);
                 ui.text(
@@ -1501,6 +1546,18 @@ impl App {
             if let Some(hit) = ui.menu_dropdown(&menus, MENU_H) {
                 if let Some(a) = menu_action(&hit.path) {
                     actions.push(a);
+                } else if hit.path.len() == 3
+                    && hit.path[0] == "File"
+                    && hit.path[1] == "Recent Files"
+                {
+                    // Recent entries are indexed by their label prefix.
+                    if let Some(idx) = hit.path[2]
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        actions.push(Action::OpenRecent(idx));
+                    }
                 }
             }
             if ui.st.open_menu.is_some() {
@@ -1595,17 +1652,33 @@ impl App {
         vec![
             MenuDef {
                 label: "File",
-                items: vec![
-                    MenuItem::action("New", "Ctrl+N"),
-                    MenuItem::action("Open...", "Ctrl+O"),
-                    MenuItem::sep(),
-                    MenuItem::action("Save", "Ctrl+S"),
-                    MenuItem::action("Save As...", "Ctrl+Shift+S"),
-                    MenuItem::sep(),
-                    MenuItem::action("Close Tab", "Ctrl+W"),
-                    MenuItem::sep(),
-                    MenuItem::action("Exit", "Ctrl+Q"),
-                ],
+                items: {
+                    let mut items = vec![
+                        MenuItem::action("New", "Ctrl+N"),
+                        MenuItem::action("Open...", "Ctrl+O"),
+                        MenuItem::sep(),
+                        MenuItem::action("Save", "Ctrl+S"),
+                        MenuItem::action("Save As...", "Ctrl+Shift+S"),
+                        MenuItem::sep(),
+                        MenuItem::action("Close Tab", "Ctrl+W"),
+                    ];
+                    if !self.recent_files.is_empty() {
+                        items.push(MenuItem::sep());
+                        items.push(MenuItem::sub(
+                            "Recent Files",
+                            self.recent_files
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| {
+                                    MenuItem::action(&format!("{i}  {}", short_path(p, 64)), "")
+                                })
+                                .collect(),
+                        ));
+                    }
+                    items.push(MenuItem::sep());
+                    items.push(MenuItem::action("Exit", "Ctrl+Q"));
+                    items
+                },
             },
             MenuDef {
                 label: "Edit",
@@ -2290,9 +2363,282 @@ fn draw_pane(
     }
 }
 
+// ---------------------------------------------------------------- toolbar
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolIcon {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Close,
+    Cut,
+    Copy,
+    Paste,
+    Undo,
+    Redo,
+    Find,
+    Replace,
+    ZoomIn,
+    ZoomOut,
+    Wrap,
+    SplitH,
+    SplitV,
+}
+
+impl App {
+    ///  icon toolbar under the menu bar. Returns the
+    /// hovered button (label, rect) for a tooltip drawn later.
+    fn draw_toolbar(
+        &self,
+        ui: &mut Ui,
+        w: f64,
+        actions: &mut Vec<Action>,
+    ) -> Option<(String, Rect)> {
+        let bar = Rect::new(0.0, MENU_H, w, TOOLBAR_H);
+        ui.fill(bar, ui.st.palette.window);
+        ui.hline(bar.x, bar.right(), bar.bottom() - 0.5, ui.st.palette.border);
+        let can_undo = self.active_doc().map(|d| d.can_undo()).unwrap_or(false);
+        let can_redo = self.active_doc().map(|d| d.can_redo()).unwrap_or(false);
+        let has_sel = self
+            .active_doc()
+            .map(|d| d.selection_range().is_some())
+            .unwrap_or(false);
+        let multi = self.panes.len() > 1;
+        let items: [(ToolIcon, &str, Action, bool); 18] = [
+            (ToolIcon::New, "New", Action::NewTabIn(usize::MAX), true),
+            (ToolIcon::Open, "Open", Action::Open, true),
+            (ToolIcon::Save, "Save", Action::Save, true),
+            (ToolIcon::SaveAs, "Save As", Action::SaveAs, true),
+            (ToolIcon::Close, "Close Tab", Action::CloseActiveTab, true),
+            (ToolIcon::Cut, "Cut", Action::Cut, has_sel),
+            (ToolIcon::Copy, "Copy", Action::Copy, has_sel),
+            (ToolIcon::Paste, "Paste", Action::Paste, true),
+            (ToolIcon::Undo, "Undo", Action::Undo, can_undo),
+            (ToolIcon::Redo, "Redo", Action::Redo, can_redo),
+            (ToolIcon::Find, "Find", Action::Find, true),
+            (ToolIcon::Replace, "Replace", Action::Replace, true),
+            (ToolIcon::ZoomIn, "Zoom In", Action::ZoomIn, true),
+            (ToolIcon::ZoomOut, "Zoom Out", Action::ZoomOut, true),
+            (ToolIcon::Wrap, "Word Wrap", Action::ToggleWordWrap, true),
+            (ToolIcon::SplitH, "Split Right", Action::SplitRow, true),
+            (ToolIcon::SplitV, "Split Down", Action::SplitColumn, true),
+            (
+                ToolIcon::SplitH,
+                "Move to Other View",
+                Action::MoveTabOther,
+                multi,
+            ),
+        ];
+        let groups = [5usize, 8, 10, 12, 15, 17];
+        let mut x = 6.0;
+        let y = MENU_H + 3.0;
+        let mut hint = None;
+        for (i, (icon, label, action, enabled)) in items.iter().enumerate() {
+            if groups.contains(&i) {
+                ui.fill(Rect::new(x + 3.0, y + 4.0, 1.0, 16.0), ui.st.palette.border);
+                x += 9.0;
+            }
+            let r = Rect::new(x, y, 24.0, 24.0);
+            let hovered = ui.hovered(r);
+            if ui.tool_button(&format!("tb-{i}"), r, "", *enabled) {
+                actions.push(action.clone());
+            }
+            let color = if !*enabled {
+                ui.st.palette.border
+            } else if hovered {
+                ui.st.palette.text
+            } else {
+                ui.st.palette.text_dim
+            };
+            draw_tool_icon(ui, *icon, r, color);
+            if hovered && *enabled {
+                hint = Some((label.to_string(), r));
+            }
+            x += 26.0;
+        }
+        hint
+    }
+}
+
+/// Width of the toplevel surface (toolbar spans it fully).
+fn draw_tooltip(ui: &mut Ui, label: &str, btn: Rect) {
+    let tw = ui.measure(label, FontKind::Sans, 12.0) + 14.0;
+    let r = Rect::new(btn.x, btn.bottom() + 4.0, tw, 22.0);
+    ui.panel_shadow(r, 4.0);
+    ui.fill_rrect(r, 4.0, ui.st.palette.surface);
+    ui.stroke_rrect(r, 4.0, ui.st.palette.border, 1.0);
+    ui.text(
+        r.x + 7.0,
+        ui.line_top(r, 12.0),
+        label,
+        FontKind::Sans,
+        12.0,
+        ui.st.palette.text,
+    );
+}
+
+fn draw_tool_icon(ui: &Ui, icon: ToolIcon, r: Rect, rgb: crate::ui::Rgb) {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let ctx = &ui.ctx;
+    let _ = ctx.save();
+    ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
+    ctx.set_line_width(1.4);
+    ctx.set_line_cap(cairo::LineCap::Round);
+    ctx.set_line_join(cairo::LineJoin::Round);
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    match icon {
+        ToolIcon::New => {
+            ctx.rectangle(cx - 5.0, cy - 7.0, 10.0, 14.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx, cy - 3.0);
+            ctx.line_to(cx, cy + 3.0);
+            ctx.move_to(cx - 3.0, cy);
+            ctx.line_to(cx + 3.0, cy);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Open => {
+            ctx.move_to(cx - 7.0, cy + 5.0);
+            ctx.line_to(cx - 7.0, cy - 5.0);
+            ctx.line_to(cx - 2.0, cy - 5.0);
+            ctx.line_to(cx, cy - 2.5);
+            ctx.line_to(cx + 7.0, cy - 2.5);
+            ctx.line_to(cx + 7.0, cy + 5.0);
+            ctx.close_path();
+            let _ = ctx.stroke();
+            ctx.move_to(cx - 7.0, cy + 5.0);
+            ctx.line_to(cx - 4.5, cy + 0.5);
+            ctx.line_to(cx + 8.5, cy + 0.5);
+            ctx.line_to(cx + 7.0, cy + 5.0);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Save => {
+            ctx.rectangle(cx - 6.0, cy - 6.5, 12.0, 13.0);
+            let _ = ctx.stroke();
+            ctx.rectangle(cx - 3.0, cy - 6.5, 6.0, 4.5);
+            let _ = ctx.stroke();
+            ctx.rectangle(cx - 3.5, cy + 1.0, 7.0, 5.5);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::SaveAs => {
+            ctx.rectangle(cx - 7.0, cy - 6.5, 9.0, 10.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx + 1.0, cy + 6.0);
+            ctx.line_to(cx + 6.5, cy + 0.5);
+            ctx.move_to(cx - 0.5, cy + 4.5);
+            ctx.line_to(cx + 1.0, cy + 6.0);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Close => {
+            ctx.move_to(cx - 5.0, cy - 5.0);
+            ctx.line_to(cx + 5.0, cy + 5.0);
+            ctx.move_to(cx + 5.0, cy - 5.0);
+            ctx.line_to(cx - 5.0, cy + 5.0);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Cut => {
+            ctx.move_to(cx - 4.0, cy - 6.0);
+            ctx.line_to(cx + 4.0, cy + 1.0);
+            ctx.move_to(cx + 4.0, cy - 6.0);
+            ctx.line_to(cx - 4.0, cy + 1.0);
+            let _ = ctx.stroke();
+            ctx.arc(cx - 4.5, cy + 4.0, 2.2, 0.0, TAU);
+            let _ = ctx.stroke();
+            ctx.arc(cx + 4.5, cy + 4.0, 2.2, 0.0, TAU);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Copy => {
+            ctx.rectangle(cx - 6.5, cy - 6.5, 8.5, 10.0);
+            let _ = ctx.stroke();
+            ctx.rectangle(cx - 2.0, cy - 2.0, 8.5, 10.0);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Paste => {
+            ctx.rectangle(cx - 5.0, cy - 5.5, 10.0, 12.5);
+            let _ = ctx.stroke();
+            ctx.rectangle(cx - 2.5, cy - 7.5, 5.0, 3.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx - 2.5, cy - 0.5);
+            ctx.line_to(cx + 2.5, cy - 0.5);
+            ctx.move_to(cx - 2.5, cy + 2.5);
+            ctx.line_to(cx + 2.5, cy + 2.5);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Undo | ToolIcon::Redo => {
+            let dir = if icon == ToolIcon::Undo { -1.0 } else { 1.0 };
+            ctx.move_to(cx + dir * 5.0, cy - 3.5);
+            ctx.line_to(cx - dir * 3.0, cy - 3.5);
+            ctx.line_to(cx - dir * 3.0, cy + 4.0);
+            ctx.line_to(cx + dir * 4.0, cy + 4.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx - dir * 1.0, cy - 6.5);
+            ctx.line_to(cx - dir * 4.0, cy - 3.5);
+            ctx.line_to(cx - dir * 1.0, cy - 0.5);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Find | ToolIcon::Replace => {
+            ctx.arc(cx - 1.0, cy - 1.0, 4.8, 0.0, TAU);
+            let _ = ctx.stroke();
+            ctx.move_to(cx + 2.5, cy + 2.5);
+            ctx.line_to(cx + 6.5, cy + 6.5);
+            let _ = ctx.stroke();
+            if icon == ToolIcon::Replace {
+                ctx.move_to(cx - 4.0, cy - 1.0);
+                ctx.line_to(cx + 2.0, cy - 1.0);
+                let _ = ctx.stroke();
+            }
+        }
+        ToolIcon::ZoomIn | ToolIcon::ZoomOut => {
+            ctx.arc(cx - 1.0, cy - 1.0, 4.8, 0.0, TAU);
+            let _ = ctx.stroke();
+            ctx.move_to(cx + 2.5, cy + 2.5);
+            ctx.line_to(cx + 6.5, cy + 6.5);
+            let _ = ctx.stroke();
+            ctx.move_to(cx - 3.5, cy - 1.0);
+            ctx.line_to(cx + 1.5, cy - 1.0);
+            if icon == ToolIcon::ZoomIn {
+                ctx.move_to(cx - 1.0, cy - 3.5);
+                ctx.line_to(cx - 1.0, cy + 1.5);
+            }
+            let _ = ctx.stroke();
+        }
+        ToolIcon::Wrap => {
+            ctx.move_to(cx - 6.0, cy - 4.0);
+            ctx.line_to(cx + 2.0, cy - 4.0);
+            ctx.arc(cx + 2.0, cy - 0.5, 3.5, -FRAC_PI_2, FRAC_PI_2);
+            ctx.line_to(cx - 6.0, cy + 3.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx - 3.0, cy + 0.5);
+            ctx.line_to(cx - 6.0, cy + 3.0);
+            ctx.line_to(cx - 3.0, cy + 5.5);
+            let _ = ctx.stroke();
+        }
+        ToolIcon::SplitH | ToolIcon::SplitV => {
+            ctx.rectangle(cx - 6.5, cy - 5.5, 13.0, 11.0);
+            let _ = ctx.stroke();
+            if icon == ToolIcon::SplitH {
+                ctx.move_to(cx, cy - 5.5);
+                ctx.line_to(cx, cy + 5.5);
+            } else {
+                ctx.move_to(cx - 6.5, cy);
+                ctx.line_to(cx + 6.5, cy);
+            }
+            let _ = ctx.stroke();
+        }
+    }
+    let _ = ctx.restore();
+}
+
 // ---------------------------------------------------------------- find bar
 
-fn draw_find_bar(ui: &mut Ui, find: &mut FindState, r: Rect, actions: &mut Vec<Action>) {
+fn draw_find_bar(
+    ui: &mut Ui,
+    find: &mut FindState,
+    r: Rect,
+    actions: &mut Vec<Action>,
+    match_count: usize,
+) {
     ui.fill(r, ui.st.palette.window);
     ui.hline(r.x, r.right(), r.y + 0.5, ui.st.palette.border);
     let y = r.y + 6.0;
@@ -2329,6 +2675,24 @@ fn draw_find_bar(ui: &mut Ui, find: &mut FindState, r: Rect, actions: &mut Vec<A
     x += 78.0;
     if ui.button("find_next", Rect::new(x, y, 60.0, 24.0), "Next", true) {
         actions.push(Action::FindNext);
+    }
+    x += 66.0;
+    if !find.query.is_empty() {
+        let label = if match_count >= 2000 {
+            format!("{match_count}+ matches")
+        } else if match_count == 1 {
+            "1 match".to_string()
+        } else {
+            format!("{match_count} matches")
+        };
+        ui.text(
+            x + 6.0,
+            ui.line_top(Rect::new(0.0, y, 120.0, 24.0), 12.0),
+            &label,
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
     }
     if ui.button(
         "find_close",
@@ -2760,6 +3124,16 @@ fn elide(ui: &Ui, text: &str, kind: FontKind, size: f64, max_w: f64) -> String {
 #[allow(dead_code)]
 fn _uses(_: &Path) {
     let _ = char_len("");
+}
+
+/// Shorten a path for a menu label, keeping its tail.
+fn short_path(p: &str, max: usize) -> String {
+    let chars: Vec<char> = p.chars().collect();
+    if chars.len() <= max {
+        return p.to_string();
+    }
+    let tail: String = chars[chars.len() - (max - 1)..].iter().collect();
+    format!("…{tail}")
 }
 
 #[cfg(test)]
