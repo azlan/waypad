@@ -1,0 +1,770 @@
+//! Lightweight syntax highlighting: a line-oriented, stateful lexer
+//! for the languages a text editor commonly opens.
+//!
+//! The lexer is deliberately small (no parsing, no grammar): per line
+//! it emits non-overlapping `(char_start, char_end, kind)` spans and
+//! carries multi-line state (block comments, continued strings) to
+//! the next line. Rendering caches one state per line in [`LexCache`]
+//! so only lines up to the visible range are ever lexed.
+
+use std::path::Path;
+
+use crate::ui::Rgb;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    Plain,
+    Rust,
+    C,
+    Cpp,
+    Python,
+    JavaScript,
+    TypeScript,
+    Json,
+    Shell,
+    Toml,
+    Markdown,
+    Html,
+    Css,
+    Sql,
+    Yaml,
+    Go,
+    Java,
+}
+
+impl Lang {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::Plain => "Plain Text",
+            Lang::Rust => "Rust",
+            Lang::C => "C",
+            Lang::Cpp => "C++",
+            Lang::Python => "Python",
+            Lang::JavaScript => "JavaScript",
+            Lang::TypeScript => "TypeScript",
+            Lang::Json => "JSON",
+            Lang::Shell => "Shell",
+            Lang::Toml => "TOML",
+            Lang::Markdown => "Markdown",
+            Lang::Html => "HTML/XML",
+            Lang::Css => "CSS",
+            Lang::Sql => "SQL",
+            Lang::Yaml => "YAML",
+            Lang::Go => "Go",
+            Lang::Java => "Java",
+        }
+    }
+}
+
+/// Language from a file name/extension.
+pub fn detect(path: Option<&Path>) -> Lang {
+    let Some(path) = path else {
+        return Lang::Plain;
+    };
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" => Lang::Rust,
+        "c" | "h" => Lang::C,
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Lang::Cpp,
+        "py" | "pyw" => Lang::Python,
+        "js" | "mjs" | "cjs" | "jsx" => Lang::JavaScript,
+        "ts" | "tsx" | "mts" => Lang::TypeScript,
+        "json" | "jsonc" => Lang::Json,
+        "sh" | "bash" | "zsh" | "fish" => Lang::Shell,
+        "toml" => Lang::Toml,
+        "md" | "markdown" => Lang::Markdown,
+        "html" | "htm" | "xml" | "svg" | "xhtml" => Lang::Html,
+        "css" | "scss" | "less" => Lang::Css,
+        "sql" => Lang::Sql,
+        "yaml" | "yml" => Lang::Yaml,
+        "go" => Lang::Go,
+        "java" | "kt" | "kts" => Lang::Java,
+        _ => Lang::Plain,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Plain,
+    Comment,
+    Str,
+    Keyword,
+    Number,
+    Function,
+    Preproc,
+    Operator,
+}
+
+/// Token colours for the light/dark editor backgrounds (independent of
+/// the widget palette: the editor surface is white or near-black).
+pub fn color(kind: TokenKind, dark: bool) -> Rgb {
+    let c = |r: f64, g: f64, b: f64| (r / 255.0, g / 255.0, b / 255.0);
+    if dark {
+        match kind {
+            TokenKind::Plain => c(220.0, 220.0, 220.0),
+            TokenKind::Comment => c(110.0, 140.0, 110.0),
+            TokenKind::Str => c(206.0, 145.0, 120.0),
+            TokenKind::Keyword => c(140.0, 175.0, 240.0),
+            TokenKind::Number => c(220.0, 175.0, 110.0),
+            TokenKind::Function => c(190.0, 170.0, 245.0),
+            TokenKind::Preproc => c(220.0, 170.0, 130.0),
+            TokenKind::Operator => c(180.0, 190.0, 200.0),
+        }
+    } else {
+        match kind {
+            TokenKind::Plain => c(35.0, 38.0, 41.0),
+            TokenKind::Comment => c(100.0, 120.0, 100.0),
+            TokenKind::Str => c(163.0, 21.0, 21.0),
+            TokenKind::Keyword => c(0.0, 60.0, 160.0),
+            TokenKind::Number => c(128.0, 64.0, 0.0),
+            TokenKind::Function => c(90.0, 60.0, 150.0),
+            TokenKind::Preproc => c(150.0, 90.0, 0.0),
+            TokenKind::Operator => c(90.0, 95.0, 100.0),
+        }
+    }
+}
+
+/// Lexer state carried from the start of one line to the next.
+#[derive(Clone, Debug, Default)]
+pub struct LexState {
+    /// Open multi-line construct: closing delimiter + span kind.
+    block: Option<(&'static str, TokenKind)>,
+    /// Unterminated single-line string continued on the next line.
+    string: Option<char>,
+}
+
+/// Per-line lexer states of one document, rebuilt lazily.
+pub struct LexCache {
+    revision: u64,
+    lang: Lang,
+    /// `states[i]` = lexer state at the *start* of line i.
+    states: Vec<LexState>,
+}
+
+impl LexCache {
+    pub fn new() -> Self {
+        Self {
+            revision: u64::MAX,
+            lang: Lang::Plain,
+            states: vec![LexState::default()],
+        }
+    }
+
+    /// Drop the cache when the document or language changed.
+    pub fn reset_if_needed(&mut self, lang: Lang, revision: u64) {
+        if self.lang != lang || self.revision != revision {
+            self.lang = lang;
+            self.revision = revision;
+            self.states.clear();
+            self.states.push(LexState::default());
+        }
+    }
+
+    /// Make sure the state at the start of `line` is known, lexing
+    /// every preceding line once.
+    pub fn ensure_upto(&mut self, buffer: &waypad_core::TextBuffer, line: usize) {
+        while self.states.len() <= line {
+            let i = self.states.len() - 1;
+            let mut st = self.states[i].clone();
+            lex_line(self.lang, buffer.line(i), &mut st);
+            self.states.push(st);
+        }
+    }
+
+    /// State at the start of `line` (call `ensure_upto` first).
+    pub fn start_state(&self, line: usize) -> LexState {
+        self.states.get(line).cloned().unwrap_or_default()
+    }
+
+    /// Number of lines lexed so far (tests).
+    pub fn lexed_lines(&self) -> usize {
+        self.states.len()
+    }
+}
+
+impl Default for LexCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct Spec {
+    line_comments: &'static [&'static str],
+    block: Option<(&'static str, &'static str)>,
+    quotes: &'static [char],
+    keywords: &'static [&'static str],
+    /// `#` at line start is a preprocessor directive (C family).
+    preproc_hash: bool,
+    /// Python-style triple-quoted strings.
+    triple_quotes: bool,
+}
+
+const C_KW: &[&str] = &[
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+    "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
+    "register", "return", "short", "signed", "sizeof", "static", "struct", "switch",
+    "typedef", "union", "unsigned", "void", "volatile", "while", "NULL", "true", "false",
+    "bool", "include", "define", "ifdef", "ifndef", "endif", "pragma",
+];
+
+const RUST_KW: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+    "trait", "true", "type", "unsafe", "use", "where", "while", "union", "i8", "i16",
+    "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32",
+    "f64", "bool", "char", "str", "String", "Vec", "Option", "Result", "Some", "None",
+    "Ok", "Err",
+];
+
+const PY_KW: &[&str] = &[
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+    "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return",
+    "True", "try", "while", "with", "yield", "match", "case",
+];
+
+const JS_KW: &[&str] = &[
+    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+    "default", "delete", "do", "else", "export", "extends", "false", "finally", "for",
+    "function", "if", "import", "in", "instanceof", "let", "new", "null", "of", "return",
+    "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined",
+    "var", "void", "while", "with", "yield", "interface", "type", "enum", "implements",
+    "private", "public", "protected", "readonly",
+];
+
+const SHELL_KW: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+    "esac", "in", "function", "return", "local", "export", "readonly", "shift", "source",
+    "echo", "cd", "exit", "set", "unset", "trap", "wait", "exec",
+];
+
+const TOML_KW: &[&str] = &["true", "false", "inf", "nan"];
+
+const GO_KW: &[&str] = &[
+    "break", "case", "chan", "const", "continue", "default", "defer", "else",
+    "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map",
+    "package", "range", "return", "select", "struct", "switch", "type", "var", "nil",
+    "true", "false", "int", "int64", "uint", "string", "bool", "byte", "rune",
+];
+
+const JAVA_KW: &[&str] = &[
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+    "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
+    "finally", "float", "for", "if", "implements", "import", "instanceof", "int",
+    "interface", "long", "new", "package", "private", "protected", "public", "return",
+    "short", "static", "super", "switch", "synchronized", "this", "throw", "throws",
+    "try", "void", "volatile", "while", "true", "false", "null", "var", "record",
+    "fun", "val",
+];
+
+const SQL_KW: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
+    "CREATE", "TABLE", "DROP", "ALTER", "ADD", "INDEX", "JOIN", "LEFT", "RIGHT", "INNER",
+    "OUTER", "ON", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "AS", "AND", "OR",
+    "NOT", "NULL", "IS", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END",
+    "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DISTINCT", "UNION", "ALL", "EXISTS",
+    "select", "from", "where", "insert", "into", "values", "update", "set", "delete",
+    "create", "table", "join", "on", "group", "by", "order", "limit", "as", "and", "or",
+    "not", "null",
+];
+
+const CSS_KW: &[&str] = &[
+    "important", "media", "import", "supports", "keyframes", "from", "to", "px", "em",
+    "rem", "vh", "vw", "auto", "none", "block", "flex", "grid", "inline", "absolute",
+    "relative", "fixed", "sticky", "inherit", "initial", "unset",
+];
+
+const YAML_KW: &[&str] = &["true", "false", "null", "yes", "no", "on", "off"];
+
+fn spec(lang: Lang) -> Option<&'static Spec> {
+    macro_rules! spec {
+        ($lc:expr, $blk:expr, $q:expr, $kw:expr, $pp:expr, $tq:expr) => {
+            &Spec {
+                line_comments: $lc,
+                block: $blk,
+                quotes: $q,
+                keywords: $kw,
+                preproc_hash: $pp,
+                triple_quotes: $tq,
+            }
+        };
+    }
+    let s: &'static Spec = match lang {
+        Lang::Rust => spec!(&["//"], Some(("/*", "*/")), &['"'], RUST_KW, false, false),
+        Lang::C => spec!(&["//"], Some(("/*", "*/")), &['"'], C_KW, true, false),
+        Lang::Cpp => spec!(&["//"], Some(("/*", "*/")), &['"'], C_KW, true, false),
+        Lang::Python => spec!(&["#"], None, &['"', '\''], PY_KW, false, true),
+        Lang::JavaScript => spec!(&["//"], Some(("/*", "*/")), &['"', '\'', '`'], JS_KW, false, false),
+        Lang::TypeScript => spec!(&["//"], Some(("/*", "*/")), &['"', '\'', '`'], JS_KW, false, false),
+        Lang::Json => spec!(&[], None, &['"'], &["true", "false", "null"], false, false),
+        Lang::Shell => spec!(&["#"], None, &['"', '\''], SHELL_KW, false, false),
+        Lang::Toml => spec!(&["#"], None, &['"', '\''], TOML_KW, false, false),
+        Lang::Go => spec!(&["//"], Some(("/*", "*/")), &['"', '`'], GO_KW, false, false),
+        Lang::Java => spec!(&["//"], Some(("/*", "*/")), &['"'], JAVA_KW, false, false),
+        Lang::Css => spec!(&[], Some(("/*", "*/")), &['"', '\''], CSS_KW, false, false),
+        Lang::Sql => spec!(&["--"], Some(("/*", "*/")), &['\'', '"'], SQL_KW, false, false),
+        Lang::Yaml => spec!(&["#"], None, &['"', '\''], YAML_KW, false, false),
+        _ => return None,
+    };
+    Some(s)
+}
+
+fn chars_of(s: &str) -> Vec<char> {
+    s.chars().collect()
+}
+
+fn starts_with(chars: &[char], at: usize, pat: &str) -> bool {
+    let p = chars_of(pat);
+    at + p.len() <= chars.len() && chars[at..at + p.len()] == p[..]
+}
+
+fn find_seq(chars: &[char], from: usize, pat: &str) -> Option<usize> {
+    let p = chars_of(pat);
+    if p.is_empty() {
+        return Some(from);
+    }
+    (from..=chars.len().saturating_sub(p.len())).find(|&i| chars[i..i + p.len()] == p[..])
+}
+
+fn string_end(chars: &[char], from: usize, quote: char) -> Option<usize> {
+    let mut i = from;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Tokenise one line, updating the carried state.
+pub fn lex_line(lang: Lang, line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)> {
+    match lang {
+        Lang::Markdown => return lex_markdown(line, st),
+        Lang::Html => return lex_html(line, st),
+        _ => {}
+    }
+    let len = line.chars().count();
+    let Some(sp) = spec(lang) else {
+        return vec![(0, len, TokenKind::Plain)];
+    };
+    let chars = chars_of(line);
+    let mut out: Vec<(usize, usize, TokenKind)> = Vec::new();
+    let mut i = 0usize;
+
+    // Continue a multi-line construct from the previous line.
+    if let Some((close, kind)) = st.block {
+        match find_seq(&chars, 0, close) {
+            Some(pos) => {
+                let end = pos + close.chars().count();
+                out.push((0, end, kind));
+                st.block = None;
+                i = end;
+            }
+            None => return vec![(0, len, kind)],
+        }
+    }
+    if let Some(q) = st.string {
+        match string_end(&chars, 0, q) {
+            Some(end) => {
+                out.push((0, end, TokenKind::Str));
+                st.string = None;
+                i = end;
+            }
+            None => return vec![(0, len, TokenKind::Str)],
+        }
+    }
+
+    while i < chars.len() {
+        // Line comment.
+        if sp.line_comments.iter().any(|lc| starts_with(&chars, i, lc)) {
+            out.push((i, len, TokenKind::Comment));
+            break;
+        }
+        // Block comment.
+        if let Some((open, close)) = sp.block {
+            if starts_with(&chars, i, open) {
+                let after_open = i + open.chars().count();
+                if let Some(pos) = find_seq(&chars, after_open, close) {
+                    let end = pos + close.chars().count();
+                    out.push((i, end, TokenKind::Comment));
+                    i = end;
+                } else {
+                    out.push((i, len, TokenKind::Comment));
+                    st.block = Some((close, TokenKind::Comment));
+                    i = len;
+                }
+                continue;
+            }
+        }
+        let c = chars[i];
+        // Strings (with Python triple-quote support).
+        if sp.quotes.contains(&c) {
+            if sp.triple_quotes && i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
+                let close: &'static str = match c {
+                    '"' => "\"\"\"",
+                    _ => "'''",
+                };
+                if let Some(pos) = find_seq(&chars, i + 3, close) {
+                    let end = pos + 3;
+                    out.push((i, end, TokenKind::Str));
+                    i = end;
+                } else {
+                    out.push((i, len, TokenKind::Str));
+                    st.block = Some((close, TokenKind::Str));
+                    i = len;
+                }
+                continue;
+            }
+            match string_end(&chars, i + 1, c) {
+                Some(end) => {
+                    out.push((i, end, TokenKind::Str));
+                    i = end;
+                }
+                None => {
+                    out.push((i, len, TokenKind::Str));
+                    st.string = Some(c);
+                    i = len;
+                }
+            }
+            continue;
+        }
+        // Preprocessor directive.
+        if sp.preproc_hash
+            && c == '#'
+            && chars[..i].iter().all(|ch| ch.is_whitespace())
+        {
+            out.push((i, len, TokenKind::Preproc));
+            i = len;
+            break;
+        }
+        // Number.
+        if c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric()
+                    || chars[i] == '.'
+                    || chars[i] == '_'
+                    || ((chars[i] == '+' || chars[i] == '-')
+                        && matches!(chars[i - 1], 'e' | 'E')))
+            {
+                i += 1;
+            }
+            out.push((start, i, TokenKind::Number));
+            continue;
+        }
+        // Identifier / keyword / function call.
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let kind = if sp.keywords.contains(&word.as_str()) {
+                TokenKind::Keyword
+            } else if chars.get(i) == Some(&'(') {
+                TokenKind::Function
+            } else {
+                TokenKind::Plain
+            };
+            out.push((start, i, kind));
+            continue;
+        }
+        // Operator / punctuation.
+        if "!%&*+-/=<>?@^|~:;,.{}[]()".contains(c) {
+            out.push((i, i + 1, TokenKind::Operator));
+            i += 1;
+            continue;
+        }
+        out.push((i, i + 1, TokenKind::Plain));
+        i += 1;
+    }
+    merge(out)
+}
+
+fn merge(spans: Vec<(usize, usize, TokenKind)>) -> Vec<(usize, usize, TokenKind)> {
+    let mut out: Vec<(usize, usize, TokenKind)> = Vec::with_capacity(spans.len());
+    for (s, e, k) in spans {
+        if s >= e {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.1 == s && last.2 == k {
+                last.1 = e;
+                continue;
+            }
+        }
+        out.push((s, e, k));
+    }
+    out
+}
+
+/// Markdown: fences, headings, quotes, list markers, inline code.
+fn lex_markdown(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)> {
+    let len = line.chars().count();
+    if st.block.is_some() {
+        if line.trim_start().starts_with("```") {
+            st.block = None;
+            return vec![(0, len, TokenKind::Keyword)];
+        }
+        return vec![(0, len, TokenKind::Str)];
+    }
+    if line.trim_start().starts_with("```") {
+        st.block = Some(("```", TokenKind::Str));
+        return vec![(0, len, TokenKind::Keyword)];
+    }
+    let chars = chars_of(line);
+    let first = chars.iter().position(|c| !c.is_whitespace()).unwrap_or(len);
+    if chars[first..].starts_with(&['#']) {
+        return vec![(0, len, TokenKind::Keyword)];
+    }
+    if chars[first..].starts_with(&['>']) {
+        return vec![(0, len, TokenKind::Comment)];
+    }
+    if chars[first..].starts_with(&['-']) || chars[first..].starts_with(&['*']) {
+        return vec![(0, (first + 1).min(len), TokenKind::Operator)];
+    }
+    // Inline `code` spans.
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            if let Some(close) = chars[i + 1..].iter().position(|c| *c == '`') {
+                let end = i + 1 + close + 1;
+                out.push((i, end, TokenKind::Str));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if out.is_empty() {
+        out.push((0, len, TokenKind::Plain));
+    }
+    out
+}
+
+/// HTML/XML: tags, attribute strings, comments.
+fn lex_html(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)> {
+    let len = line.chars().count();
+    let chars = chars_of(line);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    if let Some((close, kind)) = st.block {
+        match find_seq(&chars, 0, close) {
+            Some(pos) => {
+                let end = pos + close.chars().count();
+                out.push((0, end, kind));
+                st.block = None;
+                i = end;
+            }
+            None => return vec![(0, len, kind)],
+        }
+    }
+    while i < chars.len() {
+        if starts_with(&chars, i, "<!--") {
+            if let Some(pos) = find_seq(&chars, i + 4, "-->") {
+                let end = pos + 3;
+                out.push((i, end, TokenKind::Comment));
+                i = end;
+            } else {
+                out.push((i, len, TokenKind::Comment));
+                st.block = Some(("-->", TokenKind::Comment));
+                i = len;
+            }
+            continue;
+        }
+        if chars[i] == '<' {
+            // Tag: colour the name as keyword, quoted attribute values as strings.
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '/' {
+                j += 1;
+            }
+            let name_start = j;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '-' || chars[j] == '_' || chars[j] == ':' || chars[j] == '!') {
+                j += 1;
+            }
+            out.push((i, j, TokenKind::Plain));
+            if name_start < j {
+                out.push((name_start, j, TokenKind::Keyword));
+            }
+            // Attributes until '>'.
+            while j < chars.len() && chars[j] != '>' {
+                if chars[j] == '"' || chars[j] == '\'' {
+                    let q = chars[j];
+                    match string_end(&chars, j + 1, q) {
+                        Some(end) => {
+                            out.push((j, end, TokenKind::Str));
+                            j = end;
+                        }
+                        None => {
+                            out.push((j, len, TokenKind::Str));
+                            st.string = Some(q);
+                            j = len;
+                        }
+                    }
+                } else {
+                    let start = j;
+                    j += 1;
+                    while j < chars.len() && chars[j] != '>' && chars[j] != '"' && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    out.push((start, j, TokenKind::Plain));
+                }
+            }
+            if j < chars.len() && chars[j] == '>' {
+                out.push((j, j + 1, TokenKind::Plain));
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < chars.len() && chars[i] != '<' {
+            i += 1;
+        }
+        out.push((start, i, TokenKind::Plain));
+    }
+    merge(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(lang: Lang, line: &str) -> Vec<(usize, usize, TokenKind)> {
+        let mut st = LexState::default();
+        lex_line(lang, line, &mut st)
+    }
+
+    #[test]
+    fn detects_languages() {
+        assert_eq!(detect(Some(Path::new("a.rs"))), Lang::Rust);
+        assert_eq!(detect(Some(Path::new("a.PY"))), Lang::Python);
+        assert_eq!(detect(Some(Path::new("x.json"))), Lang::Json);
+        assert_eq!(detect(Some(Path::new("x.unknown"))), Lang::Plain);
+        assert_eq!(detect(None), Lang::Plain);
+    }
+
+    #[test]
+    fn rust_line_tokens() {
+        let spans = kinds(Lang::Rust, "let x = 42; // answer");
+        let word = |s: usize, e: usize| -> String {
+            "let x = 42; // answer".chars().skip(s).take(e - s).collect()
+        };
+        assert!(spans
+            .iter()
+            .any(|(s, e, k)| *k == TokenKind::Keyword && word(*s, *e) == "let"));
+        assert!(spans
+            .iter()
+            .any(|(s, e, k)| *k == TokenKind::Number && word(*s, *e) == "42"));
+        assert!(spans.iter().any(|(s, _, k)| *k == TokenKind::Comment && *s == 12));
+    }
+
+    #[test]
+    fn rust_block_comment_spans_lines() {
+        let mut st = LexState::default();
+        let out = lex_line(Lang::Rust, "fn a() {} /* start", &mut st);
+        assert_eq!(out.last().unwrap().2, TokenKind::Comment);
+        assert!(st.block.is_some());
+        let out = lex_line(Lang::Rust, "still comment", &mut st);
+        assert_eq!(out, vec![(0, 13, TokenKind::Comment)]);
+        let out = lex_line(Lang::Rust, "end */ let b = 1;", &mut st);
+        assert_eq!(out[0].2, TokenKind::Comment);
+        assert!(st.block.is_none());
+        assert!(out.iter().any(|(_, _, k)| *k == TokenKind::Keyword));
+    }
+
+    #[test]
+    fn unterminated_string_continues() {
+        let mut st = LexState::default();
+        let out = lex_line(Lang::Rust, "let s = \"abc", &mut st);
+        assert_eq!(out.last().unwrap().2, TokenKind::Str);
+        assert!(st.string.is_some());
+        let out = lex_line(Lang::Rust, "def\";", &mut st);
+        assert_eq!(out[0].2, TokenKind::Str);
+        assert!(st.string.is_none());
+    }
+
+    #[test]
+    fn python_triple_quote() {
+        let mut st = LexState::default();
+        let out = lex_line(Lang::Python, "x = \"\"\"doc", &mut st);
+        assert_eq!(out.last().unwrap().2, TokenKind::Str);
+        assert!(st.block.is_some());
+        let out = lex_line(Lang::Python, "more doc", &mut st);
+        assert_eq!(out, vec![(0, 8, TokenKind::Str)]);
+        let out = lex_line(Lang::Python, "end\"\"\" + 1", &mut st);
+        assert_eq!(out[0].2, TokenKind::Str);
+        assert!(st.block.is_none());
+    }
+
+    #[test]
+    fn json_strings_and_literals() {
+        let spans = kinds(Lang::Json, "{\"key\": true, \"n\": 12}");
+        assert!(spans.iter().any(|(_, _, k)| *k == TokenKind::Str));
+        assert!(spans.iter().any(|(_, _, k)| *k == TokenKind::Keyword));
+        assert!(spans.iter().any(|(_, _, k)| *k == TokenKind::Number));
+    }
+
+    #[test]
+    fn markdown_fence_state() {
+        let mut st = LexState::default();
+        assert_eq!(lex_line(Lang::Markdown, "```rust", &mut st)[0].2, TokenKind::Keyword);
+        assert_eq!(lex_line(Lang::Markdown, "let x = 1;", &mut st)[0].2, TokenKind::Str);
+        assert_eq!(lex_line(Lang::Markdown, "```", &mut st)[0].2, TokenKind::Keyword);
+        assert_eq!(lex_line(Lang::Markdown, "# Title", &mut st)[0].2, TokenKind::Keyword);
+    }
+
+    #[test]
+    fn html_tag_and_comment() {
+        let mut st = LexState::default();
+        let spans = lex_line(Lang::Html, "<div class=\"x\">hi</div>", &mut st);
+        assert!(spans.iter().any(|(_, _, k)| *k == TokenKind::Keyword));
+        assert!(spans.iter().any(|(_, _, k)| *k == TokenKind::Str));
+        let spans = lex_line(Lang::Html, "<!-- open", &mut st);
+        assert_eq!(spans.last().unwrap().2, TokenKind::Comment);
+        assert!(st.block.is_some());
+    }
+
+    #[test]
+    fn spans_cover_without_overlap() {
+        let mut st = LexState::default();
+        for line in ["fn main() { let x: u32 = 1; }", "// done", "/* a", "b */"] {
+            let spans = lex_line(Lang::Rust, line, &mut st);
+            let mut at = 0;
+            for (s, e, _) in spans {
+                assert!(s >= at, "overlap at {s} < {at}");
+                assert!(e > s);
+                at = e;
+            }
+        }
+    }
+
+    #[test]
+    fn cache_states_per_line() {
+        let buf = waypad_core::TextBuffer::from_text("/* a\nb */\nlet x = 1;");
+        let mut cache = LexCache::new();
+        cache.reset_if_needed(Lang::Rust, 7);
+        cache.ensure_upto(&buf, 2);
+        assert_eq!(cache.lexed_lines(), 3);
+        // Line 1 starts inside a block comment; line 2 does not.
+        let mut st = cache.start_state(1);
+        assert_eq!(lex_line(Lang::Rust, "b */", &mut st)[0].2, TokenKind::Comment);
+        // A revision change drops the cache.
+        cache.reset_if_needed(Lang::Rust, 8);
+        assert_eq!(cache.lexed_lines(), 1);
+    }
+}

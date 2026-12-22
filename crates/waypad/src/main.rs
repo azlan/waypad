@@ -6,6 +6,7 @@
 
 mod app;
 mod editor;
+mod syntax;
 mod ui;
 
 use std::fs::File;

@@ -237,7 +237,8 @@ fn rgba(c: crate::ui::Rgb, a: f64) -> (f64, f64, f64, f64) {
 }
 
 /// Draw one editor view. `active` controls caret/current-line chrome;
-/// `matches` are find-bar hits to tint (only for the active tab).
+/// `matches` are find-bar hits to tint (only for the active tab);
+/// `syntax` enables per-line highlighting when the language is known.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
@@ -249,6 +250,7 @@ pub fn draw(
     style: &EditorStyle,
     active: bool,
     blink: bool,
+    syntax: Option<(crate::syntax::Lang, &mut crate::syntax::LexCache)>,
 ) {
     use crate::ui::Rgb;
     let m = metrics(ui, doc, rect, style);
@@ -265,6 +267,11 @@ pub fn draw(
     let last = (first + count).min(doc.len_lines());
     let sel = doc.selection_range();
     let caret_line = doc.caret.line;
+    let dark = pal.field_bg.0 + pal.field_bg.1 + pal.field_bg.2 < 1.5;
+    let (syn_lang, mut syn_cache) = match syntax {
+        Some((l, c)) => (l, Some(c)),
+        None => (crate::syntax::Lang::Plain, None),
+    };
 
     ui.ctx.save();
     ui.ctx.rectangle(m.text_x, rect.y, m.text_w, rect.h);
@@ -335,14 +342,37 @@ pub fn draw(
                 }
             }
         }
-        ui.text(
-            m.text_x - scroll_x,
-            y + (m.line_h - m.text_h) / 2.0,
-            &expanded,
-            FontKind::Mono,
-            m.font_size,
-            pal.text,
-        );
+        let text_y = y + (m.line_h - m.text_h) / 2.0;
+        if let Some(cache) = syn_cache.as_mut() {
+            cache.reset_if_needed(syn_lang, doc.revision);
+            cache.ensure_upto(&doc.buffer, line_i);
+            let mut st = cache.start_state(line_i);
+            for (s, e, kind) in crate::syntax::lex_line(syn_lang, line, &mut st) {
+                if s >= e {
+                    continue;
+                }
+                let ds = display_col(line, s, m.tab_width);
+                let de = display_col(line, e.min(char_len(line)), m.tab_width);
+                let seg = &expanded[byte_of(&expanded, ds)..byte_of(&expanded, de)];
+                ui.text(
+                    m.text_x - scroll_x + x_of_display(ui, &expanded, ds, m.font_size),
+                    text_y,
+                    seg,
+                    FontKind::Mono,
+                    m.font_size,
+                    crate::syntax::color(kind, dark),
+                );
+            }
+        } else {
+            ui.text(
+                m.text_x - scroll_x,
+                text_y,
+                &expanded,
+                FontKind::Mono,
+                m.font_size,
+                pal.text,
+            );
+        }
         if style.show_line_numbers {
             let num = (line_i + 1).to_string();
             let nw = ui.measure(&num, FontKind::Sans, 12.0);

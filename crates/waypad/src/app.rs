@@ -41,6 +41,8 @@ pub struct Tab {
     pub backup: Option<String>,
     /// Document revision at the last backup write.
     pub backup_rev: u64,
+    /// Per-line lexer states for syntax highlighting.
+    pub lex: crate::syntax::LexCache,
 }
 
 impl Tab {
@@ -52,6 +54,7 @@ impl Tab {
             scroll_x: 0.0,
             backup: None,
             backup_rev: rev,
+            lex: crate::syntax::LexCache::new(),
         }
     }
 }
@@ -421,6 +424,7 @@ impl App {
                 scroll_x: 0.0,
                 backup: Some(r.name),
                 backup_rev: 0,
+                lex: crate::syntax::LexCache::new(),
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -1660,6 +1664,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         } else {
             None
         },
+        lex: crate::syntax::LexCache::new(),
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2168,6 +2173,12 @@ fn draw_pane(
             }
         }
         let active = is_focused_pane && is_current && !fcx.modal;
+        let lang = crate::syntax::detect(tab.doc.path.as_deref());
+        let syn = if lang == crate::syntax::Lang::Plain {
+            None
+        } else {
+            Some((lang, &mut tab.lex))
+        };
         editor::draw(
             ui,
             &tab.doc,
@@ -2178,6 +2189,7 @@ fn draw_pane(
             style,
             active,
             fcx.blink,
+            syn,
         );
     }
 }
@@ -2362,6 +2374,10 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     parts.push(format!("{} lines", doc.len_lines()));
     parts.push("UTF-8".to_string());
     parts.push(doc.line_ending.label().to_string());
+    let lang = crate::syntax::detect(doc.path.as_deref());
+    if lang != crate::syntax::Lang::Plain {
+        parts.push(lang.name().to_string());
+    }
     if doc.dirty {
         parts.push("Modified".to_string());
     }
@@ -2728,6 +2744,8 @@ mod tests {
             doc.insert(&src);
             doc.set_caret(Pos::new(8, 4), false);
             doc.move_caret(waypad_core::Movement::End, true, 10);
+            // Give it a file name so syntax detection picks Rust.
+            doc.path = Some(std::path::PathBuf::from("/tmp/waypad-demo.rs"));
         }
         app.split_pane(SplitDir::Row);
         app.active_doc_mut()
