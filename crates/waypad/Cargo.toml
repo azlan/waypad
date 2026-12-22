@@ -1,0 +1,20 @@
+[package]
+name = "waypad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "waypad text editor frontend (direct Wayland + Cairo)"
+
+[dependencies]
+waypad-core.workspace = true
+wayland-client = "0.31"
+wayland-cursor = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+cairo-rs = { version = "0.22", features = ["png"] }
+xkbcommon = "0.9"
+libc = "0.2"
+rfd = "0.15"
+
+[[bin]]
+name = "waypad"
+path = "src/main.rs"

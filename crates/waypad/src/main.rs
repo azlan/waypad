@@ -1,0 +1,1390 @@
+//! waypad -- direct Wayland + Cairo text editor.
+//!
+//! Frontend split: this file owns the Wayland connection and window
+//! plumbing, `app.rs` the editor model and drawing, `editor.rs` the
+//! text view, and `ui.rs` the vendored hhd widget toolkit.
+
+mod app;
+mod editor;
+mod ui;
+
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use wayland_client::{
+    delegate_noop,
+    protocol::{
+        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
+    },
+    Connection, Dispatch, QueueHandle, WEnum,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::Shape as CursorShapeEnum,
+    wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use xkbcommon::xkb::{
+    self, Context, KeyDirection, Keymap, State, STATE_MODS_DEPRESSED, STATE_MODS_LATCHED,
+    STATE_MODS_LOCKED,
+};
+
+use app::{Dialog, FindState, Pane, SplitterHit};
+use ui::UiState;
+use waypad_core::{Paths, Store};
+
+// ---------------------------------------------------------------- SHM pool
+
+struct PoolData {
+    file: File,
+    pool: wl_shm_pool::WlShmPool,
+    buffers: [wl_buffer::WlBuffer; 2],
+    busy: [bool; 2],
+    w: u32,
+    h: u32,
+    gen: usize,
+}
+
+struct Kbd {
+    state: State,
+    ctrl_mask: u32,
+    shift_mask: u32,
+    alt_mask: u32,
+}
+
+struct CursorDevice {
+    pointer: wl_pointer::WlPointer,
+    device: WpCursorShapeDeviceV1,
+    enter_serial: u32,
+    shape: Option<CursorShape>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+enum CursorShape {
+    Arrow,
+    Text,
+    Pointer,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
+}
+
+/// Client-side key repeat (Wayland compositors do not repeat keys).
+#[derive(Clone)]
+pub struct KeyRepeat {
+    pub sym: u32,
+    pub utf8: String,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub next: Instant,
+    pub interval: Duration,
+}
+
+pub struct App {
+    pub running: bool,
+    pub quitting: bool,
+    // wayland objects
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    surface: Option<wl_surface::WlSurface>,
+    xdg_surface: Option<xdg_surface::XdgSurface>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    toplevel_decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<Kbd>,
+    keyboard_proxy: Option<wl_keyboard::WlKeyboard>,
+    pointer_proxy: Option<wl_pointer::WlPointer>,
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    data_source: Option<wl_data_source::WlDataSource>,
+    clipboard_text: String,
+    own_clipboard: bool,
+    data_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>, bool)>,
+    pending_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    expect_own_offer: bool,
+    serial: u32,
+    // cursor
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    cursor_devices: Vec<CursorDevice>,
+    cursor_theme: Option<wayland_cursor::CursorTheme>,
+    cursor_surface: Option<wl_surface::WlSurface>,
+    cursor_shape: Option<CursorShape>,
+    last_enter_serial: u32,
+    // window
+    pub scale: i32,
+    applied_scale: i32,
+    pub size: (u32, u32),
+    pub configured: bool,
+    pool: Option<PoolData>,
+    next_pool_gen: usize,
+    pub pending_redraw: bool,
+    pub dirty: bool,
+    last_title: String,
+    maximize_pending: bool,
+    toplevel_maximized: bool,
+    // ui + app model (defined in app.rs)
+    pub ui: UiState,
+    pub panes: Vec<Pane>,
+    pub layout: waypad_core::LayoutNode,
+    pub active_pane: usize,
+    pub settings: waypad_core::EditorSettings,
+    pub untitled_counter: usize,
+    pub splitters: Vec<SplitterHit>,
+    pub dragging_split: Option<Vec<usize>>,
+    pub find: FindState,
+    pub dialog: Option<Dialog>,
+    pub status_msg: Option<String>,
+    pub store: Store,
+    pub session_dirty: bool,
+    pub backup_due: bool,
+    pub last_autosave: Instant,
+    pub left_down: bool,
+    pub last_click: Option<(Instant, f64, f64)>,
+    pub blink_visible: bool,
+    pub blink_last: Instant,
+    pub repeat: Option<KeyRepeat>,
+    pub file_counter: usize,
+    // editor/app state shared with app.rs
+    pub normal_size: (u32, u32),
+    pub shift_down: bool,
+    pub press_double: bool,
+    pub selecting: Option<(usize, usize)>,
+    pub pending_ensure: bool,
+    pub conn_stored: Option<Connection>,
+    pub qh_stored: Option<QueueHandle<App>>,
+    /// Held for the process lifetime: the session-state flock.
+    pub session_lock: Option<File>,
+    /// False when another instance owns the state (or --no-session).
+    pub persist_enabled: bool,
+}
+
+// ---------------------------------------------------------------- timers
+
+impl App {
+    /// Milliseconds until the next timed action (blink, repeat,
+    /// autosave) or -1 when nothing is pending.
+    pub fn next_timeout_ms(&self) -> i32 {
+        let mut t: i64 = 1_000_000;
+        if self.ui.focus.is_none() && self.dialog.is_none() {
+            let elapsed = self.blink_last.elapsed().as_millis() as i64;
+            t = t.min((530 - elapsed).clamp(0, 530));
+        }
+        if let Some(r) = &self.repeat {
+            let elapsed = r.next.saturating_duration_since(Instant::now()).as_millis() as i64;
+            t = t.min(elapsed.max(0));
+        }
+        if self.backup_due || self.session_dirty {
+            let elapsed = self.last_autosave.elapsed().as_millis() as i64;
+            t = t.min((250 - elapsed).clamp(0, 250));
+        }
+        if t >= 1_000_000 {
+            -1
+        } else {
+            t as i32
+        }
+    }
+
+    /// Run due timer work: caret blink toggle, key repeat, autosave.
+    pub fn tick(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        if self.ui.focus.is_none()
+            && self.dialog.is_none()
+            && self.blink_last.elapsed() >= Duration::from_millis(530)
+        {
+            self.blink_visible = !self.blink_visible;
+            self.blink_last = Instant::now();
+            self.dirty = true;
+        }
+        let mut fired = false;
+        if let Some(r) = &mut self.repeat {
+            let mut n = 0;
+            while r.next <= Instant::now() && n < 8 {
+                r.next += r.interval;
+                n += 1;
+            }
+            if n > 0 {
+                fired = true;
+            }
+        }
+        if fired {
+            if let Some(r) = self.repeat.clone() {
+                // Synthetic repeat: same path as a real key press,
+                // including text fields.
+                let (sym, utf8, ctrl, shift, alt) = (r.sym, r.utf8.clone(), r.ctrl, r.shift, r.alt);
+                if self.ui.focus.is_some() || self.dialog_field_focused() {
+                    self.ui.push_key(ui::KeyEv {
+                        sym,
+                        ctrl,
+                        shift,
+                        utf8,
+                    });
+                } else {
+                    self.on_key(qh, conn, sym, ctrl, shift, alt, &utf8);
+                }
+                self.dirty = true;
+            }
+        }
+        if (self.backup_due || self.session_dirty)
+            && self.last_autosave.elapsed() >= Duration::from_millis(250)
+        {
+            self.autosave();
+        }
+    }
+
+    pub fn reset_blink(&mut self) {
+        self.blink_visible = true;
+        self.blink_last = Instant::now();
+    }
+}
+
+// ---------------------------------------------------------------- window
+
+impl App {
+    fn init_xdg_surface(&mut self, qh: &QueueHandle<Self>) {
+        let Some(wm_base) = self.wm_base.as_ref() else {
+            return;
+        };
+        let Some(surface) = self.surface.clone() else {
+            return;
+        };
+        let xs = wm_base.get_xdg_surface(&surface, qh, ());
+        let tl = xs.get_toplevel(qh, ());
+        tl.set_app_id("waypad".to_string());
+        tl.set_title("waypad".to_string());
+        if let Some(dm) = self.decoration_manager.as_ref() {
+            let dec = dm.get_toplevel_decoration(&tl, qh, ());
+            dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            self.toplevel_decoration = Some(dec);
+        }
+        surface.commit();
+        self.xdg_surface = Some(xs);
+        self.toplevel = Some(tl);
+    }
+
+    fn maybe_init_xdg_surface(&mut self, qh: &QueueHandle<Self>) {
+        if self.xdg_surface.is_some() || self.surface.is_none() || self.wm_base.is_none() {
+            return;
+        }
+        self.init_xdg_surface(qh);
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        if self.last_title == title {
+            return;
+        }
+        self.last_title = title.to_string();
+        if let Some(tl) = self.toplevel.as_ref() {
+            tl.set_title(title.to_string());
+        }
+    }
+
+    pub fn toggle_maximized(&mut self) {
+        if let Some(tl) = self.toplevel.as_ref() {
+            if self.toplevel_maximized {
+                tl.unset_maximized();
+            } else {
+                tl.set_maximized();
+            }
+        }
+    }
+
+    // ---- redraw / pool ----
+
+    /// Returns true if a frame was drawn+presented. False means both
+    /// buffers are busy (or setup incomplete): the caller must
+    /// dispatch events instead of spinning.
+    fn redraw(&mut self, qh: &QueueHandle<Self>) -> bool {
+        if !self.configured || self.surface.is_none() || self.shm.is_none() {
+            return false;
+        }
+        let scale = self.scale.max(1) as u32;
+        let bw = self.size.0.max(1) * scale;
+        let bh = self.size.1.max(1) * scale;
+        let need_new = match &self.pool {
+            Some(p) if p.w == bw && p.h == bh => false,
+            // Resize: recreate the pool immediately even if buffers
+            // are busy. Waiting for releases here deadlocks (the
+            // compositor holds the old buffers until a new attach).
+            _ => true,
+        };
+        if need_new {
+            self.make_pool(qh, bw, bh);
+        }
+        let idx = {
+            let Some(p) = self.pool.as_ref() else {
+                return false;
+            };
+            if p.w != bw || p.h != bh {
+                return false;
+            }
+            if p.busy[0] && p.busy[1] {
+                self.pending_redraw = true;
+                return false;
+            }
+            if !p.busy[0] {
+                0
+            } else {
+                1
+            }
+        };
+        let mut img = match cairo::ImageSurface::create(cairo::Format::ARgb32, bw as i32, bh as i32)
+        {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        {
+            let ctx = cairo::Context::new(&img).unwrap();
+            ctx.scale(scale as f64, scale as f64);
+            // Clear before drawing: actions executed at the end of
+            // draw_frame may set dirty again.
+            self.dirty = false;
+            self.draw_frame(&ctx, self.size.0 as f64, self.size.1 as f64);
+        }
+        let Some(pool) = self.pool.as_mut() else {
+            return false;
+        };
+        let stride = img.stride() as usize;
+        let row_bytes = bw as usize * 4;
+        if let Ok(data) = img.data() {
+            for yy in 0..bh as usize {
+                let off = (idx * bw as usize * bh as usize * 4 + yy * row_bytes) as u64;
+                let _ = pool
+                    .file
+                    .write_all_at(&data[yy * stride..yy * stride + row_bytes], off);
+            }
+        }
+        let buffer = pool.buffers[idx].clone();
+        pool.busy[idx] = true;
+        let surface = self.surface.as_ref().unwrap().clone();
+        if self.applied_scale != self.scale {
+            surface.set_buffer_scale(self.scale.max(1));
+            self.applied_scale = self.scale;
+        }
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, bw as i32, bh as i32);
+        surface.commit();
+        self.pending_redraw = false;
+        true
+    }
+
+    fn make_pool(&mut self, qh: &QueueHandle<Self>, bw: u32, bh: u32) {
+        let Some(shm) = self.shm.as_ref() else {
+            return;
+        };
+        if let Some(old) = self.pool.take() {
+            old.buffers[0].destroy();
+            old.buffers[1].destroy();
+            old.pool.destroy();
+        }
+        let path = std::env::temp_dir().join(format!("waypad-{}.img", std::process::id()));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+        else {
+            return;
+        };
+        let _ = std::fs::remove_file(&path);
+        let one = (bw * bh * 4) as u64;
+        if file.set_len(one * 2).is_err() {
+            return;
+        }
+        let pool = shm.create_pool(file.as_fd(), (one * 2) as i32, qh, ());
+        let gen = self.next_pool_gen;
+        self.next_pool_gen = (self.next_pool_gen + 1) % 1024;
+        let mk = |qh: &QueueHandle<Self>, off: i32, ud: usize| {
+            pool.create_buffer(
+                off,
+                bw as i32,
+                bh as i32,
+                (bw * 4) as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                ud,
+            )
+        };
+        let buffers = [mk(qh, 0, gen * 2), mk(qh, one as i32, gen * 2 + 1)];
+        self.pool = Some(PoolData {
+            file,
+            pool,
+            buffers,
+            busy: [false, false],
+            w: bw,
+            h: bh,
+            gen,
+        });
+    }
+
+    // ---- clipboard ----
+
+    fn ensure_data_device(&mut self, qh: &QueueHandle<Self>) {
+        if self.data_device.is_some() {
+            return;
+        }
+        if let (Some(mgr), Some(seat)) = (self.data_manager.as_ref(), self.seat.as_ref()) {
+            self.data_device = Some(mgr.get_data_device(seat, qh, ()));
+        }
+    }
+
+    pub fn set_clipboard(&mut self, qh: &QueueHandle<Self>, text: String) {
+        self.clipboard_text = text;
+        self.own_clipboard = true;
+        let (Some(mgr), Some(dev)) = (self.data_manager.as_ref(), self.data_device.as_ref()) else {
+            return;
+        };
+        if let Some(old) = self.data_source.take() {
+            old.destroy();
+        }
+        let src = mgr.create_data_source(qh, ());
+        src.offer("text/plain;charset=utf-8".to_string());
+        src.offer("text/plain".to_string());
+        src.offer("UTF8_STRING".to_string());
+        dev.set_selection(Some(&src), self.serial);
+        self.expect_own_offer = true;
+        self.data_source = Some(src);
+    }
+
+    pub fn clipboard_text(&mut self, conn: &Connection) -> Option<String> {
+        if self.own_clipboard && self.data_offer.as_ref().is_some_and(|(_, _, own)| *own) {
+            return Some(self.clipboard_text.clone());
+        }
+        let (offer, mimes, _) = self.data_offer.as_ref()?;
+        let mime = [
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "STRING",
+        ]
+        .into_iter()
+        .find(|m| mimes.iter().any(|x| x.as_str() == *m))?
+        .to_string();
+        self.receive_offer_text(conn, offer, &mime)
+    }
+
+    fn receive_offer_text(
+        &self,
+        conn: &Connection,
+        offer: &wl_data_offer::WlDataOffer,
+        mime: &str,
+    ) -> Option<String> {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        unsafe {
+            let flags = libc::fcntl(fds[0], libc::F_GETFL);
+            libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        offer.receive(mime.to_string(), unsafe {
+            std::os::fd::BorrowedFd::borrow_raw(fds[1])
+        });
+        unsafe { libc::close(fds[1]) };
+        // Flush while the other side may be blocked writing.
+        let _ = conn.flush();
+        let mut rd = unsafe { File::from_raw_fd(fds[0]) };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut idle = 0;
+        for _ in 0..400 {
+            let mut pfd = libc::pollfd {
+                fd: rd.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let r = unsafe { libc::poll(&mut pfd, 1, 10) };
+            if r > 0 {
+                idle = 0;
+                match rd.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            } else {
+                // Give slow clipboard owners a few polls, then stop.
+                idle += 1;
+                if idle > 3 {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&out).into_owned())
+        }
+    }
+
+    // ---- cursor ----
+
+    fn note_pointer_enter(
+        &mut self,
+        pointer: &wl_pointer::WlPointer,
+        qh: &QueueHandle<Self>,
+        serial: u32,
+    ) {
+        if let Some(d) = self
+            .cursor_devices
+            .iter_mut()
+            .find(|d| &d.pointer == pointer)
+        {
+            d.enter_serial = serial;
+            return;
+        }
+        if let Some(manager) = self.cursor_shape_manager.clone() {
+            let device = manager.get_pointer(pointer, qh, ());
+            self.cursor_devices.push(CursorDevice {
+                pointer: pointer.clone(),
+                device,
+                enter_serial: serial,
+                shape: None,
+            });
+        }
+    }
+
+    fn update_pointer_cursor(
+        &mut self,
+        pointer: &wl_pointer::WlPointer,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        force: bool,
+    ) {
+        let (x, y) = self.ui.pointer;
+        let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
+        let in_link = self.ui.click_rects.iter().any(|r| r.contains(x, y));
+        let desired = if in_text {
+            CursorShape::Text
+        } else if in_link {
+            CursorShape::Pointer
+        } else if self.splitter_at(x, y).is_some() {
+            let dir = self.splitter_at(x, y).unwrap().dir;
+            match dir {
+                waypad_core::SplitDir::Row => CursorShape::EwResize,
+                waypad_core::SplitDir::Column => CursorShape::NsResize,
+            }
+        } else {
+            CursorShape::Arrow
+        };
+        if self.cursor_shape_manager.is_some() {
+            let pos = self
+                .cursor_devices
+                .iter()
+                .position(|d| &d.pointer == pointer);
+            if let Some(pos) = pos {
+                let d = &mut self.cursor_devices[pos];
+                if !force && d.shape == Some(desired) {
+                    return;
+                }
+                if d.enter_serial == 0 {
+                    return;
+                }
+                let shape = match desired {
+                    CursorShape::Arrow => CursorShapeEnum::Default,
+                    CursorShape::Text => CursorShapeEnum::Text,
+                    CursorShape::Pointer => CursorShapeEnum::Pointer,
+                    CursorShape::EwResize => CursorShapeEnum::EwResize,
+                    CursorShape::NsResize => CursorShapeEnum::NsResize,
+                    CursorShape::NwseResize => CursorShapeEnum::NwseResize,
+                    CursorShape::NeswResize => CursorShapeEnum::NeswResize,
+                };
+                d.device.set_shape(d.enter_serial, shape);
+                d.shape = Some(desired);
+                self.cursor_shape = Some(desired);
+                return;
+            }
+        }
+        if !force && self.cursor_shape == Some(desired) && self.cursor_surface.is_some() {
+            return;
+        }
+        let Some(shm) = self.shm.clone() else {
+            return;
+        };
+        let Some(compositor) = self.compositor.clone() else {
+            return;
+        };
+        if self.cursor_theme.is_none() {
+            self.cursor_theme = wayland_cursor::CursorTheme::load_or(conn, shm, "default", 24).ok();
+        }
+        let Some(theme) = self.cursor_theme.as_mut() else {
+            return;
+        };
+        let name = match desired {
+            CursorShape::Arrow => "left_ptr",
+            CursorShape::Text => "xterm",
+            CursorShape::Pointer => "pointer",
+            CursorShape::EwResize => "ew-resize",
+            CursorShape::NsResize => "ns-resize",
+            CursorShape::NwseResize => "nwse-resize",
+            CursorShape::NeswResize => "nesw-resize",
+        };
+        let mut grabbed = theme.get_cursor(name).map(|c| {
+            let img = &c[0];
+            (img.clone(), img.hotspot())
+        });
+        if grabbed.is_none() {
+            grabbed = theme.get_cursor("left_ptr").map(|c| {
+                let img = &c[0];
+                (img.clone(), img.hotspot())
+            });
+        }
+        let Some((buffer, hotspot)) = grabbed else {
+            return;
+        };
+        if self.cursor_surface.is_none() {
+            self.cursor_surface = Some(compositor.create_surface(qh, ()));
+        }
+        let surface = self.cursor_surface.as_ref().unwrap();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let serial = if self.last_enter_serial != 0 {
+            self.last_enter_serial
+        } else {
+            self.serial
+        };
+        pointer.set_cursor(serial, Some(surface), hotspot.0 as i32, hotspot.1 as i32);
+        self.cursor_shape = Some(desired);
+    }
+}
+
+// ---------------------------------------------------------------- dispatch
+
+delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_surface::WlSurface);
+delegate_noop!(App: ignore WpCursorShapeManagerV1);
+delegate_noop!(App: ignore WpCursorShapeDeviceV1);
+delegate_noop!(App: ignore wl_shm::WlShm);
+delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(App: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for App {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match &interface[..] {
+                "wl_compositor" => {
+                    let comp = registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(5),
+                        qh,
+                        (),
+                    );
+                    state.surface = Some(comp.create_surface(qh, ()));
+                    state.compositor = Some(comp);
+                    state.maybe_init_xdg_surface(qh);
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, 1, qh, ()));
+                }
+                "wl_seat" => {
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ()));
+                    state.ensure_data_device(qh);
+                }
+                "wl_data_device_manager" => {
+                    state.data_manager = Some(
+                        registry.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(
+                            name,
+                            version.min(3),
+                            qh,
+                            (),
+                        ),
+                    );
+                    state.ensure_data_device(qh);
+                }
+                "wl_output" => {
+                    registry.bind::<wl_output::WlOutput, _, _>(name, version.min(2), qh, ());
+                }
+                "wp_cursor_shape_manager_v1" => {
+                    state.cursor_shape_manager = Some(
+                        registry.bind::<WpCursorShapeManagerV1, _, _>(name, version.min(2), qh, ()),
+                    );
+                }
+                "zxdg_decoration_manager_v1" => {
+                    state.decoration_manager = Some(
+                        registry.bind::<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(2),
+                        qh,
+                        (),
+                    ));
+                    state.maybe_init_xdg_surface(qh);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for App {
+    fn event(
+        state: &mut Self,
+        xs: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xs.ack_configure(serial);
+            state.configured = true;
+            state.dirty = true;
+            xs.set_window_geometry(0, 0, state.size.0 as i32, state.size.1 as i32);
+            if state.maximize_pending {
+                state.maximize_pending = false;
+                if let Some(tl) = state.toplevel.as_ref() {
+                    tl.set_maximized();
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Close => {
+                if state.dialog.is_none() {
+                    state.request_quit();
+                }
+            }
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                let maximized = states.iter().any(|s| *s == 1);
+                if width > 0 && height > 0 {
+                    state.size = (width as u32, height as u32);
+                    state.dirty = true;
+                }
+                state.toplevel_maximized = maximized;
+                if !maximized && width > 0 && height > 0 {
+                    state.normal_size = (width as u32, height as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        idx: &usize,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            if let Some(p) = state.pool.as_mut() {
+                if *idx / 2 == p.gen {
+                    p.busy[*idx % 2] = false;
+                }
+            }
+            if state.pending_redraw || state.dirty {
+                state.redraw(qh);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Scale { factor } = event {
+            if factor > 0 && factor != state.scale {
+                state.scale = factor;
+                state.dirty = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for App {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                if let Some(old) = state.keyboard_proxy.take() {
+                    old.release();
+                }
+                state.keyboard_proxy = Some(seat.get_keyboard(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if let Some(old) = state.pointer_proxy.take() {
+                    old.release();
+                }
+                state.pointer_proxy = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if std::env::var_os("WAYPAD_DEBUG").is_some() {
+                    eprintln!("kbd: keymap format={format:?} size={size}");
+                }
+                if let WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) = format {
+                    let mut bytes = vec![0u8; size as usize];
+                    let mut file = File::from(fd);
+                    // The keymap fd's offset is unspecified: rewind.
+                    let _ = file.seek(std::io::SeekFrom::Start(0));
+                    let _ = file.read_exact(&mut bytes);
+                    let text = String::from_utf8_lossy(&bytes)
+                        .trim_end_matches('\0')
+                        .to_string();
+                    let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
+                    if let Some(keymap) = Keymap::new_from_string(
+                        &ctx,
+                        text,
+                        xkb::KEYMAP_FORMAT_TEXT_V1,
+                        xkb::KEYMAP_COMPILE_NO_FLAGS,
+                    ) {
+                        let mask = |name: &str| {
+                            let i = keymap.mod_get_index(name);
+                            if i == xkb::MOD_INVALID {
+                                0
+                            } else {
+                                1u32 << i
+                            }
+                        };
+                        state.keyboard = Some(Kbd {
+                            state: State::new(&keymap),
+                            ctrl_mask: mask("Control"),
+                            shift_mask: mask("Shift"),
+                            alt_mask: mask("Mod1"),
+                        });
+                    }
+                }
+            }
+            wl_keyboard::Event::Enter { serial, .. } => {
+                state.serial = serial;
+                if std::env::var_os("WAYPAD_DEBUG").is_some() {
+                    eprintln!("kbd: enter serial={serial}");
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(kbd) = state.keyboard.as_mut() {
+                    kbd.state.update_mask(
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                        group,
+                        group,
+                    );
+                    let m = kbd.state.serialize_mods(
+                        STATE_MODS_DEPRESSED | STATE_MODS_LATCHED | STATE_MODS_LOCKED,
+                    );
+                    state.shift_down = kbd.shift_mask != 0 && m & kbd.shift_mask != 0;
+                }
+            }
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: key_state,
+                ..
+            } => {
+                state.serial = serial;
+                if std::env::var_os("WAYPAD_DEBUG").is_some() {
+                    eprintln!("kbd: key code={key} state={key_state:?}");
+                }
+                if let WEnum::Value(wl_keyboard::KeyState::Pressed) = key_state {
+                    let Some(kbd) = state.keyboard.as_mut() else {
+                        if std::env::var_os("WAYPAD_DEBUG").is_some() {
+                            eprintln!("kbd: no keymap loaded, dropping key");
+                        }
+                        return;
+                    };
+                    let kc: xkb::Keycode = (key + 8).into();
+                    kbd.state.update_key(kc, KeyDirection::Down);
+                    let sym = kbd.state.key_get_one_sym(kc);
+                    let mods = kbd.state.serialize_mods(
+                        STATE_MODS_DEPRESSED | STATE_MODS_LATCHED | STATE_MODS_LOCKED,
+                    );
+                    let ctrl = kbd.ctrl_mask != 0 && mods & kbd.ctrl_mask != 0;
+                    let shift = kbd.shift_mask != 0 && mods & kbd.shift_mask != 0;
+                    let alt = kbd.alt_mask != 0 && mods & kbd.alt_mask != 0;
+                    let utf8 = xkb::keysym_to_utf8(sym);
+                    let raw = sym.raw();
+                    // Client-side repeat: arm for non-modifier keys
+                    // that make sense to repeat (never Ctrl chords:
+                    // a held Ctrl+W must not close tabs in a burst).
+                    if !is_modifier_sym(raw) && repeatable(raw, ctrl, &utf8) {
+                        state.repeat = Some(KeyRepeat {
+                            sym: raw,
+                            utf8: utf8.clone(),
+                            ctrl,
+                            shift,
+                            alt,
+                            next: Instant::now() + Duration::from_millis(400),
+                            interval: Duration::from_millis(33),
+                        });
+                    } else {
+                        state.repeat = None;
+                    }
+                    if state.ui.focus.is_some() || state.dialog_field_focused() {
+                        // File/quit chords stay global even while a text
+                        // field owns the keyboard.
+                        let global = ctrl
+                            && matches!(
+                                raw,
+                                xkbcommon::xkb::keysyms::KEY_s
+                                    | xkbcommon::xkb::keysyms::KEY_n
+                                    | xkbcommon::xkb::keysyms::KEY_o
+                                    | xkbcommon::xkb::keysyms::KEY_w
+                                    | xkbcommon::xkb::keysyms::KEY_q
+                            );
+                        if global {
+                            state.on_key(qh, conn, raw, ctrl, shift, alt, &utf8);
+                        } else {
+                            state.ui.push_key(ui::KeyEv {
+                                sym: raw,
+                                ctrl,
+                                shift,
+                                utf8,
+                            });
+                        }
+                    } else {
+                        state.on_key(qh, conn, raw, ctrl, shift, alt, &utf8);
+                    }
+                    if std::env::var_os("WAYPAD_DEBUG").is_some() {
+                        eprintln!(
+                            "key: sym={raw:x} ctrl={ctrl} shift={shift} alt={alt} utf8={:?} focus={:?} caret={:?}",
+                            xkb::keysym_to_utf8(sym),
+                            state.ui.focus,
+                            state.panes.get(state.active_pane).and_then(|p| p.tabs.get(p.active)).map(|t| t.doc.caret)
+                        );
+                    }
+                    state.dirty = true;
+                    state.reset_blink();
+                } else if let Some(kbd) = state.keyboard.as_mut() {
+                    let kc: xkb::Keycode = (key + 8).into();
+                    let sym = kbd.state.key_get_one_sym(kc).raw();
+                    kbd.state.update_key(kc, KeyDirection::Up);
+                    if state.repeat.as_ref().is_some_and(|r| r.sym == sym) {
+                        state.repeat = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(
+        state: &mut Self,
+        pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.serial = serial;
+                state.last_enter_serial = serial;
+                state.ui.on_move(surface_x, surface_y);
+                state.note_pointer_enter(pointer, qh, serial);
+                state.update_pointer_cursor(pointer, conn, qh, true);
+                if std::env::var_os("WAYPAD_DEBUG").is_some() {
+                    eprintln!("ptr: enter at {surface_x},{surface_y}");
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.ui.on_move(surface_x, surface_y);
+                state.update_pointer_cursor(pointer, conn, qh, false);
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state: btn_state,
+                ..
+            } => {
+                state.serial = serial;
+                if std::env::var_os("WAYPAD_DEBUG").is_some() {
+                    eprintln!(
+                        "ptr: button {button:x} {btn_state:?} at {:?}",
+                        state.ui.pointer
+                    );
+                }
+                let (x, y) = state.ui.pointer;
+                match btn_state {
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                        if button == 0x110 {
+                            state.ui.on_press(x, y);
+                            state.left_down = true;
+                            let now = Instant::now();
+                            let double = state.last_click.is_some_and(|(t, lx, ly)| {
+                                now.duration_since(t) < Duration::from_millis(400)
+                                    && (lx - x).abs() < 4.0
+                                    && (ly - y).abs() < 4.0
+                            });
+                            state.on_pointer_press(x, y, double);
+                            state.last_click = Some((now, x, y));
+                        } else if button == 0x111 {
+                            state.ui.on_right_press(x, y);
+                        } else if button == 0x112 {
+                            state.ui.on_middle_press(x, y);
+                        }
+                        state.update_pointer_cursor(pointer, conn, qh, true);
+                    }
+                    WEnum::Value(wl_pointer::ButtonState::Released) if button == 0x110 => {
+                        state.ui.on_release(x, y);
+                        state.left_down = false;
+                        state.dragging_split = None;
+                    }
+                    WEnum::Value(wl_pointer::ButtonState::Released) => {}
+                    _ => {}
+                }
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
+                if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) {
+                    state.ui.on_wheel(discrete as i64);
+                } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
+                    state.ui.on_wheel_x(discrete as i64);
+                }
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) && value.abs() >= 10.0 {
+                    state.ui.on_wheel(if value > 0.0 { 1 } else { -1 });
+                } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
+                    state.ui.wheel_x_acc += value / 10.0;
+                    let steps = state.ui.wheel_x_acc.trunc() as i64;
+                    if steps != 0 {
+                        state.ui.wheel_x_acc -= steps as f64;
+                        state.ui.on_wheel_x(steps);
+                    }
+                }
+            }
+            _ => {}
+        }
+        state.dirty = true;
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
+    wayland_client::event_created_child!(App, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ())
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                if let Some((old, _)) = state.pending_offer.take() {
+                    old.destroy();
+                }
+                state.pending_offer = Some((id, Vec::new()));
+            }
+            wl_data_device::Event::Selection { id } => {
+                if let Some((old, _, _)) = state.data_offer.take() {
+                    old.destroy();
+                }
+                let own = id.is_some() && state.expect_own_offer;
+                state.expect_own_offer = false;
+                if !own {
+                    state.own_clipboard = false;
+                }
+                state.data_offer = id.map(|offer| {
+                    let mimes = match state.pending_offer.take() {
+                        Some((pending, mimes)) if pending == offer => mimes,
+                        Some((stale, _)) => {
+                            stale.destroy();
+                            Vec::new()
+                        }
+                        None => Vec::new(),
+                    };
+                    (offer, mimes, own)
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
+    fn event(
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            if let Some((pending, mimes)) = state.pending_offer.as_mut() {
+                if pending == offer {
+                    mimes.push(mime_type);
+                    return;
+                }
+            }
+            if let Some((stored, mimes, _)) = state.data_offer.as_mut() {
+                if stored == offer {
+                    mimes.push(mime_type);
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                let mut file = File::from(fd);
+                let _ = file.write_all(state.clipboard_text.as_bytes());
+                let _ = file.flush();
+            }
+            wl_data_source::Event::Cancelled => {
+                state.data_source = None;
+                state.own_clipboard = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Dispatch pending Wayland events, waiting at most `timeout_ms`
+/// (-1 = forever) for new ones. The timeout gives the caret blink,
+/// key repeat and autosave a periodic wakeup.
+fn dispatch_timed(
+    queue: &mut wayland_client::EventQueue<App>,
+    state: &mut App,
+    timeout_ms: i32,
+) -> Result<usize, String> {
+    let n = queue.dispatch_pending(state).map_err(|e| e.to_string())?;
+    if n > 0 {
+        return Ok(n);
+    }
+    queue.flush().map_err(|e| e.to_string())?;
+    if let Some(guard) = queue.prepare_read() {
+        let fd = guard.connection_fd();
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if r > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+            match guard.read() {
+                Ok(_) => {}
+                Err(e) => {
+                    let s = format!("{e:?}");
+                    if !s.contains("WouldBlock") {
+                        return Err(s);
+                    }
+                }
+            }
+        }
+        // Timeout/EINTR: dropping the guard cancels the read.
+    }
+    queue.dispatch_pending(state).map_err(|e| e.to_string())
+}
+
+fn is_modifier_sym(sym: u32) -> bool {
+    matches!(sym, 0xffe1..=0xffef | 0xfe03 | 0xff7f)
+}
+
+/// Keys worth repeating while held (text, navigation, deletion).
+fn repeatable(sym: u32, ctrl: bool, utf8: &str) -> bool {
+    use xkbcommon::xkb::keysyms::*;
+    if ctrl {
+        return false;
+    }
+    if !utf8.is_empty() {
+        return true;
+    }
+    sym == KEY_BackSpace
+        || sym == KEY_Delete
+        || sym == KEY_Left
+        || sym == KEY_Right
+        || sym == KEY_Up
+        || sym == KEY_Down
+        || sym == KEY_Home
+        || sym == KEY_End
+        || sym == KEY_Page_Up
+        || sym == KEY_Page_Down
+        || sym == KEY_Return
+        || sym == KEY_KP_Enter
+        || sym == KEY_Tab
+}
+
+fn main() {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut no_session = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--no-session" => no_session = true,
+            "--help" | "-h" => {
+                println!("waypad [--no-session] [files...]");
+                return;
+            }
+            _ => {
+                let p = PathBuf::from(arg);
+                if p.is_file() {
+                    files.push(p);
+                } else {
+                    eprintln!("waypad: not a file: {}", p.display());
+                }
+            }
+        }
+    }
+    let conn = match Connection::connect_to_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("waypad: cannot connect to Wayland: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut event_queue = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    let paths = Paths::discover();
+    let store = match Store::new(paths) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("waypad: cannot create state directories: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut app = App::new(store, !no_session, !no_session, &files);
+    app.conn_stored = Some(conn.clone());
+    app.qh_stored = Some(qh.clone());
+
+    event_queue
+        .roundtrip(&mut app)
+        .expect("failed to initialize Wayland globals");
+    app.maybe_init_xdg_surface(&qh);
+    event_queue
+        .roundtrip(&mut app)
+        .expect("failed to initialize Wayland surface");
+
+    while app.running {
+        if app.dirty {
+            app.redraw(&qh);
+        }
+        let timeout = app.next_timeout_ms();
+        if let Err(e) = dispatch_timed(&mut event_queue, &mut app, timeout) {
+            eprintln!("waypad: Wayland error: {e}");
+            break;
+        }
+        app.tick(&conn, &qh);
+    }
+
+    app.shutdown();
+}

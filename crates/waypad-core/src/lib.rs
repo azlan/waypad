@@ -1,0 +1,16 @@
+//! waypad-core: the platform-agnostic editor backend.
+//!
+//! - [`buffer`]: line-based text buffer with char-accurate positions
+//! - [`document`]: buffer + caret/selection + undo/redo + file I/O
+//! - [`session`]: serializable state of the whole editor session
+//! - [`persist`]: session and buffer-backup storage on disk
+
+pub mod buffer;
+pub mod document;
+pub mod persist;
+pub mod session;
+
+pub use buffer::{Pos, TextBuffer};
+pub use document::{Document, LineEnding, Movement};
+pub use persist::{Paths, Store};
+pub use session::{EditorSettings, LayoutNode, PaneSession, Session, SplitDir, TabSession};

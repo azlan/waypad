@@ -1,0 +1,2454 @@
+//! Application model and drawing for waypad.
+//!
+//! Runtime model: a list of [`Pane`]s laid out by a
+//! [`LayoutNode`] tree. Each pane owns its tabs; each tab owns a
+//! [`Document`] plus view state (scroll). The session snapshot in
+//! `waypad-core` mirrors this 1:1 for persistence.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use wayland_client::{Connection, QueueHandle};
+use waypad_core::buffer::char_len;
+use waypad_core::session::{WindowSession, SESSION_VERSION};
+use waypad_core::{
+    Document, EditorSettings, LayoutNode, LineEnding, PaneSession, Pos, Session, SplitDir, Store,
+    TabSession,
+};
+
+use crate::editor::{self, EditEffect, EditorStyle};
+use crate::ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Ui};
+use crate::App;
+
+pub const TAB_H: f64 = 30.0;
+pub const MENU_H: f64 = 26.0;
+pub const STATUS_H: f64 = 24.0;
+pub const SPLIT_GAP: f64 = 8.0;
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------- model
+
+pub struct Tab {
+    pub doc: Document,
+    /// Vertical scroll in pixels.
+    pub scroll: f64,
+    /// Horizontal scroll in pixels.
+    pub scroll_x: f64,
+    /// Backup file on disk holding unsaved text (dirty buffers).
+    pub backup: Option<String>,
+    /// Document revision at the last backup write.
+    pub backup_rev: u64,
+}
+
+impl Tab {
+    pub fn new(doc: Document) -> Self {
+        let rev = doc.revision;
+        Self {
+            doc,
+            scroll: 0.0,
+            scroll_x: 0.0,
+            backup: None,
+            backup_rev: rev,
+        }
+    }
+}
+
+pub struct Pane {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    /// Horizontal offset of the tab strip when tabs overflow.
+    pub tab_scroll: f64,
+    // Computed every frame:
+    pub rect: Rect,
+    pub strip_rect: Rect,
+    pub editor_rect: Rect,
+}
+
+impl Default for Pane {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            tab_scroll: 0.0,
+            rect: Rect::default(),
+            strip_rect: Rect::default(),
+            editor_rect: Rect::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SplitterHit {
+    /// Path in the layout tree (0 = first child, 1 = second).
+    pub path: Vec<usize>,
+    pub rect: Rect,
+    /// Whole area of the split this handle belongs to.
+    pub area: Rect,
+    pub dir: SplitDir,
+}
+
+#[derive(Default)]
+pub struct FindState {
+    pub open: bool,
+    pub replace: bool,
+    pub query: String,
+    pub replacement: String,
+    pub match_case: bool,
+    pub whole_word: bool,
+}
+
+pub enum Dialog {
+    About,
+    GoTo {
+        text: String,
+    },
+    Message {
+        title: String,
+        text: String,
+    },
+    ConfirmClose {
+        pane: usize,
+        tab: usize,
+        title: String,
+    },
+}
+
+enum DialogAction {
+    None,
+    Close,
+    GoTo(String),
+    SaveClose(usize, usize),
+    DiscardClose(usize, usize),
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    NewTabIn(usize),
+    Open,
+    Save,
+    SaveAs,
+    CloseTabAt(usize, usize),
+    CloseActiveTab,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    Replace,
+    FindNext,
+    FindPrev,
+    ReplaceOne,
+    ReplaceAll,
+    CloseFind,
+    Goto,
+    SplitRow,
+    SplitColumn,
+    ClosePane,
+    MoveTabOther,
+    NextTab,
+    PrevTab,
+    ToggleLineNumbers,
+    ToggleTheme,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
+    About,
+    ActivateTab(usize, usize),
+}
+
+struct FrameCtx<'a> {
+    actions: &'a mut Vec<Action>,
+    selecting: &'a mut Option<(usize, usize)>,
+    pending_ensure: &'a mut bool,
+    press_double: bool,
+    shift: bool,
+    left_down: bool,
+    blink: bool,
+    active_pane: usize,
+    modal: bool,
+}
+
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn fresh_id() -> String {
+    let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("buf-{:x}-{n}", now_nanos())
+}
+
+fn le_str(le: LineEnding) -> &'static str {
+    match le {
+        LineEnding::Lf => "lf",
+        LineEnding::Crlf => "crlf",
+        LineEnding::Cr => "cr",
+    }
+}
+
+fn parse_le(s: &str) -> LineEnding {
+    match s {
+        "crlf" => LineEnding::Crlf,
+        "cr" => LineEnding::Cr,
+        _ => LineEnding::Lf,
+    }
+}
+
+// ---------------------------------------------------------------- startup
+
+impl App {
+    pub fn new(store: Store, restore: bool, persist: bool, files: &[PathBuf]) -> Self {
+        // One instance owns the session state; a second concurrent
+        // instance runs ephemeral rather than clobbering it.
+        let lock = store.acquire_lock();
+        let persist_enabled = persist && lock.is_some();
+        if persist && lock.is_none() {
+            eprintln!("waypad: another instance owns the session; running without persistence");
+        }
+        let restore = restore && persist_enabled;
+        let session = if restore { store.load_session() } else { None };
+        let mut panes: Vec<Pane> = Vec::new();
+        let mut layout = LayoutNode::Leaf { pane: 0 };
+        let mut settings = EditorSettings::default();
+        let mut untitled_counter = 0usize;
+        let mut normal_size = (1100u32, 760u32);
+        let mut maximized = false;
+        let mut active_pane = 0usize;
+        let mut referenced: HashSet<String> = HashSet::new();
+        if let Some(s) = &session {
+            settings = s.settings.clone();
+            untitled_counter = s.untitled_counter;
+            normal_size = (s.window.width.max(320), s.window.height.max(240));
+            maximized = s.window.maximized;
+            active_pane = s.active_pane;
+            layout = s.layout.clone();
+            for ps in &s.panes {
+                let mut pane = Pane::default();
+                for ts in &ps.tabs {
+                    if let Some(b) = &ts.backup {
+                        referenced.insert(b.clone());
+                    }
+                    pane.tabs.push(restore_tab(&store, ts));
+                }
+                pane.active = ps.active.min(pane.tabs.len().saturating_sub(1));
+                panes.push(pane);
+            }
+        }
+        if panes.is_empty() {
+            panes.push(Pane::default());
+        }
+        let mut app = App {
+            running: true,
+            quitting: false,
+            compositor: None,
+            shm: None,
+            wm_base: None,
+            surface: None,
+            xdg_surface: None,
+            toplevel: None,
+            decoration_manager: None,
+            toplevel_decoration: None,
+            seat: None,
+            keyboard: None,
+            keyboard_proxy: None,
+            pointer_proxy: None,
+            data_manager: None,
+            data_device: None,
+            data_source: None,
+            clipboard_text: String::new(),
+            own_clipboard: false,
+            data_offer: None,
+            pending_offer: None,
+            expect_own_offer: false,
+            serial: 0,
+            cursor_shape_manager: None,
+            cursor_devices: Vec::new(),
+            cursor_theme: None,
+            cursor_surface: None,
+            cursor_shape: None,
+            last_enter_serial: 0,
+            scale: 1,
+            applied_scale: 0,
+            size: normal_size,
+            configured: false,
+            pool: None,
+            next_pool_gen: 0,
+            pending_redraw: false,
+            dirty: true,
+            last_title: String::new(),
+            maximize_pending: maximized,
+            toplevel_maximized: false,
+            ui: crate::ui::UiState::new(),
+            panes,
+            layout,
+            active_pane,
+            settings,
+            untitled_counter,
+            splitters: Vec::new(),
+            dragging_split: None,
+            find: FindState::default(),
+            dialog: None,
+            status_msg: None,
+            store,
+            session_dirty: false,
+            backup_due: false,
+            last_autosave: Instant::now(),
+            left_down: false,
+            last_click: None,
+            blink_visible: true,
+            blink_last: Instant::now(),
+            repeat: None,
+            file_counter: 0,
+            normal_size,
+            shift_down: false,
+            press_double: false,
+            selecting: None,
+            pending_ensure: false,
+            conn_stored: None,
+            qh_stored: None,
+            session_lock: lock,
+            persist_enabled,
+        };
+        app.active_pane = app.active_pane.min(app.panes.len() - 1);
+        if restore {
+            app.recover_orphans(referenced);
+        }
+        // Every pane needs at least one tab to be usable.
+        for i in 0..app.panes.len() {
+            if app.panes[i].tabs.is_empty() {
+                app.new_tab_in(i);
+            }
+        }
+        app.active_pane = active_pane.min(app.panes.len() - 1);
+        for f in files {
+            app.open_path(f);
+        }
+        app
+    }
+
+    fn recover_orphans(&mut self, referenced: HashSet<String>) {
+        let recovered = self.store.recover_orphans(&referenced).unwrap_or_default();
+        if !recovered.is_empty() {
+            self.session_dirty = true;
+        }
+        for r in recovered {
+            let base = r.name.trim_end_matches(".bak").to_string();
+            let collision = self
+                .panes
+                .iter()
+                .flat_map(|p| p.tabs.iter())
+                .any(|t| t.doc.id == base);
+            let id = if collision {
+                // The orphan is a stale copy of a live buffer: give it
+                // a fresh identity and drop the old file so it is not
+                // recovered again.
+                let _ = self.store.remove_backup(&r.name);
+                fresh_id()
+            } else {
+                base
+            };
+            let mut doc = Document::from_text(id, &r.text, None);
+            doc.dirty = true;
+            doc.untitled_title = "recovered".to_string();
+            let tab = Tab {
+                doc,
+                scroll: 0.0,
+                scroll_x: 0.0,
+                backup: Some(r.name),
+                backup_rev: 0,
+            };
+            self.panes[0].tabs.push(tab);
+            self.panes[0].active = self.panes[0].tabs.len() - 1;
+        }
+    }
+
+    // ---- active document ----
+
+    pub fn active_doc(&self) -> Option<&Document> {
+        let pane = self.panes.get(self.active_pane)?;
+        Some(&pane.tabs.get(pane.active)?.doc)
+    }
+
+    pub fn active_doc_mut(&mut self) -> Option<&mut Document> {
+        let pane = self.panes.get_mut(self.active_pane)?;
+        let i = pane.active;
+        Some(&mut pane.tabs.get_mut(i)?.doc)
+    }
+
+    // ---- tab / pane operations ----
+
+    pub fn new_tab_in(&mut self, pane_idx: usize) {
+        let Some(pane) = self.panes.get(pane_idx) else {
+            return;
+        };
+        let _ = pane;
+        self.untitled_counter += 1;
+        let n = self.untitled_counter;
+        self.file_counter += 1;
+        let id = fresh_id();
+        let title = format!("Untitled-{n}");
+        let doc = Document::new_untitled(id, title);
+        let pane = &mut self.panes[pane_idx];
+        pane.tabs.push(Tab::new(doc));
+        pane.active = pane.tabs.len() - 1;
+        self.active_pane = pane_idx;
+        self.pending_ensure = true;
+        self.session_dirty = true;
+    }
+
+    fn open_path(&mut self, path: &Path) {
+        // Focus an existing tab for the same file instead of a duplicate.
+        let canon = std::fs::canonicalize(path).ok();
+        for (pi, pane) in self.panes.iter().enumerate() {
+            for (ti, tab) in pane.tabs.iter().enumerate() {
+                let same = match (&tab.doc.path, &canon) {
+                    (Some(a), Some(b)) => std::fs::canonicalize(a).ok().as_ref() == Some(b),
+                    (Some(a), None) => a == path,
+                    _ => false,
+                };
+                if same {
+                    self.active_pane = pi;
+                    self.panes[pi].active = ti;
+                    self.pending_ensure = true;
+                    return;
+                }
+            }
+        }
+        let id = fresh_id();
+        match Document::open(id, path) {
+            Ok(doc) => {
+                let pane = &mut self.panes[self.active_pane];
+                pane.tabs.push(Tab::new(doc));
+                pane.active = pane.tabs.len() - 1;
+                self.pending_ensure = true;
+                self.session_dirty = true;
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::Message {
+                    title: "Cannot open file".into(),
+                    text: format!("{}: {e}", path.display()),
+                });
+            }
+        }
+    }
+
+    fn open_files_dialog(&mut self) {
+        let Some(paths) = rfd::FileDialog::new().set_title("Open").pick_files() else {
+            return;
+        };
+        for p in paths {
+            self.open_path(&p);
+        }
+    }
+
+    /// Save a tab; returns true on success.
+    fn save_tab(&mut self, pane_idx: usize, tab_idx: usize) -> bool {
+        let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
+            return false;
+        };
+        if tab.doc.path.is_none() {
+            return self.save_as_tab(pane_idx, tab_idx);
+        }
+        let path = tab.doc.path.clone().unwrap();
+        let res = self.panes[pane_idx].tabs[tab_idx].doc.save();
+        match res {
+            Ok(()) => {
+                let backup = self.panes[pane_idx].tabs[tab_idx].backup.take();
+                if let Some(b) = backup {
+                    let _ = self.store.remove_backup(&b);
+                }
+                self.panes[pane_idx].tabs[tab_idx].backup_rev =
+                    self.panes[pane_idx].tabs[tab_idx].doc.revision;
+                self.status_msg = Some(format!("Saved {}", path.display()));
+                self.session_dirty = true;
+                true
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::Message {
+                    title: "Cannot save file".into(),
+                    text: format!("{}: {e}", path.display()),
+                });
+                false
+            }
+        }
+    }
+
+    fn save_as_tab(&mut self, pane_idx: usize, tab_idx: usize) -> bool {
+        let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
+            return false;
+        };
+        let title = tab.doc.title();
+        let dir = tab
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Save As")
+            .set_file_name(&title);
+        if let Some(d) = dir {
+            dlg = dlg.set_directory(d);
+        }
+        let Some(path) = dlg.save_file() else {
+            return false;
+        };
+        let res = self.panes[pane_idx].tabs[tab_idx].doc.save_as(&path);
+        match res {
+            Ok(()) => {
+                let backup = self.panes[pane_idx].tabs[tab_idx].backup.take();
+                if let Some(b) = backup {
+                    let _ = self.store.remove_backup(&b);
+                }
+                self.panes[pane_idx].tabs[tab_idx].backup_rev =
+                    self.panes[pane_idx].tabs[tab_idx].doc.revision;
+                self.status_msg = Some(format!("Saved {}", path.display()));
+                self.session_dirty = true;
+                true
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::Message {
+                    title: "Cannot save file".into(),
+                    text: format!("{}: {e}", path.display()),
+                });
+                false
+            }
+        }
+    }
+
+    fn request_close_tab(&mut self, pane_idx: usize, tab_idx: usize) {
+        let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
+            return;
+        };
+        if tab.doc.dirty {
+            self.dialog = Some(Dialog::ConfirmClose {
+                pane: pane_idx,
+                tab: tab_idx,
+                title: tab.doc.title(),
+            });
+        } else {
+            self.close_tab_now(pane_idx, tab_idx);
+        }
+    }
+
+    fn close_tab_now(&mut self, pane_idx: usize, tab_idx: usize) {
+        if pane_idx >= self.panes.len() || tab_idx >= self.panes[pane_idx].tabs.len() {
+            return;
+        }
+        let tab = self.panes[pane_idx].tabs.remove(tab_idx);
+        if let Some(b) = tab.backup {
+            let _ = self.store.remove_backup(&b);
+        }
+        self.session_dirty = true;
+        let pane = &mut self.panes[pane_idx];
+        if pane.active >= pane.tabs.len() {
+            pane.active = pane.tabs.len().saturating_sub(1);
+        }
+        if pane.tabs.is_empty() {
+            if self.panes.len() > 1 {
+                self.remove_pane(pane_idx);
+            } else {
+                self.new_tab_in(0);
+            }
+        }
+    }
+
+    /// Remove an empty pane and collapse the layout.
+    fn remove_pane(&mut self, pane_idx: usize) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let layout = std::mem::replace(&mut self.layout, LayoutNode::Leaf { pane: 0 });
+        self.layout = layout
+            .remove_pane(pane_idx)
+            .unwrap_or(LayoutNode::Leaf { pane: 0 });
+        self.layout.renumber(pane_idx);
+        self.panes.remove(pane_idx);
+        if pane_idx < self.active_pane {
+            self.active_pane -= 1;
+        }
+        self.active_pane = self.active_pane.min(self.panes.len() - 1);
+    }
+
+    fn split_pane(&mut self, dir: SplitDir) {
+        let new_pane = self.panes.len();
+        self.panes.push(Pane::default());
+        self.layout.split(self.active_pane, new_pane, dir);
+        self.active_pane = new_pane;
+        self.new_tab_in(new_pane);
+    }
+
+    /// Close the active pane by merging its tabs into another pane.
+    fn merge_pane(&mut self) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let src = self.active_pane;
+        let target = self
+            .layout
+            .leaves()
+            .into_iter()
+            .find(|p| *p != src)
+            .unwrap_or(0);
+        let tabs = std::mem::take(&mut self.panes[src].tabs);
+        let n = tabs.len();
+        self.panes[target].tabs.extend(tabs);
+        if n > 0 {
+            self.panes[target].active = self.panes[target].tabs.len() - 1;
+        }
+        self.panes[src].active = 0;
+        self.active_pane = target;
+        self.remove_pane(src);
+        self.session_dirty = true;
+    }
+
+    fn move_tab_to_other(&mut self) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let src = self.active_pane;
+        let tab = {
+            let pane = &self.panes[src];
+            if pane.tabs.is_empty() {
+                return;
+            }
+            pane.active
+        };
+        let target = self
+            .layout
+            .leaves()
+            .into_iter()
+            .find(|p| *p != src)
+            .unwrap_or(0);
+        let moved = self.panes[src].tabs.remove(tab);
+        self.panes[target].tabs.push(moved);
+        self.panes[target].active = self.panes[target].tabs.len() - 1;
+        self.active_pane = target;
+        let pane = &mut self.panes[src];
+        if pane.active >= pane.tabs.len() {
+            pane.active = pane.tabs.len().saturating_sub(1);
+        }
+        if self.panes[src].tabs.is_empty() {
+            self.remove_pane(src);
+            self.active_pane = self.active_pane.min(self.panes.len() - 1);
+        }
+        self.pending_ensure = true;
+        self.session_dirty = true;
+    }
+
+    fn cycle_tab(&mut self, delta: isize) {
+        let pane = &mut self.panes[self.active_pane];
+        if pane.tabs.is_empty() {
+            return;
+        }
+        let n = pane.tabs.len() as isize;
+        pane.active = ((pane.active as isize + delta).rem_euclid(n)) as usize;
+        self.pending_ensure = true;
+        self.session_dirty = true;
+    }
+
+    // ---- quit ----
+
+    pub fn request_quit(&mut self) {
+        self.quitting = true;
+        self.running = false;
+    }
+
+    // ---- pointer ----
+
+    pub fn splitter_at(&self, x: f64, y: f64) -> Option<SplitterHit> {
+        self.splitters
+            .iter()
+            .find(|s| s.rect.contains(x, y))
+            .cloned()
+    }
+    pub fn on_pointer_press(&mut self, x: f64, y: f64, double: bool) {
+        self.press_double = double;
+        if let Some(sp) = self.splitter_at(x, y) {
+            self.dragging_split = Some(sp.path);
+            return;
+        }
+        for (i, p) in self.panes.iter().enumerate() {
+            if p.rect.contains(x, y) {
+                self.active_pane = i;
+            }
+        }
+    }
+
+    // ---- keyboard ----
+
+    pub fn dialog_field_focused(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_key(
+        &mut self,
+        qh: &QueueHandle<App>,
+        conn: &Connection,
+        sym: u32,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        utf8: &str,
+    ) {
+        use xkbcommon::xkb::keysyms::*;
+        // Escape closes transient UI first.
+        if sym == KEY_Escape {
+            if self.ui.open_menu.is_some() {
+                self.ui.open_menu = None;
+                self.ui.open_submenu = None;
+                return;
+            }
+            if self.find.open {
+                self.find.open = false;
+                self.ui.focus = None;
+                return;
+            }
+        }
+        if ctrl {
+            match sym {
+                s if s == KEY_n => {
+                    self.new_tab_in(self.active_pane);
+                    return;
+                }
+                s if s == KEY_o => {
+                    self.open_files_dialog();
+                    return;
+                }
+                s if s == KEY_w => {
+                    let t = self.panes[self.active_pane].active;
+                    self.request_close_tab(self.active_pane, t);
+                    return;
+                }
+                s if s == KEY_q => {
+                    self.request_quit();
+                    return;
+                }
+                s if s == KEY_f => {
+                    self.open_find(false);
+                    return;
+                }
+                s if s == KEY_h => {
+                    self.open_find(true);
+                    return;
+                }
+                s if s == KEY_g => {
+                    self.goto_dialog();
+                    return;
+                }
+                s if s == KEY_Tab => {
+                    self.cycle_tab(if shift { -1 } else { 1 });
+                    return;
+                }
+                s if s == KEY_plus || s == KEY_equal => {
+                    self.settings.font_size = (self.settings.font_size + 1.0).min(32.0);
+                    self.session_dirty = true;
+                    return;
+                }
+                s if s == KEY_minus => {
+                    self.settings.font_size = (self.settings.font_size - 1.0).max(8.0);
+                    self.session_dirty = true;
+                    return;
+                }
+                s if s == KEY_0 => {
+                    self.settings.font_size = 13.0;
+                    self.session_dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Editor keys for the active tab.
+        let effect = {
+            let Some(pane) = self.panes.get_mut(self.active_pane) else {
+                return;
+            };
+            if pane.tabs.is_empty() {
+                return;
+            }
+            let tab = &mut pane.tabs[pane.active];
+            editor::handle_key(
+                &mut tab.doc,
+                sym,
+                ctrl,
+                shift,
+                alt,
+                utf8,
+                self.settings.tab_width,
+            )
+        };
+        match effect {
+            EditEffect::Handled => {
+                self.pending_ensure = true;
+                self.backup_due = true;
+                self.reset_blink();
+            }
+            EditEffect::Copy => {
+                let text = self
+                    .panes
+                    .get(self.active_pane)
+                    .and_then(|p| p.tabs.get(p.active))
+                    .and_then(|t| t.doc.selected_text());
+                if let Some(t) = text {
+                    self.set_clipboard(qh, t);
+                }
+            }
+            EditEffect::Cut => {
+                let text = self
+                    .panes
+                    .get(self.active_pane)
+                    .and_then(|p| p.tabs.get(p.active))
+                    .and_then(|t| t.doc.selected_text());
+                if let Some(t) = text {
+                    self.set_clipboard(qh, t);
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.delete_selection();
+                    }
+                    self.pending_ensure = true;
+                    self.backup_due = true;
+                }
+            }
+            EditEffect::Paste => {
+                if let Some(text) = self.clipboard_text(conn) {
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.insert(&text);
+                    }
+                    self.pending_ensure = true;
+                    self.backup_due = true;
+                }
+            }
+            EditEffect::Save => {
+                let t = self.panes[self.active_pane].active;
+                self.save_tab(self.active_pane, t);
+            }
+            EditEffect::SaveAs => {
+                let t = self.panes[self.active_pane].active;
+                self.save_as_tab(self.active_pane, t);
+            }
+            EditEffect::Find => self.open_find(false),
+            EditEffect::Replace => self.open_find(true),
+            EditEffect::Goto => self.goto_dialog(),
+            EditEffect::NotHandled => {}
+        }
+    }
+
+    fn open_find(&mut self, replace: bool) {
+        self.find.open = true;
+        self.find.replace = replace;
+        // Prefill with the selection, like familiar editors.
+        if let Some(sel) = self.active_doc().and_then(|d| d.selected_text()) {
+            if !sel.contains('\n') {
+                self.find.query = sel;
+            }
+        }
+        let id = if replace { "find_r" } else { "find_q" };
+        let len = if replace {
+            self.find.replacement.len()
+        } else {
+            self.find.query.len()
+        };
+        self.ui.focus_field(id, len, true);
+    }
+
+    fn goto_dialog(&mut self) {
+        let line = self.active_doc().map(|d| d.caret.line + 1).unwrap_or(1);
+        self.dialog = Some(Dialog::GoTo {
+            text: line.to_string(),
+        });
+        let len = line.to_string().len();
+        self.ui.focus_field("goto_field", len, true);
+    }
+
+    fn goto_line(&mut self, text: &str) {
+        let n: usize = text.trim().parse().unwrap_or(1);
+        if let Some(doc) = self.active_doc_mut() {
+            let line = (n.saturating_sub(1)).min(doc.len_lines() - 1);
+            doc.set_caret(Pos::new(line, 0), false);
+        }
+        self.pending_ensure = true;
+    }
+
+    // ---- actions ----
+
+    fn exec_action(&mut self, action: Action) {
+        match action {
+            Action::NewTabIn(p) => {
+                let p = if p == usize::MAX { self.active_pane } else { p };
+                self.new_tab_in(p)
+            }
+            Action::Open => self.open_files_dialog(),
+            Action::Save => {
+                let t = self.panes[self.active_pane].active;
+                self.save_tab(self.active_pane, t);
+            }
+            Action::SaveAs => {
+                let t = self.panes[self.active_pane].active;
+                self.save_as_tab(self.active_pane, t);
+            }
+            Action::CloseTabAt(p, t) => self.request_close_tab(p, t),
+            Action::CloseActiveTab => {
+                let t = self.panes[self.active_pane].active;
+                self.request_close_tab(self.active_pane, t);
+            }
+            Action::Quit => self.request_quit(),
+            Action::Undo => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.undo();
+                }
+                self.pending_ensure = true;
+            }
+            Action::Redo => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.redo();
+                }
+                self.pending_ensure = true;
+            }
+            Action::Copy => {
+                if let Some(text) = self.active_doc().and_then(|d| d.selected_text()) {
+                    if let Some(qh) = self.qh_stored.clone() {
+                        self.set_clipboard(&qh, text);
+                    }
+                }
+            }
+            Action::Cut => {
+                if let Some(text) = self.active_doc().and_then(|d| d.selected_text()) {
+                    if let Some(qh) = self.qh_stored.clone() {
+                        self.set_clipboard(&qh, text);
+                    }
+                    if let Some(d) = self.active_doc_mut() {
+                        d.delete_selection();
+                    }
+                }
+            }
+            Action::Paste => {
+                let text = match self.conn_stored.clone() {
+                    Some(conn) => self.clipboard_text(&conn),
+                    None => None,
+                };
+                if let Some(text) = text {
+                    if let Some(d) = self.active_doc_mut() {
+                        d.insert(&text);
+                    }
+                }
+                self.pending_ensure = true;
+                self.backup_due = true;
+            }
+            Action::SelectAll => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.select_all();
+                }
+            }
+            Action::Find => self.open_find(false),
+            Action::Replace => self.open_find(true),
+            Action::FindNext => self.find_next(false),
+            Action::FindPrev => self.find_next(true),
+            Action::ReplaceOne => self.replace_one(),
+            Action::ReplaceAll => self.replace_all(),
+            Action::CloseFind => {
+                self.find.open = false;
+                self.ui.focus = None;
+            }
+            Action::Goto => self.goto_dialog(),
+            Action::SplitRow => self.split_pane(SplitDir::Row),
+            Action::SplitColumn => self.split_pane(SplitDir::Column),
+            Action::ClosePane => self.merge_pane(),
+            Action::MoveTabOther => self.move_tab_to_other(),
+            Action::NextTab => self.cycle_tab(1),
+            Action::PrevTab => self.cycle_tab(-1),
+            Action::ToggleLineNumbers => {
+                self.settings.show_line_numbers = !self.settings.show_line_numbers;
+                self.session_dirty = true;
+            }
+            Action::ToggleTheme => {
+                self.settings.dark_theme = !self.settings.dark_theme;
+                self.session_dirty = true;
+            }
+            Action::ZoomIn => {
+                self.settings.font_size = (self.settings.font_size + 1.0).min(32.0);
+                self.session_dirty = true;
+            }
+            Action::ZoomOut => {
+                self.settings.font_size = (self.settings.font_size - 1.0).max(8.0);
+                self.session_dirty = true;
+            }
+            Action::ResetZoom => {
+                self.settings.font_size = 13.0;
+                self.session_dirty = true;
+            }
+            Action::About => {
+                self.dialog = Some(Dialog::About);
+            }
+            Action::ActivateTab(p, t) => {
+                if p < self.panes.len() && t < self.panes[p].tabs.len() {
+                    self.panes[p].active = t;
+                    self.active_pane = p;
+                    self.pending_ensure = true;
+                    self.session_dirty = true;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    // ---- find / replace ----
+
+    fn find_next(&mut self, backwards: bool) {
+        let query = self.find.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let case = self.find.match_case;
+        let whole = self.find.whole_word;
+        let Some(pane) = self.panes.get_mut(self.active_pane) else {
+            return;
+        };
+        let ti = pane.active;
+        let Some(tab) = pane.tabs.get_mut(ti) else {
+            return;
+        };
+        let from = if backwards {
+            match tab.doc.selection_range() {
+                Some((lo, _)) => lo,
+                None => tab.doc.caret,
+            }
+        } else {
+            match tab.doc.selection_range() {
+                Some((_, hi)) => hi,
+                None => tab.doc.caret,
+            }
+        };
+        if let Some((lo, hi)) = find_in_doc(&tab.doc, &query, case, whole, from, backwards) {
+            tab.doc.anchor = Some(lo);
+            tab.doc.caret = hi;
+        }
+        self.pending_ensure = true;
+    }
+
+    fn replace_one(&mut self) {
+        let query = self.find.query.clone();
+        let replacement = self.find.replacement.clone();
+        if query.is_empty() {
+            return;
+        }
+        let case = self.find.match_case;
+        {
+            let Some(pane) = self.panes.get_mut(self.active_pane) else {
+                return;
+            };
+            let Some(tab) = pane.tabs.get_mut(pane.active) else {
+                return;
+            };
+            if let Some((lo, hi)) = tab.doc.selection_range() {
+                let sel = tab.doc.buffer.slice(lo, hi);
+                if text_matches(&sel, &query, case) {
+                    tab.doc.replace_range(lo, hi, &replacement);
+                    self.backup_due = true;
+                }
+            }
+        }
+        self.find_next(false);
+    }
+
+    fn replace_all(&mut self) {
+        let query = self.find.query.clone();
+        let replacement = self.find.replacement.clone();
+        if query.is_empty() {
+            return;
+        }
+        let case = self.find.match_case;
+        let whole = self.find.whole_word;
+        let Some(pane) = self.panes.get_mut(self.active_pane) else {
+            return;
+        };
+        let Some(tab) = pane.tabs.get_mut(pane.active) else {
+            return;
+        };
+        let mut count = 0usize;
+        let mut from = Pos::new(0, 0);
+        while let Some((lo, hi)) = find_in_doc(&tab.doc, &query, case, whole, from, false) {
+            if lo < from {
+                break;
+            }
+            tab.doc.replace_range(lo, hi, &replacement);
+            from = tab.doc.caret;
+            count += 1;
+            if count > 100_000 {
+                break;
+            }
+        }
+        self.status_msg = Some(format!("Replaced {count} occurrence(s)"));
+        self.backup_due = true;
+        self.pending_ensure = true;
+    }
+
+    // ---- persistence ----
+
+    pub fn session_snapshot(&self) -> Session {
+        Session {
+            version: SESSION_VERSION,
+            window: WindowSession {
+                width: self.normal_size.0,
+                height: self.normal_size.1,
+                maximized: self.toplevel_maximized,
+            },
+            layout: self.layout.clone(),
+            panes: self
+                .panes
+                .iter()
+                .map(|p| PaneSession {
+                    tabs: p
+                        .tabs
+                        .iter()
+                        .map(|t| TabSession {
+                            id: t.doc.id.clone(),
+                            path: t
+                                .doc
+                                .path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned()),
+                            title: t.doc.untitled_title.clone(),
+                            dirty: t.doc.dirty,
+                            backup: t.backup.clone(),
+                            caret: (t.doc.caret.line, t.doc.caret.col),
+                            anchor: t.doc.anchor.map(|a| (a.line, a.col)),
+                            scroll: t.scroll,
+                            scroll_x: t.scroll_x,
+                            line_ending: le_str(t.doc.line_ending).to_string(),
+                            bom: t.doc.bom,
+                        })
+                        .collect(),
+                    active: p.active,
+                })
+                .collect(),
+            active_pane: self.active_pane,
+            settings: self.settings.clone(),
+            untitled_counter: self.untitled_counter,
+        }
+    }
+
+    /// Write pending backups + the session file (debounced from the
+    /// event loop; also called on structural changes and exit).
+    pub fn autosave(&mut self) {
+        if !self.persist_enabled {
+            self.backup_due = false;
+            self.session_dirty = false;
+            return;
+        }
+        if !self.backup_due && !self.session_dirty {
+            self.last_autosave = Instant::now();
+            return;
+        }
+        for pane in self.panes.iter_mut() {
+            for tab in pane.tabs.iter_mut() {
+                if tab.doc.dirty {
+                    if tab.backup.is_none() || tab.backup_rev != tab.doc.revision {
+                        if let Ok(name) = self.store.write_backup(&tab.doc.id, &tab.doc.text()) {
+                            tab.backup = Some(name);
+                            tab.backup_rev = tab.doc.revision;
+                        }
+                    }
+                } else if let Some(b) = tab.backup.take() {
+                    let _ = self.store.remove_backup(&b);
+                }
+            }
+        }
+        let snapshot = self.session_snapshot();
+        let _ = self.store.save_session(&snapshot);
+        self.backup_due = false;
+        self.session_dirty = false;
+        self.last_autosave = Instant::now();
+    }
+
+    /// Final persistence on exit: every dirty buffer is backed up,
+    /// the session is written, then unreferenced backups are removed.
+    pub fn shutdown(&mut self) {
+        if !self.persist_enabled {
+            return;
+        }
+        let mut keep: HashSet<String> = HashSet::new();
+        for pane in self.panes.iter_mut() {
+            for tab in pane.tabs.iter_mut() {
+                if tab.doc.dirty {
+                    if let Ok(name) = self.store.write_backup(&tab.doc.id, &tab.doc.text()) {
+                        tab.backup = Some(name);
+                    }
+                }
+                if let Some(b) = &tab.backup {
+                    keep.insert(b.clone());
+                }
+            }
+        }
+        let snapshot = self.session_snapshot();
+        let _ = self.store.save_session(&snapshot);
+        self.store.cleanup_backups(&keep);
+    }
+
+    // ---- drawing ----
+
+    pub fn draw_frame(&mut self, ctx: &cairo::Context, w: f64, h: f64) {
+        let menus = self.build_menus();
+        let style = EditorStyle {
+            font_size: self.settings.font_size,
+            tab_width: self.settings.tab_width,
+            show_line_numbers: self.settings.show_line_numbers,
+        };
+        let mut ui_state = std::mem::take(&mut self.ui);
+        ui_state.palette = if self.settings.dark_theme {
+            crate::ui::PALETTE_DARK
+        } else {
+            crate::ui::PALETTE_LIGHT
+        };
+        ui_state.font_size = self.settings.font_size;
+        let mut actions: Vec<Action> = Vec::new();
+        let mut dialog_action = DialogAction::None;
+        let mut dialog_taken = self.dialog.take();
+        {
+            let mut ui = Ui::new(ctx, &mut ui_state);
+            ui.begin_frame();
+            ui.st.modal = dialog_taken.is_some();
+            let win = Rect::new(0.0, 0.0, w, h);
+            ui.fill(win, ui.st.palette.window);
+
+            let find_h = if self.find.open {
+                if self.find.replace {
+                    66.0
+                } else {
+                    36.0
+                }
+            } else {
+                0.0
+            };
+            let content = Rect::new(0.0, MENU_H, w, (h - MENU_H - STATUS_H - find_h).max(0.0));
+
+            // ---- layout ----
+            let mut rects = vec![Rect::default(); self.panes.len()];
+            self.splitters.clear();
+            layout_walk(
+                &self.layout,
+                content,
+                &mut rects,
+                &mut self.splitters,
+                &mut Vec::new(),
+            );
+            for (i, pane) in self.panes.iter_mut().enumerate() {
+                pane.rect = rects[i];
+                pane.strip_rect = Rect::new(pane.rect.x, pane.rect.y, pane.rect.w, TAB_H);
+                pane.editor_rect = Rect::new(
+                    pane.rect.x,
+                    pane.rect.y + TAB_H,
+                    pane.rect.w,
+                    (pane.rect.h - TAB_H).max(0.0),
+                );
+            }
+
+            // ---- menu bar ----
+            ui.menu_bar(0.0, 0.0, w, &menus);
+            ui.block_open_menu(&menus, MENU_H);
+
+            let modal = dialog_taken.is_some();
+            let press_double = std::mem::take(&mut self.press_double);
+            let mut selecting = self.selecting;
+            let mut pending = self.pending_ensure;
+            let active_pane = self.active_pane;
+            let blink = self.blink_visible;
+            let shift = self.shift_down;
+            let left_down = self.left_down;
+            {
+                let mut fcx = FrameCtx {
+                    actions: &mut actions,
+                    selecting: &mut selecting,
+                    pending_ensure: &mut pending,
+                    press_double,
+                    shift,
+                    left_down,
+                    blink,
+                    active_pane,
+                    modal,
+                };
+                for (pi, pane) in self.panes.iter_mut().enumerate() {
+                    draw_pane(&mut ui, pane, pi, &style, &mut fcx);
+                }
+            }
+            self.selecting = selecting;
+            self.pending_ensure = pending;
+            if ui.st.release.is_some() {
+                self.selecting = None;
+            }
+
+            // ---- splitters ----
+            let splitters = std::mem::take(&mut self.splitters);
+            for sp in &splitters {
+                let hovered = ui.hovered(sp.rect);
+                let dragging = self.dragging_split.as_ref() == Some(&sp.path);
+                if hovered || dragging {
+                    ui.fill(sp.rect, ui.st.palette.button_hover);
+                }
+                let grip = match sp.dir {
+                    SplitDir::Row => Rect::new(
+                        sp.rect.x + sp.rect.w / 2.0 - 1.0,
+                        sp.rect.y + 24.0,
+                        2.0,
+                        (sp.rect.h - 48.0).max(0.0),
+                    ),
+                    SplitDir::Column => Rect::new(
+                        sp.rect.x + 24.0,
+                        sp.rect.y + sp.rect.h / 2.0 - 1.0,
+                        (sp.rect.w - 48.0).max(0.0),
+                        2.0,
+                    ),
+                };
+                ui.fill_rrect(grip, 1.0, ui.st.palette.border_strong);
+                if let Some((px, py)) = ui.st.press {
+                    if sp.rect.contains(px, py) && !ui.st.press_claimed && !ui.st.modal {
+                        ui.st.press_claimed = true;
+                        self.dragging_split = Some(sp.path.clone());
+                    }
+                }
+                if dragging && self.left_down {
+                    let (px, py) = ui.st.pointer;
+                    let ratio = match sp.dir {
+                        SplitDir::Row => (px - sp.area.x) / sp.area.w.max(1.0),
+                        SplitDir::Column => (py - sp.area.y) / sp.area.h.max(1.0),
+                    };
+                    self.layout.set_ratio(&sp.path, ratio);
+                }
+            }
+            self.splitters = splitters;
+
+            // ---- find bar ----
+            if self.find.open {
+                let fr = Rect::new(0.0, content.bottom(), w, find_h);
+                let mut find = std::mem::take(&mut self.find);
+                draw_find_bar(&mut ui, &mut find, fr, &mut actions);
+                self.find = find;
+            }
+
+            // ---- status bar ----
+            draw_status_bar(&mut ui, self, Rect::new(0.0, h - STATUS_H, w, STATUS_H));
+            if let Some(msg) = &self.status_msg {
+                let mw = ui.measure(msg, FontKind::Sans, 12.0);
+                ui.text(
+                    w - mw - 90.0,
+                    ui.line_top(Rect::new(0.0, h - STATUS_H, w, STATUS_H), 12.0),
+                    msg,
+                    FontKind::Sans,
+                    12.0,
+                    ui.st.palette.text_dim,
+                );
+            }
+
+            // ---- menu dropdown ----
+            if let Some(hit) = ui.menu_dropdown(&menus, MENU_H) {
+                if let Some(a) = menu_action(&hit.path) {
+                    actions.push(a);
+                }
+            }
+            if ui.st.open_menu.is_some() {
+                if let Some((_, _)) = ui.st.press {
+                    if !ui.st.press_claimed {
+                        ui.st.open_menu = None;
+                        ui.st.open_submenu = None;
+                    }
+                }
+            }
+
+            // ---- dialog ----
+            if let Some(dlg) = dialog_taken.as_mut() {
+                ui.st.modal = false;
+                dialog_action = draw_dialog(&mut ui, dlg, w, h);
+                ui.st.modal = true;
+            }
+
+            ui.end_frame();
+        }
+        self.ui = ui_state;
+        // Service clipboard requests queued by text fields.
+        if let Some(id) = self.ui.paste_request.take() {
+            if let Some(conn) = self.conn_stored.clone() {
+                if let Some(text) = self.clipboard_text(&conn) {
+                    self.ui.pending_paste = Some((id, text));
+                    self.dirty = true;
+                }
+            }
+        }
+        if let Some(text) = self.ui.clipboard_out.take() {
+            if let Some(qh) = self.qh_stored.clone() {
+                self.set_clipboard(&qh, text);
+            }
+        }
+        self.dialog = match dialog_action {
+            DialogAction::None => dialog_taken,
+            DialogAction::Close => {
+                self.ui.focus = None;
+                None
+            }
+            DialogAction::GoTo(text) => {
+                self.ui.focus = None;
+                self.goto_line(&text);
+                None
+            }
+            DialogAction::SaveClose(p, t) => {
+                self.ui.focus = None;
+                if self.save_tab(p, t) {
+                    self.close_tab_now(p, t);
+                }
+                None
+            }
+            DialogAction::DiscardClose(p, t) => {
+                self.ui.focus = None;
+                self.close_tab_now(p, t);
+                None
+            }
+        };
+        for a in actions {
+            self.exec_action(a);
+        }
+        // Window title follows the active tab.
+        let title = match self.active_doc() {
+            Some(d) => {
+                let mut t = d.title();
+                if d.dirty {
+                    t.push_str(" *");
+                }
+                format!("{t} - waypad")
+            }
+            None => "waypad".to_string(),
+        };
+        self.set_title(&title);
+    }
+
+    fn build_menus(&self) -> Vec<MenuDef> {
+        let can_undo = self.active_doc().map(|d| d.can_undo()).unwrap_or(false);
+        let can_redo = self.active_doc().map(|d| d.can_redo()).unwrap_or(false);
+        let has_sel = self
+            .active_doc()
+            .map(|d| d.selection_range().is_some())
+            .unwrap_or(false);
+        let multi_pane = self.panes.len() > 1;
+        vec![
+            MenuDef {
+                label: "File",
+                items: vec![
+                    MenuItem::action("New", "Ctrl+N"),
+                    MenuItem::action("Open...", "Ctrl+O"),
+                    MenuItem::sep(),
+                    MenuItem::action("Save", "Ctrl+S"),
+                    MenuItem::action("Save As...", "Ctrl+Shift+S"),
+                    MenuItem::sep(),
+                    MenuItem::action("Close Tab", "Ctrl+W"),
+                    MenuItem::sep(),
+                    MenuItem::action("Exit", "Ctrl+Q"),
+                ],
+            },
+            MenuDef {
+                label: "Edit",
+                items: vec![
+                    MenuItem::action_enabled("Undo", "Ctrl+Z", can_undo),
+                    MenuItem::action_enabled("Redo", "Ctrl+Y", can_redo),
+                    MenuItem::sep(),
+                    MenuItem::action_enabled("Cut", "Ctrl+X", has_sel),
+                    MenuItem::action_enabled("Copy", "Ctrl+C", has_sel),
+                    MenuItem::action("Paste", "Ctrl+V"),
+                    MenuItem::action("Select All", "Ctrl+A"),
+                    MenuItem::sep(),
+                    MenuItem::action("Find...", "Ctrl+F"),
+                    MenuItem::action("Replace...", "Ctrl+H"),
+                    MenuItem::action("Go to Line...", "Ctrl+G"),
+                ],
+            },
+            MenuDef {
+                label: "View",
+                items: vec![
+                    MenuItem::action("Split Right", ""),
+                    MenuItem::action("Split Down", ""),
+                    MenuItem::action_enabled("Close Pane (merge)", "", multi_pane),
+                    MenuItem::sep(),
+                    MenuItem::check_sc("Line Numbers", "", self.settings.show_line_numbers),
+                    MenuItem::check_sc("Dark Theme", "", self.settings.dark_theme),
+                    MenuItem::sep(),
+                    MenuItem::action("Zoom In", "Ctrl++"),
+                    MenuItem::action("Zoom Out", "Ctrl+-"),
+                    MenuItem::action("Reset Zoom", "Ctrl+0"),
+                ],
+            },
+            MenuDef {
+                label: "Tabs",
+                items: vec![
+                    MenuItem::action("Next Tab", "Ctrl+Tab"),
+                    MenuItem::action("Previous Tab", "Ctrl+Shift+Tab"),
+                    MenuItem::action_enabled("Move to Other View", "", multi_pane),
+                ],
+            },
+            MenuDef {
+                label: "Help",
+                items: vec![MenuItem::action("About waypad", "")],
+            },
+        ]
+    }
+}
+
+fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
+    let id = if ts.id.is_empty() {
+        fresh_id()
+    } else {
+        ts.id.clone()
+    };
+    let path = ts
+        .path
+        .as_ref()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let mut doc = None;
+    if let Some(b) = &ts.backup {
+        if let Ok(text) = store.read_backup(b) {
+            let mut d = Document::from_text(id.clone(), &text, path.clone());
+            d.dirty = true;
+            doc = Some(d);
+        }
+    }
+    let mut doc = doc.unwrap_or_else(|| match &path {
+        Some(p) if p.exists() => Document::open(id.clone(), p).unwrap_or_else(|_| {
+            let mut d = Document::from_text(id.clone(), "", path.clone());
+            d.untitled_title = ts.title.clone();
+            d
+        }),
+        _ => {
+            let mut d = Document::from_text(id.clone(), "", path.clone());
+            d.untitled_title = ts.title.clone();
+            d
+        }
+    });
+    doc.line_ending = parse_le(&ts.line_ending);
+    doc.bom = ts.bom;
+    doc.untitled_title = ts.title.clone();
+    doc.caret = doc.buffer.clamp(Pos::new(ts.caret.0, ts.caret.1));
+    doc.anchor = ts.anchor.map(|(l, c)| doc.buffer.clamp(Pos::new(l, c)));
+    Tab {
+        backup_rev: doc.revision,
+        backup: if ts.backup.is_some() {
+            ts.backup.clone()
+        } else {
+            None
+        },
+        doc,
+        scroll: ts.scroll,
+        scroll_x: ts.scroll_x,
+    }
+}
+
+// ---------------------------------------------------------------- find
+
+fn find_in_doc(
+    doc: &Document,
+    query: &str,
+    match_case: bool,
+    whole_word: bool,
+    from: Pos,
+    backwards: bool,
+) -> Option<(Pos, Pos)> {
+    let qlen = char_len(query);
+    if qlen == 0 {
+        return None;
+    }
+    let from_off = doc.buffer.offset(from);
+    let mut best: Option<(usize, Pos, Pos)> = None;
+    for line in 0..doc.len_lines() {
+        let text = doc.buffer.line(line);
+        let llen = char_len(text);
+        if llen < qlen {
+            continue;
+        }
+        for col in 0..=(llen - qlen) {
+            if !match_at(text, col, query, match_case) {
+                continue;
+            }
+            if whole_word {
+                let before = if col == 0 {
+                    None
+                } else {
+                    text.chars().nth(col - 1)
+                };
+                let after = text.chars().nth(col + qlen);
+                if before
+                    .map(waypad_core::buffer::is_word_char)
+                    .unwrap_or(false)
+                    || after
+                        .map(waypad_core::buffer::is_word_char)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+            }
+            let lo = Pos::new(line, col);
+            let hi = Pos::new(line, col + qlen);
+            let off = doc.buffer.offset(lo);
+            if backwards {
+                if off < from_off && best.as_ref().map(|b| off > b.0).unwrap_or(true) {
+                    best = Some((off, lo, hi));
+                }
+            } else if off >= from_off {
+                return Some((lo, hi));
+            } else if best.is_none() {
+                // Remember the first match for wrap-around.
+                best = Some((off, lo, hi));
+            }
+        }
+    }
+    best.map(|(_, lo, hi)| (lo, hi))
+}
+
+fn match_at(line: &str, start_col: usize, query: &str, match_case: bool) -> bool {
+    let mut it = line.chars().skip(start_col);
+    for qc in query.chars() {
+        let Some(c) = it.next() else { return false };
+        if match_case {
+            if c != qc {
+                return false;
+            }
+        } else {
+            let cl = c.to_lowercase().next().unwrap_or(c);
+            let ql = qc.to_lowercase().next().unwrap_or(qc);
+            if cl != ql {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Does `text` equal `query` (under the case option)?
+fn text_matches(text: &str, query: &str, match_case: bool) -> bool {
+    if match_case {
+        text == query
+    } else {
+        text.to_lowercase() == query.to_lowercase()
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
+fn layout_walk(
+    node: &LayoutNode,
+    rect: Rect,
+    rects: &mut [Rect],
+    splitters: &mut Vec<SplitterHit>,
+    path: &mut Vec<usize>,
+) {
+    match node {
+        LayoutNode::Leaf { pane } => {
+            if *pane < rects.len() {
+                rects[*pane] = rect;
+            }
+        }
+        LayoutNode::Split {
+            dir,
+            ratio,
+            first,
+            second,
+        } => match dir {
+            SplitDir::Row => {
+                let usable = (rect.w - SPLIT_GAP).max(0.0);
+                let aw = usable * ratio;
+                path.push(0);
+                layout_walk(
+                    first,
+                    Rect::new(rect.x, rect.y, aw, rect.h),
+                    rects,
+                    splitters,
+                    path,
+                );
+                path.pop();
+                splitters.push(SplitterHit {
+                    path: path.clone(),
+                    rect: Rect::new(rect.x + aw, rect.y, SPLIT_GAP, rect.h),
+                    area: rect,
+                    dir: SplitDir::Row,
+                });
+                path.push(1);
+                layout_walk(
+                    second,
+                    Rect::new(rect.x + aw + SPLIT_GAP, rect.y, usable - aw, rect.h),
+                    rects,
+                    splitters,
+                    path,
+                );
+                path.pop();
+            }
+            SplitDir::Column => {
+                let usable = (rect.h - SPLIT_GAP).max(0.0);
+                let ah = usable * ratio;
+                path.push(0);
+                layout_walk(
+                    first,
+                    Rect::new(rect.x, rect.y, rect.w, ah),
+                    rects,
+                    splitters,
+                    path,
+                );
+                path.pop();
+                splitters.push(SplitterHit {
+                    path: path.clone(),
+                    rect: Rect::new(rect.x, rect.y + ah, rect.w, SPLIT_GAP),
+                    area: rect,
+                    dir: SplitDir::Column,
+                });
+                path.push(1);
+                layout_walk(
+                    second,
+                    Rect::new(rect.x, rect.y + ah + SPLIT_GAP, rect.w, usable - ah),
+                    rects,
+                    splitters,
+                    path,
+                );
+                path.pop();
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------- pane drawing
+
+fn tab_title(tab: &Tab) -> String {
+    tab.doc.title()
+}
+
+fn tab_width(ui: &Ui, tab: &Tab) -> f64 {
+    (ui.measure(&tab_title(tab), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
+}
+
+fn draw_pane(
+    ui: &mut Ui,
+    pane: &mut Pane,
+    pane_idx: usize,
+    style: &EditorStyle,
+    fcx: &mut FrameCtx,
+) {
+    let strip = pane.strip_rect;
+    let editor_rect = pane.editor_rect;
+    // ---- tab strip ----
+    ui.fill(strip, ui.st.palette.window);
+    ui.hline(
+        strip.x,
+        strip.right(),
+        strip.bottom() - 0.5,
+        ui.st.palette.border,
+    );
+    let widths: Vec<f64> = pane.tabs.iter().map(|t| tab_width(ui, t)).collect();
+    let avail = (strip.w - 32.0).max(10.0);
+    let total: f64 = widths.iter().map(|w| w + 2.0).sum::<f64>();
+    if total > avail && pane.active < widths.len() {
+        let active_start: f64 = widths[..pane.active].iter().map(|w| w + 2.0).sum();
+        let active_end = active_start + widths[pane.active];
+        if active_end - pane.tab_scroll > avail {
+            pane.tab_scroll = active_end - avail;
+        }
+        if active_start < pane.tab_scroll {
+            pane.tab_scroll = active_start;
+        }
+    } else if total <= avail {
+        pane.tab_scroll = 0.0;
+    }
+    let mut x = strip.x + 2.0 - pane.tab_scroll;
+    for i in 0..pane.tabs.len() {
+        let tw = widths[i];
+        let tr = Rect::new(x, strip.y + 3.0, tw, strip.h - 3.0);
+        if tr.right() > strip.x + 1.0 && tr.x < strip.right() - 30.0 {
+            let is_active_tab = i == pane.active;
+            let hovered = ui.hovered(tr);
+            let bg = if is_active_tab {
+                ui.st.palette.surface
+            } else if hovered {
+                ui.st.palette.button_hover
+            } else {
+                ui.st.palette.window
+            };
+            ui.fill_rrect(tr, 4.0, bg);
+            if is_active_tab {
+                ui.fill(Rect::new(tr.x, tr.y, tr.w, 2.0), ui.st.palette.accent);
+            }
+            let dirty = pane.tabs[i].doc.dirty;
+            let mut tx = tr.x + 8.0;
+            if dirty {
+                ui.fill(
+                    Rect::new(tx, tr.y + tr.h / 2.0 - 3.0, 6.0, 6.0),
+                    ui.st.palette.accent,
+                );
+                tx += 10.0;
+            }
+            let title = tab_title(&pane.tabs[i]);
+            let shown = elide(
+                ui,
+                &title,
+                FontKind::Sans,
+                13.0,
+                (tr.right() - 24.0 - tx).max(10.0),
+            );
+            ui.text(
+                tx,
+                ui.line_top(tr, 13.0),
+                &shown,
+                FontKind::Sans,
+                13.0,
+                if is_active_tab {
+                    ui.st.palette.text
+                } else {
+                    ui.st.palette.text_dim
+                },
+            );
+            let cr = Rect::new(tr.right() - 21.0, tr.y + (tr.h - 18.0) / 2.0, 18.0, 18.0);
+            if ui.button(&format!("tc-{pane_idx}-{i}"), cr, "×", true) {
+                fcx.actions.push(Action::CloseTabAt(pane_idx, i));
+            }
+            if ui.pressed(&format!("tab-{pane_idx}-{i}"), tr) {
+                fcx.actions.push(Action::ActivateTab(pane_idx, i));
+            }
+            if let Some((mx, my)) = ui.st.middle_press {
+                if tr.contains(mx, my) {
+                    fcx.actions.push(Action::CloseTabAt(pane_idx, i));
+                }
+            }
+        }
+        x += tw + 2.0;
+    }
+    let plus = Rect::new(strip.right() - 26.0, strip.y + 5.0, 20.0, strip.h - 10.0);
+    if ui.button(&format!("newtab-{pane_idx}"), plus, "+", true) {
+        fcx.actions.push(Action::NewTabIn(pane_idx));
+    }
+
+    // ---- editor ----
+    if pane.tabs.is_empty() {
+        ui.fill(editor_rect, ui.st.palette.field_bg);
+        return;
+    }
+    let active_tab = pane.active.min(pane.tabs.len() - 1);
+    let is_focused_pane = pane_idx == fcx.active_pane;
+    for i in 0..pane.tabs.len() {
+        let tab = &mut pane.tabs[i];
+        let is_current = i == active_tab;
+        if !is_current {
+            continue;
+        }
+        editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+        // Wheel scroll.
+        if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
+            if ui.st.wheel != 0 {
+                let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+                tab.scroll -= ui.st.wheel as f64 * m.line_h * 3.0;
+                ui.st.wheel = 0;
+                editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+            }
+            if ui.st.wheel_x != 0 {
+                let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+                tab.scroll_x -= ui.st.wheel_x as f64 * m.char_w * 4.0;
+                tab.scroll_x = tab.scroll_x.max(0.0);
+                ui.st.wheel_x = 0;
+            }
+        }
+        // Caret reveal requested by a key/menu/tab switch.
+        if is_focused_pane && *fcx.pending_ensure {
+            editor::ensure_visible(
+                ui,
+                &tab.doc,
+                editor_rect,
+                &mut tab.scroll,
+                &mut tab.scroll_x,
+                style,
+            );
+            *fcx.pending_ensure = false;
+        }
+        // Click / drag selection.
+        if !fcx.modal {
+            let mut press: Option<(f64, f64)> = None;
+            if let Some((px, py)) = ui.st.press {
+                if editor_rect.contains(px, py) && !ui.st.press_claimed && !ui.st.blocked(px, py) {
+                    ui.st.press_claimed = true;
+                    press = Some((px, py));
+                }
+            }
+            if let Some((px, py)) = press {
+                ui.st.focus = None;
+                let pos = editor::pos_at_point(
+                    ui,
+                    &tab.doc,
+                    editor_rect,
+                    tab.scroll,
+                    tab.scroll_x,
+                    style,
+                    px,
+                    py,
+                );
+                if fcx.press_double {
+                    tab.doc.select_word_at(pos);
+                } else {
+                    tab.doc.click_caret(pos, fcx.shift);
+                }
+                *fcx.selecting = Some((pane_idx, i));
+                editor::ensure_visible(
+                    ui,
+                    &tab.doc,
+                    editor_rect,
+                    &mut tab.scroll,
+                    &mut tab.scroll_x,
+                    style,
+                );
+                ui.st.focus = None;
+            }
+            // Drag: extend the selection, auto-scrolling at the edges.
+            if fcx.left_down && *fcx.selecting == Some((pane_idx, i)) {
+                let (px, py) = ui.st.pointer;
+                let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+                if py < editor_rect.y {
+                    tab.scroll = (tab.scroll - m.line_h).max(0.0);
+                } else if py > editor_rect.bottom() {
+                    tab.scroll += m.line_h;
+                    editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+                }
+                let pos = editor::pos_at_point(
+                    ui,
+                    &tab.doc,
+                    editor_rect,
+                    tab.scroll,
+                    tab.scroll_x,
+                    style,
+                    px,
+                    py,
+                );
+                tab.doc.click_caret(pos, true);
+                editor::ensure_visible(
+                    ui,
+                    &tab.doc,
+                    editor_rect,
+                    &mut tab.scroll,
+                    &mut tab.scroll_x,
+                    style,
+                );
+            }
+        }
+        let active = is_focused_pane && is_current && !fcx.modal;
+        editor::draw(
+            ui,
+            &tab.doc,
+            editor_rect,
+            tab.scroll,
+            tab.scroll_x,
+            style,
+            active,
+            fcx.blink,
+        );
+    }
+}
+
+// ---------------------------------------------------------------- find bar
+
+fn draw_find_bar(ui: &mut Ui, find: &mut FindState, r: Rect, actions: &mut Vec<Action>) {
+    ui.fill(r, ui.st.palette.window);
+    ui.hline(r.x, r.right(), r.y + 0.5, ui.st.palette.border);
+    let y = r.y + 6.0;
+    ui.text(
+        8.0,
+        ui.line_top(Rect::new(0.0, y, 40.0, 24.0), 13.0),
+        "Find:",
+        FontKind::Sans,
+        13.0,
+        ui.st.palette.text,
+    );
+    let f = Rect::new(56.0, y, 240.0, 24.0);
+    if ui.text_field("find_q", f, &mut find.query, true) == FieldOutcome::Submitted {
+        actions.push(Action::FindNext);
+    }
+    let mut x = f.right() + 8.0;
+    ui.checkbox(
+        "find_case",
+        Rect::new(x, y, 100.0, 24.0),
+        "Match case",
+        &mut find.match_case,
+    );
+    x += 104.0;
+    ui.checkbox(
+        "find_word",
+        Rect::new(x, y, 100.0, 24.0),
+        "Whole word",
+        &mut find.whole_word,
+    );
+    x += 104.0;
+    if ui.button("find_prev", Rect::new(x, y, 72.0, 24.0), "Previous", true) {
+        actions.push(Action::FindPrev);
+    }
+    x += 78.0;
+    if ui.button("find_next", Rect::new(x, y, 60.0, 24.0), "Next", true) {
+        actions.push(Action::FindNext);
+    }
+    if ui.button(
+        "find_close",
+        Rect::new(r.right() - 30.0, y, 22.0, 24.0),
+        "×",
+        true,
+    ) {
+        actions.push(Action::CloseFind);
+    }
+    if find.replace {
+        let y2 = y + 30.0;
+        ui.text(
+            8.0,
+            ui.line_top(Rect::new(0.0, y2, 60.0, 24.0), 13.0),
+            "Replace:",
+            FontKind::Sans,
+            13.0,
+            ui.st.palette.text,
+        );
+        let f2 = Rect::new(56.0, y2, 240.0, 24.0);
+        if ui.text_field("find_r", f2, &mut find.replacement, true) == FieldOutcome::Submitted {
+            actions.push(Action::ReplaceOne);
+        }
+        let mut x = f2.right() + 8.0;
+        if ui.button("repl_one", Rect::new(x, y2, 80.0, 24.0), "Replace", true) {
+            actions.push(Action::ReplaceOne);
+        }
+        x += 86.0;
+        if ui.button(
+            "repl_all",
+            Rect::new(x, y2, 100.0, 24.0),
+            "Replace All",
+            true,
+        ) {
+            actions.push(Action::ReplaceAll);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- status bar
+
+fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
+    ui.fill(r, ui.st.palette.panel);
+    ui.hline(r.x, r.right(), r.y + 0.5, ui.st.palette.border);
+    let Some(pane) = app.panes.get(app.active_pane) else {
+        return;
+    };
+    let Some(tab) = pane.tabs.get(pane.active) else {
+        return;
+    };
+    let doc = &tab.doc;
+    let mut parts = vec![format!(
+        "Ln {}, Col {}",
+        doc.caret.line + 1,
+        doc.caret.col + 1
+    )];
+    if let Some((lo, hi)) = doc.selection_range() {
+        let sel = doc.buffer.slice(lo, hi);
+        let chars = char_len(&sel);
+        parts.push(format!("Sel {chars}"));
+    }
+    parts.push(format!("{} lines", doc.len_lines()));
+    parts.push("UTF-8".to_string());
+    parts.push(doc.line_ending.label().to_string());
+    if doc.dirty {
+        parts.push("Modified".to_string());
+    }
+    let text = parts.join("  |  ");
+    ui.text(
+        10.0,
+        ui.line_top(r, 12.0),
+        &text,
+        FontKind::Sans,
+        12.0,
+        ui.st.palette.text_dim,
+    );
+    let brand = "waypad";
+    let bw = ui.measure(brand, FontKind::Sans, 12.0);
+    ui.text(
+        r.right() - bw - 10.0,
+        ui.line_top(r, 12.0),
+        brand,
+        FontKind::Sans,
+        12.0,
+        ui.st.palette.text_dim,
+    );
+}
+
+// ---------------------------------------------------------------- menus
+
+fn menu_action(path: &[String]) -> Option<Action> {
+    let menu = path.first()?.as_str();
+    let item = path.last()?.as_str();
+    Some(match (menu, item) {
+        ("File", "New") => Action::NewTabIn(usize::MAX),
+        ("File", "Open...") => Action::Open,
+        ("File", "Save") => Action::Save,
+        ("File", "Save As...") => Action::SaveAs,
+        ("File", "Close Tab") => Action::CloseActiveTab,
+        ("File", "Exit") => Action::Quit,
+        ("Edit", "Undo") => Action::Undo,
+        ("Edit", "Redo") => Action::Redo,
+        ("Edit", "Cut") => Action::Cut,
+        ("Edit", "Copy") => Action::Copy,
+        ("Edit", "Paste") => Action::Paste,
+        ("Edit", "Select All") => Action::SelectAll,
+        ("Edit", "Find...") => Action::Find,
+        ("Edit", "Replace...") => Action::Replace,
+        ("Edit", "Go to Line...") => Action::Goto,
+        ("View", "Split Right") => Action::SplitRow,
+        ("View", "Split Down") => Action::SplitColumn,
+        ("View", "Close Pane (merge)") => Action::ClosePane,
+        ("View", "Line Numbers") => Action::ToggleLineNumbers,
+        ("View", "Dark Theme") => Action::ToggleTheme,
+        ("View", "Zoom In") => Action::ZoomIn,
+        ("View", "Zoom Out") => Action::ZoomOut,
+        ("View", "Reset Zoom") => Action::ResetZoom,
+        ("Tabs", "Next Tab") => Action::NextTab,
+        ("Tabs", "Previous Tab") => Action::PrevTab,
+        ("Tabs", "Move to Other View") => Action::MoveTabOther,
+        ("Help", "About waypad") => Action::About,
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------- dialogs
+
+fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
+    let win = Rect::new(0.0, 0.0, w, h);
+    ui.fill_rgba(win, (0.0, 0.0, 0.0, 0.28));
+    let dw = 460.0f64.min(w - 40.0);
+    let (dh, _title): (f64, String) = match dlg {
+        Dialog::About => (170.0, "About waypad".into()),
+        Dialog::GoTo { .. } => (140.0, "Go to Line".into()),
+        Dialog::Message { title, .. } => (170.0, title.clone()),
+        Dialog::ConfirmClose { title, .. } => (160.0, format!("Save changes to \"{title}\"?")),
+    };
+    let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    ui.panel_shadow(r, 8.0);
+    ui.fill_rrect(r, 8.0, ui.st.palette.surface);
+    ui.stroke_rrect(r, 8.0, ui.st.palette.border, 1.0);
+    let mut action = DialogAction::None;
+    let mut close = false;
+    match dlg {
+        Dialog::About => {
+            ui.text(
+                r.x + 20.0,
+                r.y + 18.0,
+                "waypad",
+                FontKind::SansBold,
+                18.0,
+                ui.st.palette.text,
+            );
+            ui.text(
+                r.x + 20.0,
+                r.y + 48.0,
+                "A fast, small editor for Wayland.",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text,
+            );
+            ui.text(
+                r.x + 20.0,
+                r.y + 68.0,
+                "Cairo + raw Wayland, persistent buffers,",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text_dim,
+            );
+            ui.text(
+                r.x + 20.0,
+                r.y + 88.0,
+                "tabbed documents and multiple panes.",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text_dim,
+            );
+            if ui.button(
+                "dlg_ok",
+                Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
+                "OK",
+                true,
+            ) {
+                close = true;
+            }
+        }
+        Dialog::GoTo { text } => {
+            ui.text(
+                r.x + 20.0,
+                r.y + 16.0,
+                "Line number:",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text,
+            );
+            let fr = Rect::new(r.x + 20.0, r.y + 42.0, dw - 40.0, 26.0);
+            let out = ui.text_field("goto_field", fr, text, true);
+            let submit = out == FieldOutcome::Submitted
+                || ui.button(
+                    "dlg_ok",
+                    Rect::new(r.right() - 190.0, r.bottom() - 42.0, 80.0, 26.0),
+                    "OK",
+                    true,
+                );
+            if ui.button(
+                "dlg_cancel",
+                Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
+                "Cancel",
+                true,
+            ) {
+                close = true;
+            }
+            if submit {
+                action = DialogAction::GoTo(text.clone());
+            }
+        }
+        Dialog::Message { text, .. } => {
+            let mut y = r.y + 20.0;
+            for line in wrap_text(ui, text, FontKind::Sans, 13.0, dw - 40.0) {
+                ui.text(
+                    r.x + 20.0,
+                    y,
+                    &line,
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text,
+                );
+                y += 20.0;
+            }
+            if ui.button(
+                "dlg_ok",
+                Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
+                "OK",
+                true,
+            ) {
+                close = true;
+            }
+        }
+        Dialog::ConfirmClose { pane, tab, .. } => {
+            ui.text(
+                r.x + 20.0,
+                r.y + 18.0,
+                "Your changes will be lost if you don't save them.",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text_dim,
+            );
+            if ui.button(
+                "dlg_save",
+                Rect::new(r.right() - 280.0, r.bottom() - 42.0, 80.0, 26.0),
+                "Save",
+                true,
+            ) {
+                action = DialogAction::SaveClose(*pane, *tab);
+            }
+            if ui.button(
+                "dlg_discard",
+                Rect::new(r.right() - 190.0, r.bottom() - 42.0, 90.0, 26.0),
+                "Don't Save",
+                true,
+            ) {
+                action = DialogAction::DiscardClose(*pane, *tab);
+            }
+            if ui.button(
+                "dlg_cancel",
+                Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
+                "Cancel",
+                true,
+            ) {
+                close = true;
+            }
+        }
+    }
+    // Keyboard: Esc cancels, Enter confirms (fields consume first).
+    let keys: Vec<u32> = ui.st.keys.drain(..).map(|k| k.sym).collect();
+    for sym in keys {
+        use xkbcommon::xkb::keysyms::*;
+        if sym == KEY_Escape {
+            close = true;
+        } else if sym == KEY_Return || sym == KEY_KP_Enter {
+            match dlg {
+                Dialog::GoTo { text } => action = DialogAction::GoTo(text.clone()),
+                Dialog::ConfirmClose { pane, tab, .. } => {
+                    action = DialogAction::SaveClose(*pane, *tab)
+                }
+                _ => close = true,
+            }
+        }
+    }
+    if matches!(action, DialogAction::None) && close {
+        return DialogAction::Close;
+    }
+    action
+}
+
+fn wrap_text(ui: &Ui, text: &str, kind: FontKind, size: f64, max_w: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let cand = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if ui.measure(&cand, kind, size) > max_w && !line.is_empty() {
+                out.push(line);
+                line = word.to_string();
+            } else {
+                line = cand;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn elide(ui: &Ui, text: &str, kind: FontKind, size: f64, max_w: f64) -> String {
+    if ui.measure(text, kind, size) <= max_w {
+        return text.to_string();
+    }
+    let ell = "…";
+    let ew = ui.measure(ell, kind, size);
+    let mut out = String::new();
+    for c in text.chars() {
+        let cand = format!("{out}{c}");
+        if ui.measure(&cand, kind, size) + ew > max_w {
+            break;
+        }
+        out = cand;
+    }
+    out.push_str(ell);
+    out
+}
+
+// Keep unused-import warnings honest: char_len used in find/status.
+#[allow(dead_code)]
+fn _uses(_: &Path) {
+    let _ = char_len("");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-gui-{tag}-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        Store::new(waypad_core::Paths::at(&dir)).unwrap()
+    }
+
+    #[test]
+    fn draw_empty_app_offscreen() {
+        let store = temp_store("draw");
+        let mut app = App::new(store, false, true, &[]);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1100, 760).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 1100.0, 760.0);
+        }
+        let distinct = {
+            let data = surf.data().unwrap();
+            data.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<std::collections::HashSet<u32>>()
+        };
+        assert!(
+            distinct.len() > 3,
+            "expected a painted UI, got {} colours",
+            distinct.len()
+        );
+        let path = std::env::temp_dir().join("waypad-draw-empty.png");
+        let mut f = std::fs::File::create(&path).unwrap();
+        surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
+    fn draw_rich_scene_offscreen() {
+        let store = temp_store("rich");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("fn main() {\n    println!(\"hello, waypad\");\n}\n");
+            doc.set_caret(Pos::new(1, 4), false);
+            doc.move_caret(waypad_core::Movement::End, true, 10);
+        }
+        app.split_pane(SplitDir::Row);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("// second pane\nlet x = 42;\n");
+        app.find.open = true;
+        app.find.replace = true;
+        app.find.query = "waypad".into();
+        app.settings.dark_theme = true;
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1100, 760).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 1100.0, 760.0);
+        }
+        let path = std::env::temp_dir().join("waypad-draw-rich.png");
+        let mut f = std::fs::File::create(&path).unwrap();
+        surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
+    fn restore_dirty_buffer_from_backup() {
+        let store = temp_store("restore");
+        let mut session = Session::default();
+        let tab = TabSession {
+            id: "b1".into(),
+            title: "Untitled-1".into(),
+            dirty: true,
+            backup: Some("b1.bak".into()),
+            caret: (1, 2),
+            ..TabSession::default()
+        };
+        session.panes[0].tabs.push(tab);
+        store.save_session(&session).unwrap();
+        store.write_backup("b1", "hello\nworld").unwrap();
+        let app = App::new(store, true, true, &[]);
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.text(), "hello\nworld");
+        assert_eq!(doc.caret, Pos::new(1, 2));
+        assert!(doc.dirty);
+    }
+
+    #[test]
+    fn shutdown_roundtrip_keeps_dirty_buffers() {
+        let store = temp_store("roundtrip");
+        let mut app = App::new(store.clone(), false, true, &[]);
+        app.active_doc_mut().unwrap().insert("persist me");
+        app.active_doc_mut()
+            .unwrap()
+            .set_caret(Pos::new(0, 3), false);
+        app.shutdown();
+        drop(app); // release the session lock like process exit
+        let app2 = App::new(store, true, true, &[]);
+        let doc = app2.active_doc().unwrap();
+        assert_eq!(doc.text(), "persist me");
+        assert_eq!(doc.caret, Pos::new(0, 3));
+    }
+
+    #[test]
+    fn split_layout_rects_cover_area() {
+        let store = temp_store("split");
+        let mut app = App::new(store, false, true, &[]);
+        app.split_pane(SplitDir::Row);
+        let area = Rect::new(0.0, MENU_H, 1000.0, 600.0);
+        let mut rects = vec![Rect::default(); app.panes.len()];
+        let mut splitters = Vec::new();
+        layout_walk(
+            &app.layout,
+            area,
+            &mut rects,
+            &mut splitters,
+            &mut Vec::new(),
+        );
+        assert_eq!(splitters.len(), 1);
+        assert_eq!(splitters[0].path, Vec::<usize>::new());
+        let sum: f64 = rects.iter().map(|r| r.w).sum();
+        assert!((sum + SPLIT_GAP - area.w).abs() < 0.01);
+        assert!(rects[0].x < rects[1].x);
+    }
+}
