@@ -404,6 +404,8 @@ impl App {
             recent_files,
             find_matches: Vec::new(),
             find_cache_key: None,
+            drop_offer: None,
+            drop_mimes: Vec::new(),
         };
         app.active_pane = app.active_pane.min(app.panes.len() - 1);
         if restore {
@@ -496,7 +498,7 @@ impl App {
         self.session_dirty = true;
     }
 
-    fn open_path(&mut self, path: &Path) {
+    pub(crate) fn open_path(&mut self, path: &Path) {
         // Focus an existing tab for the same file instead of a duplicate.
         let canon = std::fs::canonicalize(path).ok();
         for (pi, pane) in self.panes.iter().enumerate() {
@@ -3341,6 +3343,49 @@ fn _uses(_: &Path) {
     let _ = char_len("");
 }
 
+/// Local file paths from a `text/uri-list` payload (percent-decoded,
+/// non-files and non-file URIs dropped).
+pub(crate) fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("file://") else {
+            continue;
+        };
+        // file://host/path -- keep the path part for local hosts.
+        let path_part = if let Some(idx) = rest.find('/') {
+            &rest[idx..]
+        } else {
+            continue;
+        };
+        let bytes = path_part.as_bytes();
+        let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(v) = u8::from_str_radix(
+                    std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
+                    16,
+                ) {
+                    decoded.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        let p = PathBuf::from(String::from_utf8_lossy(&decoded).into_owned());
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// Shorten a path for a menu label, keeping its tail.
 fn short_path(p: &str, max: usize) -> String {
     let chars: Vec<char> = p.chars().collect();
@@ -3505,6 +3550,26 @@ mod tests {
         let doc = app2.active_doc().unwrap();
         assert_eq!(doc.text(), "persist me");
         assert_eq!(doc.caret, Pos::new(0, 3));
+    }
+
+    #[test]
+    fn uri_list_parsing() {
+        let dir = std::env::temp_dir().join(format!("waypad-dnd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a b.txt");
+        let f2 = dir.join("x.txt");
+        std::fs::write(&f1, "1").unwrap();
+        std::fs::write(&f2, "2").unwrap();
+        let enc = |p: &Path| p.to_string_lossy().replace(' ', "%20");
+        let text = format!(
+            "# comment\r\nfile://{}\r\nfile://localhost{}\r\nhttp://example.com/x\r\n",
+            enc(&f1),
+            enc(&f2)
+        );
+        let got = parse_uri_list(&text);
+        assert_eq!(got, vec![f1, f2]);
+        assert!(parse_uri_list("nonsense").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

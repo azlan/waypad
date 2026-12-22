@@ -237,7 +237,6 @@ impl WrapCache {
         if self.starts.len() <= 1 {
             return caret;
         }
-        let expanded = expand_tabs(doc.buffer.line(caret.line), tab_width);
         let dc = display_col(doc.buffer.line(caret.line), caret.col, tab_width);
         let (row, row_start) = self.row_of_pos(doc, caret, tab_width);
         let goal = dc.saturating_sub(row_start);

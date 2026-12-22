@@ -178,6 +178,9 @@ pub struct App {
     pub ctx_menu: Option<CtxMenu>,
     /// Recently opened/saved paths, newest first.
     pub recent_files: Vec<String>,
+    /// Drag-and-drop file offer (text/uri-list).
+    drop_offer: Option<wl_data_offer::WlDataOffer>,
+    drop_mimes: Vec<String>,
     /// Find-bar hits of the active tab (cache key: tab id, doc
     /// revision, query, match case, whole word).
     pub find_matches: Vec<(Pos, Pos)>,
@@ -1202,10 +1205,57 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
         _: &wl_data_device::WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_data_device::Event::Enter {
+                serial, surface, id, ..
+            } => {
+                // Drag-and-drop: accept file drops over our surface.
+                if let Some(id) = id {
+                    let ours = state.surface.as_ref() == Some(&surface);
+                    let mimes = match state.pending_offer.take() {
+                        Some((pending, mimes)) if pending == id => mimes,
+                        Some((stale, _)) => {
+                            stale.destroy();
+                            Vec::new()
+                        }
+                        None => Vec::new(),
+                    };
+                    if ours && mimes.iter().any(|m| m == "text/uri-list") {
+                        use wayland_client::protocol::wl_data_device_manager::DndAction;
+                        id.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                        id.accept(serial, Some("text/uri-list".to_string()));
+                        state.drop_offer = Some(id);
+                        state.drop_mimes = mimes;
+                    } else {
+                        state.drop_offer = None;
+                        state.drop_mimes = Vec::new();
+                    }
+                }
+            }
+            wl_data_device::Event::Motion { .. } => {}
+            wl_data_device::Event::Leave => {
+                state.drop_offer = None;
+                state.drop_mimes = Vec::new();
+            }
+            wl_data_device::Event::Drop => {
+                if let Some(offer) = state.drop_offer.take() {
+                    let has_uri = state.drop_mimes.iter().any(|m| m == "text/uri-list");
+                    state.drop_mimes = Vec::new();
+                    if has_uri {
+                        if let Some(text) = state.receive_offer_text(conn, &offer, "text/uri-list")
+                        {
+                            for path in app::parse_uri_list(&text) {
+                                state.open_path(&path);
+                            }
+                            state.dirty = true;
+                        }
+                    }
+                    offer.destroy();
+                }
+            }
             wl_data_device::Event::DataOffer { id } => {
                 if let Some((old, _)) = state.pending_offer.take() {
                     old.destroy();
