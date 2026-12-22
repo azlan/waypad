@@ -43,6 +43,8 @@ pub struct Tab {
     pub backup_rev: u64,
     /// Per-line lexer states for syntax highlighting.
     pub lex: crate::syntax::LexCache,
+    /// Per-line visual row counts (word wrap).
+    pub wrap: crate::editor::WrapCache,
 }
 
 impl Tab {
@@ -55,6 +57,7 @@ impl Tab {
             backup: None,
             backup_rev: rev,
             lex: crate::syntax::LexCache::new(),
+            wrap: crate::editor::WrapCache::new(),
         }
     }
 }
@@ -205,6 +208,7 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     ResetZoom,
+    ToggleWordWrap,
     About,
     ActivateTab(usize, usize),
     DuplicateLine,
@@ -426,6 +430,7 @@ impl App {
                 backup: Some(r.name),
                 backup_rev: 0,
                 lex: crate::syntax::LexCache::new(),
+                wrap: crate::editor::WrapCache::new(),
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -832,6 +837,27 @@ impl App {
                 _ => {}
             }
         }
+        // Wrapped lines: up/down move by visual row, keeping the
+        // column inside the row.
+        if self.settings.word_wrap && !ctrl && (sym == KEY_Up || sym == KEY_Down) {
+            let Some(pane) = self.panes.get_mut(self.active_pane) else {
+                return;
+            };
+            if pane.tabs.is_empty() {
+                return;
+            }
+            let tw = self.settings.tab_width;
+            let tab = &mut pane.tabs[pane.active];
+            if let Some(target) =
+                tab.wrap
+                    .visual_move_cached(&tab.doc, tab.doc.caret, sym == KEY_Up, tw)
+            {
+                tab.doc.click_caret(target, shift);
+                self.pending_ensure = true;
+                self.reset_blink();
+                return;
+            }
+        }
         // Editor keys for the active tab.
         let effect = {
             let Some(pane) = self.panes.get_mut(self.active_pane) else {
@@ -1032,6 +1058,11 @@ impl App {
             Action::ToggleLineNumbers => {
                 self.settings.show_line_numbers = !self.settings.show_line_numbers;
                 self.session_dirty = true;
+            }
+            Action::ToggleWordWrap => {
+                self.settings.word_wrap = !self.settings.word_wrap;
+                self.session_dirty = true;
+                self.pending_ensure = true;
             }
             Action::ToggleTheme => {
                 self.settings.dark_theme = !self.settings.dark_theme;
@@ -1314,6 +1345,7 @@ impl App {
             font_size: self.settings.font_size,
             tab_width: self.settings.tab_width,
             show_line_numbers: self.settings.show_line_numbers,
+            word_wrap: self.settings.word_wrap,
         };
         let mut ui_state = std::mem::take(&mut self.ui);
         ui_state.palette = if self.settings.dark_theme {
@@ -1607,6 +1639,7 @@ impl App {
                     MenuItem::action_enabled("Close Pane (merge)", "", multi_pane),
                     MenuItem::sep(),
                     MenuItem::check_sc("Line Numbers", "", self.settings.show_line_numbers),
+                    MenuItem::check_sc("Word Wrap", "", self.settings.word_wrap),
                     MenuItem::check_sc("Dark Theme", "", self.settings.dark_theme),
                     MenuItem::sep(),
                     MenuItem::action("Zoom In", "Ctrl++"),
@@ -1690,6 +1723,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
             None
         },
         lex: crate::syntax::LexCache::new(),
+        wrap: crate::editor::WrapCache::new(),
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2062,14 +2096,28 @@ fn draw_pane(
         if !is_current {
             continue;
         }
-        editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+        editor::clamp_scroll(
+            ui,
+            &tab.doc,
+            editor_rect,
+            &mut tab.scroll,
+            style,
+            &mut tab.wrap,
+        );
         // Wheel scroll.
         if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
             if ui.st.wheel != 0 {
                 let m = editor::metrics(ui, &tab.doc, editor_rect, style);
                 tab.scroll -= ui.st.wheel as f64 * m.line_h * 3.0;
                 ui.st.wheel = 0;
-                editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+                editor::clamp_scroll(
+                    ui,
+                    &tab.doc,
+                    editor_rect,
+                    &mut tab.scroll,
+                    style,
+                    &mut tab.wrap,
+                );
             }
             if ui.st.wheel_x != 0 {
                 let m = editor::metrics(ui, &tab.doc, editor_rect, style);
@@ -2087,12 +2135,15 @@ fn draw_pane(
                 &mut tab.scroll,
                 &mut tab.scroll_x,
                 style,
+                &mut tab.wrap,
             );
             *fcx.pending_ensure = false;
         }
         // Scrollbar: claims the press before the text underneath.
         if !fcx.modal {
-            if let Some(g) = editor::vscrollbar(ui, &tab.doc, editor_rect, tab.scroll, style) {
+            if let Some(g) =
+                editor::vscrollbar(ui, &tab.doc, editor_rect, tab.scroll, style, &mut tab.wrap)
+            {
                 if let Some((px, py)) = ui.st.press {
                     if g.track.contains(px, py) && !ui.st.press_claimed {
                         ui.st.press_claimed = true;
@@ -2103,7 +2154,14 @@ fn draw_pane(
                         } else {
                             tab.scroll += editor_rect.h;
                         }
-                        editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+                        editor::clamp_scroll(
+                            ui,
+                            &tab.doc,
+                            editor_rect,
+                            &mut tab.scroll,
+                            style,
+                            &mut tab.wrap,
+                        );
                     }
                 }
                 if fcx.left_down {
@@ -2112,7 +2170,8 @@ fn draw_pane(
                             let (_, py) = ui.st.pointer;
                             let span = (g.track.h - g.thumb.h).max(1.0);
                             let t = ((py - g.track.y - grab) / span).clamp(0.0, 1.0);
-                            let max = editor::max_scroll(ui, &tab.doc, editor_rect, style);
+                            let max =
+                                editor::max_scroll(ui, &tab.doc, editor_rect, style, &mut tab.wrap);
                             tab.scroll = t * max;
                         }
                     }
@@ -2147,6 +2206,7 @@ fn draw_pane(
                     tab.scroll,
                     tab.scroll_x,
                     style,
+                    &mut tab.wrap,
                     px,
                     py,
                 );
@@ -2163,6 +2223,7 @@ fn draw_pane(
                     &mut tab.scroll,
                     &mut tab.scroll_x,
                     style,
+                    &mut tab.wrap,
                 );
                 ui.st.focus = None;
             }
@@ -2174,7 +2235,14 @@ fn draw_pane(
                     tab.scroll = (tab.scroll - m.line_h).max(0.0);
                 } else if py > editor_rect.bottom() {
                     tab.scroll += m.line_h;
-                    editor::clamp_scroll(ui, &tab.doc, editor_rect, &mut tab.scroll, style);
+                    editor::clamp_scroll(
+                        ui,
+                        &tab.doc,
+                        editor_rect,
+                        &mut tab.scroll,
+                        style,
+                        &mut tab.wrap,
+                    );
                 }
                 let pos = editor::pos_at_point(
                     ui,
@@ -2183,6 +2251,7 @@ fn draw_pane(
                     tab.scroll,
                     tab.scroll_x,
                     style,
+                    &mut tab.wrap,
                     px,
                     py,
                 );
@@ -2194,6 +2263,7 @@ fn draw_pane(
                     &mut tab.scroll,
                     &mut tab.scroll_x,
                     style,
+                    &mut tab.wrap,
                 );
             }
         }
@@ -2215,6 +2285,7 @@ fn draw_pane(
             active,
             fcx.blink,
             syn,
+            &mut tab.wrap,
         );
     }
 }
@@ -2458,6 +2529,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("View", "Split Down") => Action::SplitColumn,
         ("View", "Close Pane (merge)") => Action::ClosePane,
         ("View", "Line Numbers") => Action::ToggleLineNumbers,
+        ("View", "Word Wrap") => Action::ToggleWordWrap,
         ("View", "Dark Theme") => Action::ToggleTheme,
         ("View", "Zoom In") => Action::ZoomIn,
         ("View", "Zoom Out") => Action::ZoomOut,
@@ -2763,6 +2835,9 @@ mod tests {
         {
             let doc = app.active_doc_mut().unwrap();
             let mut src = String::from("// waypad - a fast, small text editor for Wayland\n");
+            src.push_str(
+                "// This is a deliberately long comment line that must wrap across several visual rows when word wrap is enabled, demonstrating the wrapped view mode without a horizontal scrollbar.\n",
+            );
             src.push_str("fn main() {\n");
             for i in 0..70 {
                 src.push_str(&format!(
@@ -2785,6 +2860,7 @@ mod tests {
         app.find.query = "waypad".into();
         app.find.replacement = "WAYPAD".into();
         app.settings.dark_theme = true;
+        app.settings.word_wrap = true;
         // Highlight the pane that contains the matches.
         app.active_pane = 0;
         app.ctx_menu = Some(CtxMenu {

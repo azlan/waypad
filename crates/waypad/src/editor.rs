@@ -13,6 +13,7 @@ pub struct EditorStyle {
     pub font_size: f64,
     pub tab_width: usize,
     pub show_line_numbers: bool,
+    pub word_wrap: bool,
 }
 
 impl Default for EditorStyle {
@@ -21,6 +22,7 @@ impl Default for EditorStyle {
             font_size: 13.0,
             tab_width: 4,
             show_line_numbers: true,
+            word_wrap: false,
         }
     }
 }
@@ -99,6 +101,182 @@ pub fn display_col(line: &str, col: usize, tab_width: usize) -> usize {
     display
 }
 
+/// Display width of a whole line (tabs expanded).
+pub fn display_width(line: &str, tab_width: usize) -> usize {
+    display_col(line, char_len(line), tab_width)
+}
+
+/// Char column nearest to a display column (inverse of `display_col`).
+pub fn char_col_at(line: &str, dc: usize, tab_width: usize) -> usize {
+    let tab_width = tab_width.max(1);
+    let mut d = 0;
+    for (i, c) in line.chars().enumerate() {
+        let w = if c == '\t' {
+            tab_width - (d % tab_width)
+        } else {
+            1
+        };
+        if d + w > dc {
+            return if dc - d < d + w - dc { i } else { i + 1 };
+        }
+        d += w;
+    }
+    char_len(line)
+}
+
+/// Split an expanded line into visual rows of at most `cols` columns,
+/// breaking at the last space when possible. Ranges are display
+/// columns `[start, end)`.
+pub fn wrap_ranges(expanded: &str, cols: usize) -> Vec<(usize, usize)> {
+    let len = char_len(expanded);
+    let cols = cols.max(1);
+    if len <= cols {
+        return vec![(0, len)];
+    }
+    let chars: Vec<char> = expanded.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < len {
+        let mut end = (start + cols).min(len);
+        if end < len {
+            if let Some(sp) = chars[start..end].iter().rposition(|c| *c == ' ') {
+                if sp > 0 {
+                    end = start + sp + 1;
+                }
+            }
+        }
+        if end <= start {
+            end = (start + cols).min(len);
+        }
+        out.push((start, end));
+        start = end;
+    }
+    out
+}
+
+/// Per-line visual row counts of a document at a given width.
+#[derive(Default)]
+pub struct WrapCache {
+    revision: u64,
+    cols: usize,
+    tab_width: usize,
+    /// First visual row of each logical line (`line_count + 1` entries).
+    starts: Vec<usize>,
+}
+
+impl WrapCache {
+    pub fn new() -> Self {
+        Self {
+            revision: u64::MAX,
+            cols: 0,
+            tab_width: 0,
+            starts: vec![0],
+        }
+    }
+
+    pub fn ensure(&mut self, doc: &Document, cols: usize, tab_width: usize) {
+        let cols = cols.max(1);
+        if self.revision == doc.revision
+            && self.cols == cols
+            && self.tab_width == tab_width
+            && self.starts.len() == doc.len_lines() + 1
+        {
+            return;
+        }
+        self.revision = doc.revision;
+        self.cols = cols;
+        self.tab_width = tab_width;
+        self.starts.clear();
+        self.starts.reserve(doc.len_lines() + 1);
+        self.starts.push(0);
+        let mut acc = 0usize;
+        for line in 0..doc.len_lines() {
+            let expanded = expand_tabs(doc.buffer.line(line), tab_width);
+            acc += wrap_ranges(&expanded, cols).len().max(1);
+            self.starts.push(acc);
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        *self.starts.last().unwrap_or(&0)
+    }
+
+    /// `(logical line, row within that line)` for a visual row.
+    pub fn line_of_row(&self, row: usize) -> (usize, usize) {
+        if self.starts.len() <= 1 {
+            return (0, 0);
+        }
+        let row = row.min(self.total_rows().saturating_sub(1));
+        let line = self.starts.partition_point(|s| *s <= row).saturating_sub(1);
+        (line, row - self.starts[line])
+    }
+
+    /// Visual row of a caret position and the display-col start of
+    /// that row.
+    pub fn row_of_pos(&self, doc: &Document, pos: Pos, tab_width: usize) -> (usize, usize) {
+        if self.starts.len() <= 1 {
+            return (0, 0);
+        }
+        let line = pos.line.min(self.starts.len() - 2);
+        let expanded = expand_tabs(doc.buffer.line(line), tab_width);
+        let dc = display_col(doc.buffer.line(line), pos.col, tab_width);
+        let ranges = wrap_ranges(&expanded, self.cols.max(1));
+        let idx = ranges
+            .iter()
+            .position(|(s, e)| dc >= *s && dc < *e)
+            .unwrap_or(ranges.len().saturating_sub(1));
+        (
+            self.starts[line] + idx,
+            ranges.get(idx).map(|r| r.0).unwrap_or(0),
+        )
+    }
+
+    /// Move the caret one visual row up/down, keeping the horizontal
+    /// offset inside the row.
+    pub fn visual_move(&self, doc: &Document, caret: Pos, up: bool, tab_width: usize) -> Pos {
+        if self.starts.len() <= 1 {
+            return caret;
+        }
+        let expanded = expand_tabs(doc.buffer.line(caret.line), tab_width);
+        let dc = display_col(doc.buffer.line(caret.line), caret.col, tab_width);
+        let (row, row_start) = self.row_of_pos(doc, caret, tab_width);
+        let goal = dc.saturating_sub(row_start);
+        let target = if up {
+            row.checked_sub(1)
+        } else if row + 1 < self.total_rows() {
+            Some(row + 1)
+        } else {
+            None
+        };
+        let Some(target) = target else {
+            return caret;
+        };
+        let (line, row_in_line) = self.line_of_row(target);
+        let text = doc.buffer.line(line);
+        let expanded = expand_tabs(text, tab_width);
+        let ranges = wrap_ranges(&expanded, self.cols.max(1));
+        let (s, e) = ranges.get(row_in_line).copied().unwrap_or((0, 0));
+        let target_dc = (s + goal).min(e);
+        Pos::new(line, char_col_at(text, target_dc, tab_width))
+    }
+
+    /// Refresh after edits using the last known view width, then move.
+    /// `None` when the view has never been drawn at a known width.
+    pub fn visual_move_cached(
+        &mut self,
+        doc: &Document,
+        caret: Pos,
+        up: bool,
+        tab_width: usize,
+    ) -> Option<Pos> {
+        if self.cols == 0 {
+            return None;
+        }
+        self.ensure(doc, self.cols, tab_width);
+        Some(self.visual_move(doc, caret, up, tab_width))
+    }
+}
+
 /// Width in pixels of the first `dcol` display columns of `expanded`.
 fn x_of_display(ui: &Ui, expanded: &str, dcol: usize, font_size: f64) -> f64 {
     let n = dcol.min(char_len(expanded));
@@ -106,9 +284,39 @@ fn x_of_display(ui: &Ui, expanded: &str, dcol: usize, font_size: f64) -> f64 {
     ui.measure(&expanded[..b], FontKind::Mono, font_size)
 }
 
-pub fn clamp_scroll(ui: &Ui, doc: &Document, rect: Rect, scroll: &mut f64, style: &EditorStyle) {
+/// Columns of text that fit in the editor's text area.
+pub fn text_cols(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> usize {
     let m = metrics(ui, doc, rect, style);
-    let max = (doc.len_lines() as f64 * m.line_h - rect.h).max(0.0);
+    ((m.text_w / m.char_w).floor() as usize).max(1)
+}
+
+/// Content height in pixels (visual rows when wrapping).
+pub fn content_height(
+    ui: &Ui,
+    doc: &Document,
+    rect: Rect,
+    style: &EditorStyle,
+    wrap: &mut WrapCache,
+) -> f64 {
+    let m = metrics(ui, doc, rect, style);
+    if style.word_wrap {
+        let cols = text_cols(ui, doc, rect, style);
+        wrap.ensure(doc, cols, style.tab_width);
+        wrap.total_rows() as f64 * m.line_h
+    } else {
+        doc.len_lines() as f64 * m.line_h
+    }
+}
+
+pub fn clamp_scroll(
+    ui: &Ui,
+    doc: &Document,
+    rect: Rect,
+    scroll: &mut f64,
+    style: &EditorStyle,
+    wrap: &mut WrapCache,
+) {
+    let max = (content_height(ui, doc, rect, style, wrap) - rect.h).max(0.0);
     *scroll = scroll.clamp(0.0, max);
 }
 
@@ -120,9 +328,17 @@ pub fn ensure_visible(
     scroll: &mut f64,
     scroll_x: &mut f64,
     style: &EditorStyle,
+    wrap: &mut WrapCache,
 ) {
     let m = metrics(ui, doc, rect, style);
-    let y0 = doc.caret.line as f64 * m.line_h;
+    let row = if style.word_wrap {
+        let cols = text_cols(ui, doc, rect, style);
+        wrap.ensure(doc, cols, style.tab_width);
+        wrap.row_of_pos(doc, doc.caret, style.tab_width).0
+    } else {
+        doc.caret.line
+    };
+    let y0 = row as f64 * m.line_h;
     let y1 = y0 + m.line_h;
     if y0 < *scroll {
         *scroll = y0;
@@ -130,7 +346,11 @@ pub fn ensure_visible(
     if y1 > *scroll + m.view_h {
         *scroll = y1 - m.view_h;
     }
-    clamp_scroll(ui, doc, rect, scroll, style);
+    clamp_scroll(ui, doc, rect, scroll, style, wrap);
+    if style.word_wrap {
+        *scroll_x = 0.0;
+        return;
+    }
     let line = doc.buffer.line(doc.caret.line);
     let expanded = expand_tabs(line, style.tab_width);
     let dc = display_col(line, doc.caret.col, style.tab_width);
@@ -145,6 +365,7 @@ pub fn ensure_visible(
 }
 
 /// Which buffer position a point in the editor rect refers to.
+#[allow(clippy::too_many_arguments)]
 pub fn pos_at_point(
     ui: &Ui,
     doc: &Document,
@@ -152,12 +373,22 @@ pub fn pos_at_point(
     scroll: f64,
     scroll_x: f64,
     style: &EditorStyle,
+    wrap: &mut WrapCache,
     x: f64,
     y: f64,
 ) -> Pos {
     let m = metrics(ui, doc, rect, style);
-    let line = ((((y - rect.y) + scroll) / m.line_h).floor().max(0.0) as usize)
-        .min(doc.len_lines().saturating_sub(1));
+    let row = (((y - rect.y) + scroll) / m.line_h).floor().max(0.0) as usize;
+    let (line, row_range) = if style.word_wrap {
+        let cols = text_cols(ui, doc, rect, style);
+        wrap.ensure(doc, cols, style.tab_width);
+        let (l, row_in) = wrap.line_of_row(row);
+        let expanded = expand_tabs(doc.buffer.line(l), style.tab_width);
+        let ranges = wrap_ranges(&expanded, cols);
+        (l, ranges.get(row_in).copied())
+    } else {
+        (row.min(doc.len_lines().saturating_sub(1)), None)
+    };
     let line_str = doc.buffer.line(line);
     let expanded = expand_tabs(line_str, style.tab_width);
     let target = (x - m.text_x + scroll_x).max(0.0);
@@ -185,7 +416,13 @@ pub fn pos_at_point(
     } else {
         prev
     };
-    Pos::new(line, col)
+    match row_range {
+        Some((s, e)) => {
+            let dc = display_col(line_str, col, style.tab_width).clamp(s, e);
+            Pos::new(line, char_col_at(line_str, dc, style.tab_width))
+        }
+        None => Pos::new(line, col),
+    }
 }
 
 /// Vertical scrollbar geometry for an editor view: `(track, thumb)`.
@@ -208,9 +445,14 @@ pub fn thumb_rect(track: Rect, view: f64, content: f64, scroll: f64) -> Option<R
     Some(Rect::new(track.x + 2.0, y, 6.0, thumb_h))
 }
 
-pub fn max_scroll(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> f64 {
-    let m = metrics(ui, doc, rect, style);
-    (doc.len_lines() as f64 * m.line_h - rect.h).max(0.0)
+pub fn max_scroll(
+    ui: &Ui,
+    doc: &Document,
+    rect: Rect,
+    style: &EditorStyle,
+    wrap: &mut WrapCache,
+) -> f64 {
+    (content_height(ui, doc, rect, style, wrap) - rect.h).max(0.0)
 }
 
 pub fn vscrollbar(
@@ -219,9 +461,9 @@ pub fn vscrollbar(
     rect: Rect,
     scroll: f64,
     style: &EditorStyle,
+    wrap: &mut WrapCache,
 ) -> Option<SbGeom> {
-    let m = metrics(ui, doc, rect, style);
-    let content = doc.len_lines() as f64 * m.line_h;
+    let content = content_height(ui, doc, rect, style, wrap);
     let track = Rect::new(
         rect.right() - 10.0,
         rect.y + 2.0,
@@ -251,6 +493,7 @@ pub fn draw(
     active: bool,
     blink: bool,
     syntax: Option<(crate::syntax::Lang, &mut crate::syntax::LexCache)>,
+    wrap: &mut WrapCache,
 ) {
     use crate::ui::Rgb;
     let m = metrics(ui, doc, rect, style);
@@ -262,9 +505,17 @@ pub fn draw(
     ui.fill(gutter, pal.window);
     ui.fill(Rect::new(m.text_x - 1.0, rect.y, 1.0, rect.h), pal.border);
 
-    let first = (scroll / m.line_h).floor().max(0.0) as usize;
-    let count = (rect.h / m.line_h).ceil() as usize + 1;
-    let last = (first + count).min(doc.len_lines());
+    let cols = text_cols(ui, doc, rect, style);
+    if style.word_wrap {
+        wrap.ensure(doc, cols, m.tab_width);
+    }
+    let content_h = if style.word_wrap {
+        wrap.total_rows() as f64 * m.line_h
+    } else {
+        doc.len_lines() as f64 * m.line_h
+    };
+    let scroll = scroll.clamp(0.0, (content_h - rect.h).max(0.0));
+    let scroll_x = if style.word_wrap { 0.0 } else { scroll_x };
     let sel = doc.selection_range();
     let caret_line = doc.caret.line;
     let dark = pal.field_bg.0 + pal.field_bg.1 + pal.field_bg.2 < 1.5;
@@ -273,37 +524,62 @@ pub fn draw(
         None => (crate::syntax::Lang::Plain, None),
     };
 
+    // Visual rows to paint: (logical line, display start/end, y, first
+    // row of the line?). Without wrapping every logical line is one row.
+    let mut rows: Vec<(usize, usize, usize, f64, bool)> = Vec::new();
+    if style.word_wrap {
+        let first_row = (scroll / m.line_h).floor().max(0.0) as usize;
+        let count = (rect.h / m.line_h).ceil() as usize + 2;
+        let total = wrap.total_rows();
+        for r in first_row..(first_row + count).min(total.max(1)) {
+            let (line, row_in) = wrap.line_of_row(r);
+            let expanded = expand_tabs(doc.buffer.line(line), m.tab_width);
+            let ranges = wrap_ranges(&expanded, cols);
+            let (s, e) = ranges.get(row_in).copied().unwrap_or((0, 0));
+            rows.push((
+                line,
+                s,
+                e,
+                rect.y + r as f64 * m.line_h - scroll,
+                row_in == 0,
+            ));
+        }
+    } else {
+        let first = (scroll / m.line_h).floor().max(0.0) as usize;
+        let count = (rect.h / m.line_h).ceil() as usize + 1;
+        let last = (first + count).min(doc.len_lines());
+        for line in first..last {
+            let expanded = expand_tabs(doc.buffer.line(line), m.tab_width);
+            rows.push((
+                line,
+                0,
+                char_len(&expanded),
+                rect.y + line as f64 * m.line_h - scroll,
+                true,
+            ));
+        }
+    }
+
     ui.ctx.save();
     ui.ctx.rectangle(m.text_x, rect.y, m.text_w, rect.h);
     let _ = ui.ctx.clip();
-    for line_i in first..last {
-        let y = rect.y + line_i as f64 * m.line_h - scroll;
+    for (line_i, start, end, y, show_number) in rows {
         let line = doc.buffer.line(line_i);
         let expanded = expand_tabs(line, m.tab_width);
+        let x_at =
+            |ui: &Ui, dc: usize| m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
         if active && line_i == caret_line {
             ui.fill_rgba(
                 Rect::new(m.text_x, y, m.text_w, m.line_h),
                 rgba(pal.accent, 0.06),
             );
         }
-        // Find-bar hits (amber wash under the selection).
-        for (mlo, mhi) in matches {
-            if line_i < mlo.line || line_i > mhi.line {
-                continue;
-            }
-            let start = if line_i == mlo.line {
-                display_col(line, mlo.col, m.tab_width)
-            } else {
-                0
-            };
-            let end = if line_i == mhi.line {
-                display_col(line, mhi.col, m.tab_width)
-            } else {
-                char_len(&expanded)
-            };
-            if end > start {
-                let x0 = m.text_x - scroll_x + x_of_display(ui, &expanded, start, m.font_size);
-                let x1 = m.text_x - scroll_x + x_of_display(ui, &expanded, end, m.font_size);
+        let wash = |ui: &mut Ui, ms: usize, me: usize, color: (f64, f64, f64, f64)| {
+            let s = ms.max(start);
+            let e = me.min(end);
+            if e > s {
+                let x0 = x_at(ui, s);
+                let x1 = x_at(ui, e);
                 ui.fill_rgba(
                     Rect::new(
                         x0.max(m.text_x),
@@ -311,35 +587,40 @@ pub fn draw(
                         (x1 - x0.max(m.text_x)).max(0.0),
                         m.line_h,
                     ),
-                    (0.95, 0.7, 0.1, 0.28),
+                    color,
                 );
             }
+        };
+        // Find-bar hits (amber wash under the selection).
+        for (mlo, mhi) in matches {
+            if line_i < mlo.line || line_i > mhi.line {
+                continue;
+            }
+            let ms = if line_i == mlo.line {
+                display_col(line, mlo.col, m.tab_width)
+            } else {
+                0
+            };
+            let me = if line_i == mhi.line {
+                display_col(line, mhi.col, m.tab_width)
+            } else {
+                char_len(&expanded)
+            };
+            wash(ui, ms, me, (0.95, 0.7, 0.1, 0.28));
         }
         if let Some((lo, hi)) = sel {
             if line_i >= lo.line && line_i <= hi.line {
-                let start = if line_i == lo.line {
+                let ss = if line_i == lo.line {
                     display_col(line, lo.col, m.tab_width)
                 } else {
                     0
                 };
-                let end = if line_i == hi.line {
+                let se = if line_i == hi.line {
                     display_col(line, hi.col, m.tab_width)
                 } else {
                     char_len(&expanded)
                 };
-                if end > start {
-                    let x0 = m.text_x - scroll_x + x_of_display(ui, &expanded, start, m.font_size);
-                    let x1 = m.text_x - scroll_x + x_of_display(ui, &expanded, end, m.font_size);
-                    ui.fill_rgba(
-                        Rect::new(
-                            x0.max(m.text_x),
-                            y,
-                            (x1 - x0.max(m.text_x)).max(0.0),
-                            m.line_h,
-                        ),
-                        rgba(pal.sel_bg, 0.30),
-                    );
-                }
+                wash(ui, ss, se, rgba(pal.sel_bg, 0.30));
             }
         }
         let text_y = y + (m.line_h - m.text_h) / 2.0;
@@ -348,14 +629,14 @@ pub fn draw(
             cache.ensure_upto(&doc.buffer, line_i);
             let mut st = cache.start_state(line_i);
             for (s, e, kind) in crate::syntax::lex_line(syn_lang, line, &mut st) {
-                if s >= e {
+                let ds = display_col(line, s, m.tab_width).max(start);
+                let de = display_col(line, e.min(char_len(line)), m.tab_width).min(end);
+                if ds >= de {
                     continue;
                 }
-                let ds = display_col(line, s, m.tab_width);
-                let de = display_col(line, e.min(char_len(line)), m.tab_width);
                 let seg = &expanded[byte_of(&expanded, ds)..byte_of(&expanded, de)];
                 ui.text(
-                    m.text_x - scroll_x + x_of_display(ui, &expanded, ds, m.font_size),
+                    x_at(ui, ds),
                     text_y,
                     seg,
                     FontKind::Mono,
@@ -363,17 +644,17 @@ pub fn draw(
                     crate::syntax::color(kind, dark),
                 );
             }
-        } else {
+        } else if end > start {
             ui.text(
-                m.text_x - scroll_x,
+                x_at(ui, start),
                 text_y,
-                &expanded,
+                &expanded[byte_of(&expanded, start)..byte_of(&expanded, end)],
                 FontKind::Mono,
                 m.font_size,
                 pal.text,
             );
         }
-        if style.show_line_numbers {
+        if style.show_line_numbers && show_number {
             let num = (line_i + 1).to_string();
             let nw = ui.measure(&num, FontKind::Sans, 12.0);
             ui.text(
@@ -395,19 +676,35 @@ pub fn draw(
         let line = doc.buffer.line(doc.caret.line);
         let expanded = expand_tabs(line, m.tab_width);
         let dc = display_col(line, doc.caret.col, m.tab_width);
+        let row = if style.word_wrap {
+            wrap.row_of_pos(doc, doc.caret, m.tab_width).0
+        } else {
+            doc.caret.line
+        };
         let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
-        let y = rect.y + doc.caret.line as f64 * m.line_h - scroll;
+        let y = rect.y + row as f64 * m.line_h - scroll;
         ui.fill(Rect::new(x, y + 1.0, 2.0, m.line_h - 2.0), pal.text);
     }
     let _ = ui.ctx.restore();
     // Overlay scrollbar (drawn above the text clip).
-    if let Some(sb) = vscrollbar(ui, doc, rect, scroll, style) {
-        let hovered = ui.hovered(sb.track);
+    let content = if style.word_wrap {
+        wrap.total_rows() as f64 * m.line_h
+    } else {
+        doc.len_lines() as f64 * m.line_h
+    };
+    let track = Rect::new(
+        rect.right() - 10.0,
+        rect.y + 2.0,
+        10.0,
+        (rect.h - 4.0).max(1.0),
+    );
+    if let Some(thumb) = thumb_rect(track, rect.h, content, scroll) {
+        let hovered = ui.hovered(track);
         if hovered {
-            ui.fill_rrect_rgba(sb.track, 3.0, rgba(pal.border, 0.18));
+            ui.fill_rrect_rgba(track, 3.0, rgba(pal.border, 0.18));
         }
         ui.fill_rrect_rgba(
-            sb.thumb,
+            thumb,
             3.0,
             rgba(pal.border_strong, if hovered { 0.95 } else { 0.55 }),
         );
@@ -647,6 +944,47 @@ mod tests {
             4,
         );
         assert_eq!(d.text(), "ab  ");
+    }
+
+    #[test]
+    fn wrap_ranges_breaks_at_spaces() {
+        assert_eq!(wrap_ranges("hello", 10), vec![(0, 5)]);
+        let r = wrap_ranges("hello world foo", 8);
+        assert_eq!(r[0], (0, 6)); // "hello "
+        assert_eq!(r.last().unwrap().1, 15);
+        // Hard break when there is no space.
+        assert_eq!(wrap_ranges("abcdefghij", 4), vec![(0, 4), (4, 8), (8, 10)]);
+        // A space at the row start must not produce empty rows.
+        let r = wrap_ranges(" abcdefgh", 4);
+        assert!(r.iter().all(|(s, e)| e > s));
+    }
+
+    #[test]
+    fn wrap_cache_rows_and_visual_move() {
+        let doc = Document::from_text("t", "abcdef\nxy", None);
+        let mut w = WrapCache::new();
+        w.ensure(&doc, 4, 4);
+        assert_eq!(w.total_rows(), 3);
+        assert_eq!(w.line_of_row(0), (0, 0));
+        assert_eq!(w.line_of_row(1), (0, 1));
+        assert_eq!(w.line_of_row(2), (1, 0));
+        // Down keeps the horizontal offset inside the next row.
+        assert_eq!(
+            w.visual_move(&doc, Pos::new(0, 2), false, 4),
+            Pos::new(0, 6)
+        );
+        assert_eq!(
+            w.visual_move(&doc, Pos::new(0, 6), false, 4),
+            Pos::new(1, 2)
+        );
+        let p = w.visual_move(&doc, Pos::new(1, 0), true, 4);
+        assert_eq!(p.line, 0);
+        assert_eq!(p.col, 4);
+        // A revision change rebuilds the row map.
+        let mut doc2 = doc;
+        doc2.insert("longer ");
+        w.ensure(&doc2, 4, 4);
+        assert!(w.total_rows() > 3);
     }
 
     #[test]

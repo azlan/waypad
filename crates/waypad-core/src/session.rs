@@ -118,6 +118,7 @@ pub struct EditorSettings {
     pub dark_theme: bool,
     pub tab_width: usize,
     pub show_line_numbers: bool,
+    pub word_wrap: bool,
 }
 
 impl Default for EditorSettings {
@@ -127,6 +128,7 @@ impl Default for EditorSettings {
             dark_theme: false,
             tab_width: 4,
             show_line_numbers: true,
+            word_wrap: false,
         }
     }
 }

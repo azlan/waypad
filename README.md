@@ -88,12 +88,13 @@ plan.
 
 ## Known gaps
 
-- No word wrap, no scrollbars (mouse wheel and keyboard scrolling
-  only), no syntax highlighting, no drag-and-drop.
+- No horizontal scrollbar (wheel/keyboard scroll both axes), no
+  drag-and-drop, no multi-line search.
 - No custom client-side decorations: the window relies on the
   compositor's server-side titlebar (KWin, sway, weston, ...). On
   GNOME/Mutter the window is undecorated (move with Super+drag,
   close with Ctrl+Q).
 - A second concurrent instance runs without persistence (the first
   instance owns the session lock).
-- UTF-8 only; other encodings are loaded lossily.
+- Non-UTF-8 encodings are supported for UTF-16 and ISO-8859-1 only;
+  anything else is decoded lossily as UTF-8.
