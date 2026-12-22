@@ -48,6 +48,8 @@ pub struct Tab {
     pub wrap: crate::editor::WrapCache,
     /// Syntax override (None = detect from the file name).
     pub lang: Option<crate::syntax::Lang>,
+    /// Longest line width (horizontal scrollbar).
+    pub width: crate::editor::WidthCache,
 }
 
 impl Tab {
@@ -62,6 +64,7 @@ impl Tab {
             lex: crate::syntax::LexCache::new(),
             wrap: crate::editor::WrapCache::new(),
             lang: None,
+            width: crate::editor::WidthCache::new(),
         }
     }
 }
@@ -240,7 +243,7 @@ struct FrameCtx<'a> {
     actions: &'a mut Vec<Action>,
     selecting: &'a mut Option<(usize, usize)>,
     pending_ensure: &'a mut bool,
-    sb_drag: &'a mut Option<(usize, usize, f64)>,
+    sb_drag: &'a mut Option<(usize, usize, bool, f64)>,
     ctx_menu: &'a mut Option<CtxMenu>,
     press_double: bool,
     shift: bool,
@@ -452,6 +455,7 @@ impl App {
                 lex: crate::syntax::LexCache::new(),
                 wrap: crate::editor::WrapCache::new(),
                 lang: None,
+                width: crate::editor::WidthCache::new(),
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -1912,6 +1916,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         lex: crate::syntax::LexCache::new(),
         wrap: crate::editor::WrapCache::new(),
         lang: crate::syntax::Lang::from_key(&ts.language),
+        width: crate::editor::WidthCache::new(),
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2357,7 +2362,7 @@ fn draw_pane(
                     if g.track.contains(px, py) && !ui.st.press_claimed {
                         ui.st.press_claimed = true;
                         if g.thumb.contains(px, py) {
-                            *fcx.sb_drag = Some((pane_idx, i, py - g.thumb.y));
+                            *fcx.sb_drag = Some((pane_idx, i, false, py - g.thumb.y));
                         } else if py < g.thumb.y {
                             tab.scroll -= editor_rect.h;
                         } else {
@@ -2374,14 +2379,56 @@ fn draw_pane(
                     }
                 }
                 if fcx.left_down {
-                    if let Some((sp, st, grab)) = *fcx.sb_drag {
-                        if sp == pane_idx && st == i {
+                    if let Some((sp, st, horiz, grab)) = *fcx.sb_drag {
+                        if sp == pane_idx && st == i && !horiz {
                             let (_, py) = ui.st.pointer;
                             let span = (g.track.h - g.thumb.h).max(1.0);
                             let t = ((py - g.track.y - grab) / span).clamp(0.0, 1.0);
                             let max =
                                 editor::max_scroll(ui, &tab.doc, editor_rect, style, &mut tab.wrap);
                             tab.scroll = t * max;
+                        }
+                    }
+                }
+            }
+        }
+        // Horizontal scrollbar (long lines).
+        if !fcx.modal {
+            if let Some((track, thumb)) = editor::hscrollbar(
+                ui,
+                &tab.doc,
+                editor_rect,
+                tab.scroll_x,
+                style,
+                &mut tab.width,
+            ) {
+                if let Some((px, py)) = ui.st.press {
+                    if track.contains(px, py) && !ui.st.press_claimed {
+                        ui.st.press_claimed = true;
+                        if thumb.contains(px, py) {
+                            *fcx.sb_drag = Some((pane_idx, i, true, px - thumb.x));
+                        } else if px < thumb.x {
+                            tab.scroll_x -= editor_rect.w;
+                        } else {
+                            tab.scroll_x += editor_rect.w;
+                        }
+                        tab.scroll_x = tab.scroll_x.max(0.0);
+                    }
+                }
+                if fcx.left_down {
+                    if let Some((sp, st, horiz, grab)) = *fcx.sb_drag {
+                        if sp == pane_idx && st == i && horiz {
+                            let (px, _) = ui.st.pointer;
+                            let span = (track.w - thumb.w).max(1.0);
+                            let t = ((px - track.x - grab) / span).clamp(0.0, 1.0);
+                            let max = editor::max_scroll_x(
+                                ui,
+                                &tab.doc,
+                                editor_rect,
+                                style,
+                                &mut tab.width,
+                            );
+                            tab.scroll_x = t * max;
                         }
                     }
                 }
@@ -2497,6 +2544,7 @@ fn draw_pane(
             fcx.blink,
             syn,
             &mut tab.wrap,
+            &mut tab.width,
         );
     }
 }

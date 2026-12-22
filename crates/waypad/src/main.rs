@@ -173,7 +173,7 @@ pub struct App {
     /// False when another instance owns the state (or --no-session).
     pub persist_enabled: bool,
     /// Scrollbar drag: (pane, tab, grab offset inside the thumb).
-    pub sb_drag: Option<(usize, usize, f64)>,
+    pub sb_drag: Option<(usize, usize, bool, f64)>,
     /// Right-click menu over the editor.
     pub ctx_menu: Option<CtxMenu>,
     /// Recently opened/saved paths, newest first.

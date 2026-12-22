@@ -374,6 +374,43 @@ pub fn bracket_pair(doc: &Document, caret: Pos) -> Option<(Pos, Pos)> {
     }
 }
 
+/// Longest line (display columns) of a document, cached by revision.
+pub struct WidthCache {
+    revision: u64,
+    tab_width: usize,
+    max_display: usize,
+}
+
+impl WidthCache {
+    pub fn new() -> Self {
+        Self {
+            revision: u64::MAX,
+            tab_width: 0,
+            max_display: 0,
+        }
+    }
+
+    pub fn ensure(&mut self, doc: &Document, tab_width: usize) -> usize {
+        if self.revision == doc.revision && self.tab_width == tab_width {
+            return self.max_display;
+        }
+        let mut max = 0;
+        for i in 0..doc.len_lines() {
+            max = max.max(display_width(doc.buffer.line(i), tab_width));
+        }
+        self.revision = doc.revision;
+        self.tab_width = tab_width;
+        self.max_display = max;
+        max
+    }
+}
+
+impl Default for WidthCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Columns of text that fit in the editor's text area.
 pub fn text_cols(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> usize {
     let m = metrics(ui, doc, rect, style);
@@ -564,6 +601,52 @@ pub fn vscrollbar(
     Some(SbGeom { track, thumb })
 }
 
+pub fn max_scroll_x(
+    ui: &Ui,
+    doc: &Document,
+    rect: Rect,
+    style: &EditorStyle,
+    width: &mut WidthCache,
+) -> f64 {
+    let m = metrics(ui, doc, rect, style);
+    let content = width.ensure(doc, m.tab_width) as f64 * m.char_w + m.char_w * 2.0;
+    (content - m.text_w).max(0.0)
+}
+
+/// Horizontal thumb for a view of `view` px over `view + max` px of
+/// content at `scroll_x`. `None` when everything fits.
+pub fn hthumb_rect(track: Rect, view: f64, max_scroll: f64, scroll_x: f64) -> Option<Rect> {
+    if max_scroll <= 0.5 {
+        return None;
+    }
+    let content = view + max_scroll;
+    let thumb_w = (track.w * view / content).clamp(24.0, track.w);
+    let t = (scroll_x / max_scroll).clamp(0.0, 1.0);
+    let x = track.x + (track.w - thumb_w) * t;
+    Some(Rect::new(x, track.y + 2.0, thumb_w, 6.0))
+}
+
+/// Horizontal scrollbar geometry: `(track, thumb)`.
+pub fn hscrollbar(
+    ui: &Ui,
+    doc: &Document,
+    rect: Rect,
+    scroll_x: f64,
+    style: &EditorStyle,
+    width: &mut WidthCache,
+) -> Option<(Rect, Rect)> {
+    let m = metrics(ui, doc, rect, style);
+    let max = max_scroll_x(ui, doc, rect, style, width);
+    let track = Rect::new(
+        m.text_x,
+        rect.bottom() - 10.0,
+        (m.text_w - 10.0).max(1.0),
+        10.0,
+    );
+    let thumb = hthumb_rect(track, m.text_w, max, scroll_x)?;
+    Some((track, thumb))
+}
+
 fn rgba(c: crate::ui::Rgb, a: f64) -> (f64, f64, f64, f64) {
     (c.0, c.1, c.2, a)
 }
@@ -584,6 +667,7 @@ pub fn draw(
     blink: bool,
     syntax: Option<(crate::syntax::Lang, &mut crate::syntax::LexCache)>,
     wrap: &mut WrapCache,
+    width: &mut WidthCache,
 ) {
     use crate::ui::Rgb;
     let m = metrics(ui, doc, rect, style);
@@ -809,6 +893,17 @@ pub fn draw(
         (rect.h - 4.0).max(1.0),
     );
     if let Some(thumb) = thumb_rect(track, rect.h, content, scroll) {
+        let hovered = ui.hovered(track);
+        if hovered {
+            ui.fill_rrect_rgba(track, 3.0, rgba(pal.border, 0.18));
+        }
+        ui.fill_rrect_rgba(
+            thumb,
+            3.0,
+            rgba(pal.border_strong, if hovered { 0.95 } else { 0.55 }),
+        );
+    }
+    if let Some((track, thumb)) = hscrollbar(ui, doc, rect, scroll_x, style, width) {
         let hovered = ui.hovered(track);
         if hovered {
             ui.fill_rrect_rgba(track, 3.0, rgba(pal.border, 0.18));
@@ -1125,6 +1220,22 @@ mod tests {
         // Unmatched.
         let d = Document::from_text("t", "(((", None);
         assert_eq!(bracket_pair(&d, Pos::new(0, 0)), None);
+    }
+
+    #[test]
+    fn hscrollbar_thumb_geometry() {
+        let track = Rect::new(50.0, 100.0, 200.0, 10.0);
+        assert!(hthumb_rect(track, 200.0, 0.0, 0.0).is_none());
+        let t = hthumb_rect(track, 100.0, 100.0, 0.0).unwrap();
+        assert_eq!(t.x, 50.0);
+        assert_eq!(t.w, 100.0);
+        let t = hthumb_rect(track, 100.0, 100.0, 100.0).unwrap();
+        assert!((t.x - 150.0).abs() < 1e-9);
+        // Clamped beyond the end and minimum grab width.
+        let t = hthumb_rect(track, 100.0, 100.0, 9999.0).unwrap();
+        assert!((t.x - 150.0).abs() < 1e-9);
+        let t = hthumb_rect(track, 100.0, 100_000.0, 0.0).unwrap();
+        assert_eq!(t.w, 24.0);
     }
 
     #[test]
