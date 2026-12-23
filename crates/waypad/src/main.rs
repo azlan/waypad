@@ -186,6 +186,23 @@ pub struct App {
     /// caret blinks only while the window is active, so an unfocused
     /// or minimized window sleeps instead of repainting twice a second.
     pub activated: bool,
+    /// The pending frame only toggles the caret: repaint just the
+    /// caret band(s) instead of the whole window.
+    pub blink_only: bool,
+    /// Buffer currently attached to the surface (last presented).
+    /// Blink repaints go to the *other* buffer: the attached one is
+    /// never released by the compositor while it is on screen, so it
+    /// cannot be modified in place.
+    front_idx: Option<usize>,
+    /// Per buffer: outside the caret band, the pixels match the
+    /// latest full frame. A full frame validates only its own buffer;
+    /// the first blink after it copies the front buffer into the
+    /// spare one (once), after which blinks ping-pong band-only.
+    buf_valid: [bool; 2],
+    /// Caret-band pixels (device space) of the last full frame with the
+    /// caret hidden: a blink restores them and repaints the caret
+    /// instead of redrawing the window.
+    caret_snap: Option<(crate::ui::Rect, Vec<u8>)>,
     pub repeat: Option<KeyRepeat>,
     pub file_counter: usize,
     // editor/app state shared with app.rs
@@ -266,6 +283,7 @@ impl App {
             self.blink_visible = !self.blink_visible;
             self.blink_last = Instant::now();
             self.dirty = true;
+            self.blink_only = true;
         }
         let mut fired = false;
         if let Some(r) = &mut self.repeat {
@@ -293,7 +311,7 @@ impl App {
                 } else {
                     self.on_key(qh, conn, sym, ctrl, shift, alt, &utf8);
                 }
-                self.dirty = true;
+                self.mark_dirty();
             }
         }
         if (self.backup_due || self.session_dirty)
@@ -301,6 +319,12 @@ impl App {
         {
             self.autosave();
         }
+    }
+
+    /// Mark the frame dirty for a full repaint.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.blink_only = false;
     }
 
     pub fn reset_blink(&mut self) {
@@ -419,6 +443,9 @@ impl App {
         if need_new {
             self.make_pool(qh, bw, bh);
         }
+        if std::mem::take(&mut self.blink_only) {
+            return self.patch_caret(bw, bh, scale);
+        }
         let idx = {
             let Some(p) = self.pool.as_ref() else {
                 return false;
@@ -436,6 +463,7 @@ impl App {
                 1
             }
         };
+        self.front_idx = Some(idx);
         let (base, buffer) = {
             let Some(pool) = self.pool.as_ref() else {
                 return false;
@@ -463,15 +491,28 @@ impl App {
         {
             let ctx = cairo::Context::new(&img).unwrap();
             ctx.scale(scale as f64, scale as f64);
+            // Draw with the caret hidden, snapshot its band, then put
+            // the caret on top: a blink can later restore the band and
+            // repaint just the caret.
+            let want_caret = self.blink_visible;
+            self.blink_visible = false;
             // Clear before drawing: actions executed at the end of
             // draw_frame may set dirty again.
             self.dirty = false;
             self.draw_frame(&ctx, self.size.0 as f64, self.size.1 as f64);
+            self.blink_visible = want_caret;
+            self.caret_snap = self.capture_band(base, bw, bh, scale);
+            if want_caret {
+                self.paint_caret_overlay(&ctx);
+            }
         }
         drop(img);
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
+        // This buffer now matches the latest full frame outside the
+        // caret band; the spare one is stale until a blink copies it.
+        self.buf_valid = [idx == 0, idx == 1];
         pool.busy[idx] = true;
         let surface = self.surface.as_ref().unwrap().clone();
         if self.applied_scale != self.scale {
@@ -485,6 +526,149 @@ impl App {
         true
     }
 
+    /// Device-space rect covering every caret, expanded by a pixel and
+    /// clamped to the buffer. `None` when no caret was drawn.
+    fn caret_band(&self, bw: u32, bh: u32, scale: u32) -> Option<crate::ui::Rect> {
+        let s = scale as f64;
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for r in &self.ui.caret_rects {
+            x0 = x0.min(r.x);
+            y0 = y0.min(r.y);
+            x1 = x1.max(r.x + r.w);
+            y1 = y1.max(r.y + r.h);
+        }
+        if x0 > x1 {
+            return None;
+        }
+        let x = ((x0 - 1.0) * s).floor().max(0.0);
+        let y = ((y0 - 1.0) * s).floor().max(0.0);
+        let xe = ((x1 + 1.0) * s).ceil().min(bw as f64);
+        let ye = ((y1 + 1.0) * s).ceil().min(bh as f64);
+        if xe <= x || ye <= y {
+            return None;
+        }
+        Some(crate::ui::Rect::new(x, y, xe - x, ye - y))
+    }
+
+    /// Copy the caret band out of a freshly drawn frame.
+    fn capture_band(
+        &self,
+        base: *const u8,
+        bw: u32,
+        bh: u32,
+        scale: u32,
+    ) -> Option<(crate::ui::Rect, Vec<u8>)> {
+        let band = self.caret_band(bw, bh, scale)?;
+        let stride = (bw * 4) as usize;
+        let row = band.w as usize * 4;
+        let mut data = Vec::with_capacity(row * band.h as usize);
+        for y in 0..band.h as usize {
+            let off = (band.y as usize + y) * stride + band.x as usize * 4;
+            let row = unsafe { std::slice::from_raw_parts(base.add(off), row) };
+            data.extend_from_slice(row);
+        }
+        Some((band, data))
+    }
+
+    /// A blink toggled the caret: restore its band from the snapshot
+    /// and repaint the caret over it in the spare buffer, then present
+    /// that buffer with band-only damage (the rest of the window is
+    /// untouched). The attached buffer is never released while on
+    /// screen, so a blink must ping-pong to the other buffer; if that
+    /// one is stale outside the band (first blink after a full frame)
+    /// it is refreshed with one full copy of the front buffer first.
+    fn patch_caret(&mut self, bw: u32, bh: u32, scale: u32) -> bool {
+        self.dirty = false;
+        let Some((band, snap)) = self.caret_snap.take() else {
+            return false;
+        };
+        if band.x + band.w > bw as f64 || band.y + band.h > bh as f64 {
+            // Snapshot no longer fits this buffer size: repaint fully.
+            self.caret_snap = Some((band, snap));
+            self.dirty = true;
+            self.blink_only = false;
+            return false;
+        }
+        let Some(front) = self.front_idx else {
+            self.caret_snap = Some((band, snap));
+            self.dirty = true;
+            self.blink_only = false;
+            return false;
+        };
+        let target = 1 - front;
+        {
+            let Some(pool) = self.pool.as_ref() else {
+                self.caret_snap = Some((band, snap));
+                self.dirty = true;
+                self.blink_only = false;
+                return false;
+            };
+            if pool.w != bw || pool.h != bh {
+                self.caret_snap = Some((band, snap));
+                self.dirty = true;
+                self.blink_only = false;
+                return false;
+            }
+            if pool.busy[target] {
+                // Spare buffer not released yet: retry on its release
+                // (the release handler re-runs redraw while dirty).
+                self.caret_snap = Some((band, snap));
+                self.dirty = true;
+                self.blink_only = true;
+                return false;
+            }
+            let stride = (bw * 4) as usize;
+            let one = stride * bh as usize;
+            let front_base = unsafe { pool.map.add(front * one) };
+            let base = unsafe { pool.map.add(target * one) };
+            if !self.buf_valid[target] {
+                // The spare buffer is stale outside the band: refresh
+                // it with one full copy of the front buffer (read-only
+                // access to the attached buffer is safe).
+                unsafe { std::ptr::copy_nonoverlapping(front_base, base, one) };
+            }
+            for y in 0..band.h as usize {
+                let off = (band.y as usize + y) * stride + band.x as usize * 4;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        snap.as_ptr().add(y * band.w as usize * 4),
+                        base.add(off),
+                        band.w as usize * 4,
+                    );
+                }
+            }
+            if self.blink_visible {
+                if let Ok(img) = unsafe {
+                    cairo::ImageSurface::create_for_data_unsafe(
+                        base,
+                        cairo::Format::ARgb32,
+                        bw as i32,
+                        bh as i32,
+                        (bw * 4) as i32,
+                    )
+                } {
+                    let ctx = cairo::Context::new(&img).unwrap();
+                    ctx.scale(scale as f64, scale as f64);
+                    self.paint_caret_overlay(&ctx);
+                }
+            }
+            self.buf_valid[target] = true;
+        }
+        let Some(pool) = self.pool.as_mut() else {
+            self.caret_snap = Some((band, snap));
+            return false;
+        };
+        pool.busy[target] = true;
+        let buffer = pool.buffers[target].clone();
+        let surface = self.surface.as_ref().unwrap().clone();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(band.x as i32, band.y as i32, band.w as i32, band.h as i32);
+        surface.commit();
+        self.front_idx = Some(target);
+        self.caret_snap = Some((band, snap));
+        true
+    }
+
     fn make_pool(&mut self, qh: &QueueHandle<Self>, bw: u32, bh: u32) {
         let Some(shm) = self.shm.as_ref() else {
             return;
@@ -494,6 +678,9 @@ impl App {
             old.buffers[1].destroy();
             old.pool.destroy();
         }
+        self.caret_snap = None;
+        self.front_idx = None;
+        self.buf_valid = [false, false];
         let path = std::env::temp_dir().join(format!("waypad-{}.img", std::process::id()));
         let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
@@ -891,7 +1078,7 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for App
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             if let WEnum::Value(mode) = mode {
                 state.csd_active = mode == zxdg_toplevel_decoration_v1::Mode::ClientSide;
-                state.dirty = true;
+                state.mark_dirty();
             }
         }
     }
@@ -970,7 +1157,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
         if let xdg_surface::Event::Configure { serial } = event {
             xs.ack_configure(serial);
             state.configured = true;
-            state.dirty = true;
+            state.mark_dirty();
             xs.set_window_geometry(0, 0, state.size.0 as i32, state.size.1 as i32);
             if state.maximize_pending {
                 state.maximize_pending = false;
@@ -1010,12 +1197,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                     // needs one repaint.
                     state.blink_visible = true;
                     state.blink_last = Instant::now();
-                    state.dirty = true;
+                    state.mark_dirty();
                 }
                 let maximized = states.iter().any(|s| *s == 1);
                 if width > 0 && height > 0 {
                     state.size = (width as u32, height as u32);
-                    state.dirty = true;
+                    state.mark_dirty();
                 }
                 state.toplevel_maximized = maximized;
                 if !maximized && width > 0 && height > 0 {
@@ -1061,7 +1248,7 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
         if let wl_output::Event::Scale { factor } = event {
             if factor > 0 && factor != state.scale {
                 state.scale = factor;
-                state.dirty = true;
+                state.mark_dirty();
             }
         }
     }
@@ -1250,7 +1437,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                             state.panes.get(state.active_pane).and_then(|p| p.tabs.get(p.active)).map(|t| t.doc.caret)
                         );
                     }
-                    state.dirty = true;
+                    state.mark_dirty();
                     state.reset_blink();
                 } else if let Some(kbd) = state.keyboard.as_mut() {
                     let kc: xkb::Keycode = (key + 8).into();
@@ -1387,7 +1574,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             }
             _ => {}
         }
-        state.dirty = true;
+        state.mark_dirty();
     }
 }
 
@@ -1449,7 +1636,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                             for path in app::parse_uri_list(&text) {
                                 state.open_path(&path);
                             }
-                            state.dirty = true;
+                            state.mark_dirty();
                         }
                     }
                     offer.destroy();

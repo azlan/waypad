@@ -166,6 +166,9 @@ pub struct UiState {
     /// late by `combo_overlay()`: (id, header rect, options, current).
     pub combo_overlay: Option<(String, Rect, Vec<String>, String)>,
     pub block_rects: Vec<Rect>,
+    /// Caret rects drawn this frame (even when the caret is hidden):
+    /// a blink-only repaint patches the band covering these.
+    pub caret_rects: Vec<Rect>,
     /// Text-field rects drawn this frame (pointer cursor shape).
     pub text_rects: Vec<Rect>,
     /// Link rects drawn this frame (hand cursor).
@@ -359,6 +362,7 @@ impl<'a> Ui<'a> {
 
     pub fn begin_frame(&mut self) {
         self.st.block_rects.clear();
+        self.st.caret_rects.clear();
         self.st.scroll_regions.clear();
         self.st.text_rects.clear();
         self.st.click_rects.clear();

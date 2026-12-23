@@ -535,6 +535,10 @@ impl App {
             blink_visible: true,
             blink_last: Instant::now(),
             activated: true,
+            blink_only: false,
+            front_idx: None,
+            buf_valid: [false, false],
+            caret_snap: None,
             repeat: None,
             file_counter: 0,
             normal_size,
@@ -1113,7 +1117,7 @@ impl App {
             });
         }
         self.session_dirty = true;
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn move_tab_to_other(&mut self) {
@@ -1608,7 +1612,7 @@ impl App {
                 };
                 if handled {
                     tab.scroll = tab.scroll.clamp(0.0, max);
-                    self.dirty = true;
+                    self.mark_dirty();
                     return;
                 }
             }
@@ -2249,7 +2253,7 @@ impl App {
                 self.session_dirty = true;
             }
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     // ---- find / replace ----
@@ -2448,6 +2452,24 @@ impl App {
     }
 
     // ---- drawing ----
+
+    /// Paint the caret(s) on top of an already drawn frame. Full frames
+    /// draw with the caret hidden and call this afterwards, so the
+    /// caret band can be snapshotted clean; blink-only repaints restore
+    /// that band and call this again.
+    pub fn paint_caret_overlay(&self, ctx: &cairo::Context) {
+        let pal = if self.settings.dark_theme {
+            crate::ui::PALETTE_DARK
+        } else {
+            crate::ui::PALETTE_LIGHT
+        };
+        ctx.set_source_rgb(pal.text.0, pal.text.1, pal.text.2);
+        for r in &self.ui.caret_rects {
+            // Matches the editor: a 1px bar inset by 1px vertically.
+            ctx.rectangle(r.x, r.y + 1.0, 1.0, r.h - 2.0);
+        }
+        let _ = ctx.fill();
+    }
 
     pub fn draw_frame(&mut self, ctx: &cairo::Context, w: f64, h: f64) {
         self.refresh_find_matches();
@@ -2761,7 +2783,7 @@ impl App {
             if let Some(conn) = self.conn_stored.clone() {
                 if let Some(text) = self.clipboard_text(&conn) {
                     self.ui.pending_paste = Some((id, text));
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
         }
@@ -5573,6 +5595,49 @@ mod tests {
         surf.write_to_png(&mut f).unwrap();
         // The find highlights must be in the cache after the draw.
         assert!(!app.find_matches.is_empty(), "expected find highlights");
+    }
+
+    /// The caret overlay (used when a blink patches only the caret
+    /// band) must be pixel-identical to the editor drawing the caret
+    /// itself.
+    #[test]
+    fn caret_overlay_matches_editor_caret() {
+        let store = temp_store("caretoverlay");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("fn main() {\n    let value = 42;\n    println!(\"{value}\");\n}\n");
+            doc.anchor = Some(Pos::new(1, 4));
+            doc.caret = Pos::new(2, 9);
+        }
+        let (w, h) = (520.0, 300.0);
+        // Warm up: the very first frame settles scroll/title state.
+        {
+            let warm =
+                cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+            let ctx = cairo::Context::new(&warm).unwrap();
+            app.draw_frame(&ctx, w, h);
+        }
+        let mut shown =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+        app.blink_visible = true;
+        {
+            let ctx = cairo::Context::new(&shown).unwrap();
+            app.draw_frame(&ctx, w, h);
+        }
+        let mut overlay =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+        app.blink_visible = false;
+        {
+            let ctx = cairo::Context::new(&overlay).unwrap();
+            app.draw_frame(&ctx, w, h);
+            app.paint_caret_overlay(&ctx);
+        }
+        shown.flush();
+        overlay.flush();
+        let a: Vec<u8> = shown.data().unwrap().to_vec();
+        let b: Vec<u8> = overlay.data().unwrap().to_vec();
+        assert!(a == b, "overlay differs from the editor's caret");
     }
 
     #[test]

@@ -135,7 +135,11 @@ status bar (Ln, Col | Sel | lines | encoding | line ending | "Modified")
 
 - Editor view draws: line-number gutter, current-line highlight,
   selection, text (tabs expanded to a 4-col stop), blinking caret,
-  scrollbars optional. Scrolling is pixel-based, clamped.
+  scrollbars optional. Scrolling is pixel-based, clamped. The caret
+  blinks only while the window is activated; a blink restores a
+  snapshotted caret band in the spare SHM buffer and presents it
+  with band-only damage (first blink after a full frame copies the
+  front buffer over once), so idle CPU is ~0.
 - Tabs: press-activated, × closes, middle click closes, "+" opens a
   new untitled buffer. Tab context actions live in the Tabs menu.
 - Multipane: View > Split Right / Split Down adds a pane; splitters
