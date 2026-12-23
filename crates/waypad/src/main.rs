@@ -2074,6 +2074,15 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
                     }
                     if state.drop_offer.as_ref().is_some_and(|o| o == offer) {
                         state.drop_source_actions = Some(actions);
+                        let accepted = actions & (DndAction::Copy | DndAction::Move);
+                        if offer.version() >= 3 && !accepted.is_empty() {
+                            let preferred = if accepted.contains(DndAction::Copy) {
+                                DndAction::Copy
+                            } else {
+                                DndAction::Move
+                            };
+                            offer.set_actions(accepted, preferred);
+                        }
                     }
                 }
             }
@@ -2308,11 +2317,11 @@ fn main() {
 
     app.shutdown();
     if app.discard_compositor_session {
-        if let Some(session) = app.session.take() {
-            session.remove();
-        }
         if let Some(ts) = app.toplevel_session.take() {
             ts.destroy();
+        }
+        if let Some(session) = app.session.take() {
+            session.remove();
         }
         let _ = conn.flush();
     }
