@@ -410,7 +410,9 @@ fn bracket_close(c: char) -> Option<char> {
 
 /// If the caret touches a bracket, the positions of the matching pair.
 /// Scans at most `CAP` characters so an unmatched bracket in a huge
-/// file cannot stall a frame.
+/// file cannot stall a frame. The scan is line by line: looking up each
+/// single char by position would materialize the line on every step
+/// (quadratic in the line length).
 pub fn bracket_pair(doc: &Document, caret: Pos) -> Option<(Pos, Pos)> {
     const CAP: usize = 50_000;
     let at = doc.buffer.char_at(caret);
@@ -433,50 +435,60 @@ pub fn bracket_pair(doc: &Document, caret: Pos) -> Option<(Pos, Pos)> {
     };
     if let Some(close) = bracket_open(c) {
         let mut depth = 0i64;
-        let mut p = pos;
-        for _ in 0..CAP {
-            match doc.buffer.char_at(p) {
-                Some(ch) if ch == c => depth += 1,
-                Some(ch) if ch == close => {
+        let mut budget = CAP;
+        let mut line = pos.line;
+        let mut from_col = pos.col;
+        while budget > 0 && line < doc.buffer.line_count() {
+            let text = doc.buffer.line(line);
+            for (col, ch) in text.chars().enumerate().skip(from_col) {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                if ch == c {
+                    depth += 1;
+                } else if ch == close {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((pos, p));
+                        return Some((pos, Pos::new(line, col)));
                     }
                 }
-                Some(_) => {}
-                // End-of-line is a valid caret slot, not the end of
-                // the document; the next_pos check below terminates.
-                None => {}
             }
-            let n = doc.buffer.next_pos(p);
-            if n == p {
-                return None;
-            }
-            p = n;
+            line += 1;
+            from_col = 0;
         }
         None
     } else {
         let open = bracket_close(c)?;
         let mut depth = 0i64;
-        let mut p = pos;
-        for _ in 0..CAP {
-            match doc.buffer.char_at(p) {
-                Some(ch) if ch == c => depth += 1,
-                Some(ch) if ch == open => {
+        let mut budget = CAP;
+        let mut line = pos.line;
+        let mut upto = pos.col + 1;
+        loop {
+            let text = doc.buffer.line(line);
+            let slice = &text[..byte_of(&text, upto)];
+            let mut col = upto.min(char_len(&text));
+            for ch in slice.chars().rev() {
+                col = col.saturating_sub(1);
+                if budget == 0 {
+                    return None;
+                }
+                budget -= 1;
+                if ch == c {
+                    depth += 1;
+                } else if ch == open {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((p, pos));
+                        return Some((Pos::new(line, col), pos));
                     }
                 }
-                Some(_) => {}
-                None => {}
             }
-            if p == Pos::new(0, 0) {
+            if line == 0 {
                 return None;
             }
-            p = doc.buffer.prev_pos(p);
+            line -= 1;
+            upto = doc.buffer.line_len(line);
         }
-        None
     }
 }
 
@@ -1612,6 +1624,21 @@ mod tests {
         // Unmatched.
         let d = Document::from_text("t", "(((", None);
         assert_eq!(bracket_pair(&d, Pos::new(0, 0)), None);
+        // Backward: on ')' scans left to its opener.
+        let d = Document::from_text("t", "a (b) c", None);
+        assert_eq!(
+            bracket_pair(&d, Pos::new(0, 4)),
+            Some((Pos::new(0, 2), Pos::new(0, 4)))
+        );
+        // Unmatched closer scans to the document start and gives up.
+        let d = Document::from_text("t", "))", None);
+        assert_eq!(bracket_pair(&d, Pos::new(0, 1)), None);
+        // Backward match across lines.
+        let d = Document::from_text("t", "{\n  x\n}", None);
+        assert_eq!(
+            bracket_pair(&d, Pos::new(2, 0)),
+            Some((Pos::new(0, 0), Pos::new(2, 0)))
+        );
     }
 
     #[test]

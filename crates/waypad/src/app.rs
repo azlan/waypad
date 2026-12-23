@@ -4502,8 +4502,9 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
         doc.caret.col + 1
     )];
     if let Some((lo, hi)) = doc.selection_range() {
-        let sel = doc.buffer.slice(lo, hi);
-        let chars = char_len(&sel);
+        // Char offsets instead of slicing the selection: a select-all on
+        // a big document must not allocate the whole text every frame.
+        let chars = doc.buffer.offset(hi).saturating_sub(doc.buffer.offset(lo));
         parts.push(format!("Sel {chars}"));
     }
     parts.push(format!("{} lines", doc.len_lines()));
@@ -5046,6 +5047,73 @@ mod tests {
         let path = std::env::temp_dir().join("waypad-draw-rich.png");
         let mut f = std::fs::File::create(&path).unwrap();
         surf.write_to_png(&mut f).unwrap();
+    }
+
+    /// Not a correctness test: prints timings of the hot paths on a
+    /// 200k-line document. Run with
+    /// `cargo test --release -p waypad -- --ignored --nocapture perf_probe`.
+    #[test]
+    #[ignore]
+    fn perf_probe() {
+        let store = temp_store("perf");
+        let mut app = App::new(store, false, true, &[]);
+        let text = "fn main() { let x = 42; // some comment text here }\n".repeat(200_000);
+        app.active_doc_mut().unwrap().insert(&text);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1100, 760).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        // Warm-up (cold caches are one-time costs).
+        app.draw_frame(&ctx, 1100.0, 760.0);
+        for i in 0..2 {
+            let t = std::time::Instant::now();
+            app.draw_frame(&ctx, 1100.0, 760.0);
+            eprintln!("perf: plain draw {i}: {:?}", t.elapsed());
+        }
+        app.active_doc_mut().unwrap().anchor = Some(Pos::new(0, 0));
+        let end = app.active_doc().unwrap().buffer.doc_end();
+        app.active_doc_mut().unwrap().caret = end;
+        let t = std::time::Instant::now();
+        app.draw_frame(&ctx, 1100.0, 760.0);
+        eprintln!("perf: big selection draw: {:?}", t.elapsed());
+        app.active_doc_mut().unwrap().anchor = None;
+        app.active_doc_mut()
+            .unwrap()
+            .set_caret(Pos::new(0, 3), false);
+        // Find bar open with a query hitting every line.
+        app.find.open = true;
+        app.find.query = "main".into();
+        let t = std::time::Instant::now();
+        app.draw_frame(&ctx, 1100.0, 760.0);
+        eprintln!(
+            "perf: find matches draw ({} matches): {:?}",
+            app.find_matches.len(),
+            t.elapsed()
+        );
+        let t = std::time::Instant::now();
+        app.draw_frame(&ctx, 1100.0, 760.0);
+        eprintln!("perf: find matches draw again: {:?}", t.elapsed());
+        // Unmatched bracket scan: caret right after '(' with no ')'.
+        app.find.open = false;
+        app.active_doc_mut()
+            .unwrap()
+            .insert(&format!("({}", "x".repeat(60_000)));
+        let pos = Pos::new(200_001, 0);
+        app.active_doc_mut().unwrap().set_caret(pos, false);
+        let t = std::time::Instant::now();
+        app.draw_frame(&ctx, 1100.0, 760.0);
+        eprintln!("perf: unmatched bracket draw: {:?}", t.elapsed());
+        // Typing cost in the middle of a big document (newline rebuilds).
+        let mid = Pos::new(100_000, 10);
+        app.active_doc_mut().unwrap().set_caret(mid, false);
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            app.active_doc_mut().unwrap().insert("\n");
+        }
+        eprintln!("perf: 50 newline inserts: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            app.active_doc_mut().unwrap().insert("x");
+        }
+        eprintln!("perf: 50 plain inserts: {:?}", t.elapsed());
     }
 
     #[test]
