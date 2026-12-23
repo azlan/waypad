@@ -3932,18 +3932,18 @@ fn draw_pane(
                 tx += 10.0;
             }
             let title = tab_title(&pane.tabs[i], docs);
-            let shown = elide(
-                ui,
-                &title,
-                FontKind::Sans,
-                13.0,
-                (tr.right() - 24.0 - tx).max(10.0),
-            );
+            // Preview tabs are italic, like Sublime.
+            let kind = if pane.tabs[i].transient {
+                FontKind::SansItalic
+            } else {
+                FontKind::Sans
+            };
+            let shown = elide(ui, &title, kind, 13.0, (tr.right() - 24.0 - tx).max(10.0));
             ui.text(
                 tx,
                 ui.line_top(tr, 13.0),
                 &shown,
-                FontKind::Sans,
+                kind,
                 13.0,
                 if is_active_tab {
                     ui.st.palette.text
@@ -7750,6 +7750,22 @@ mod tests {
                 before,
                 "clicking a dir row expands it"
             );
+        }
+        // A preview (transient) tab renders its title in italic.
+        let first_file = app
+            .sidebar
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| !r.is_dir)
+            .map(|r| r.path.clone());
+        if let Some(f) = first_file {
+            app.open_path_as(&f, true);
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+            let mut out = std::fs::File::create("/tmp/waypad-sidebar-preview.png").unwrap();
+            surf.write_to_png(&mut out).unwrap();
         }
         let mut f = std::fs::File::create("/tmp/waypad-sidebar.png").unwrap();
         surf.write_to_png(&mut f).unwrap();

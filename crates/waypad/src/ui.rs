@@ -120,6 +120,8 @@ impl Default for Palette {
 pub enum FontKind {
     Sans,
     SansBold,
+    /// Italic sans: marks preview tabs.
+    SansItalic,
     Mono,
     MonoBold,
 }
@@ -409,6 +411,14 @@ impl<'a> Ui<'a> {
                 self.ctx
                     .select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold)
             }
+            FontKind::SansItalic => {
+                self.ctx.set_font_size(size);
+                self.ctx.select_font_face(
+                    "Sans",
+                    cairo::FontSlant::Italic,
+                    cairo::FontWeight::Normal,
+                )
+            }
             FontKind::Mono => {
                 let sz = if self.st.font_size > 0.0 {
                     self.st.font_size
@@ -474,6 +484,11 @@ impl<'a> Ui<'a> {
                 "Sans",
                 cairo::FontSlant::Normal,
                 cairo::FontWeight::Bold,
+            ),
+            FontKind::SansItalic => cairo::FontFace::toy_create(
+                "Sans",
+                cairo::FontSlant::Italic,
+                cairo::FontWeight::Normal,
             ),
             FontKind::Mono | FontKind::MonoBold => {
                 if let Some(face) = &self.st.font_face {
