@@ -1485,6 +1485,14 @@ impl<'a> Ui<'a> {
         self.st.claim_priority = true;
         let hit = self.draw_menu_items(tx, bar_bottom, &menu.items, vec![menu.label.to_string()]);
         self.st.claim_priority = saved;
+        if hit.is_some() {
+            // A chosen item closes the menu. (The press is already
+            // claimed by the item, so the "close on unclaimed press"
+            // logic elsewhere never sees it.)
+            self.st.open_menu = None;
+            self.st.open_submenu = None;
+            self.st.menu_sel = None;
+        }
         hit
     }
 

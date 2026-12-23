@@ -2440,6 +2440,12 @@ impl App {
             // ---- menu bar ----
             ui.menu_bar(0.0, title_h, w, &menus);
             ui.block_open_menu(&menus, title_h + MENU_H);
+            // The context menu is drawn after the editor, so pre-block
+            // its rect here too - otherwise a click on one of its items
+            // is claimed by the editor underneath first.
+            if let Some(m) = &self.ctx_menu {
+                ui.block_press(ctx_menu_rect(m, w, h));
+            }
 
             // ---- toolbar ----
             let tool_hint = self.draw_toolbar(&mut ui, w, title_h, &mut actions);
@@ -4380,23 +4386,16 @@ fn draw_ctx_menu(
 ) {
     let Some(m) = menu.as_mut() else { return };
     let item_h = 24.0;
-    let width = 220.0;
-    let height: f64 = m
-        .items
-        .iter()
-        .map(|i| match i {
-            CtxItem::Sep => 9.0,
-            _ => item_h,
-        })
-        .sum::<f64>()
-        + 8.0;
-    let x = m.x.min(w - width - 4.0).max(4.0);
-    let y = m.y.min(h - height - 4.0).max(4.0);
-    let r = Rect::new(x, y, width, height);
+    let r = ctx_menu_rect(m, w, h);
     ui.block_press(r);
     ui.panel_shadow(r, 6.0);
     ui.fill_rrect(r, 6.0, ui.st.palette.surface);
     ui.stroke_rrect(r, 6.0, ui.st.palette.border, 1.0);
+    // The rect is pre-registered as a press block before the editor
+    // draws (see draw_frame), so the menu's own items must claim with
+    // priority to still receive the click.
+    let saved = ui.st.claim_priority;
+    ui.st.claim_priority = true;
     let mut iy = r.y + 4.0;
     let mut chosen: Option<Action> = None;
     for (idx, item) in m.items.iter().enumerate() {
@@ -4434,6 +4433,7 @@ fn draw_ctx_menu(
             }
         }
     }
+    ui.st.claim_priority = saved;
     if let Some(a) = chosen {
         actions.push(a);
         *menu = None;
@@ -4445,6 +4445,26 @@ fn draw_ctx_menu(
             *menu = None;
         }
     }
+}
+
+/// Screen rect of a context menu clamped to the window. Shared with
+/// the pre-draw press block so the menu wins clicks over the editor
+/// drawn beneath it.
+fn ctx_menu_rect(m: &CtxMenu, w: f64, h: f64) -> Rect {
+    let item_h = 24.0;
+    let width = 220.0;
+    let height: f64 = m
+        .items
+        .iter()
+        .map(|i| match i {
+            CtxItem::Sep => 9.0,
+            _ => item_h,
+        })
+        .sum::<f64>()
+        + 8.0;
+    let x = m.x.min(w - width - 4.0).max(4.0);
+    let y = m.y.min(h - height - 4.0).max(4.0);
+    Rect::new(x, y, width, height)
 }
 
 // ---------------------------------------------------------------- status bar
@@ -5183,6 +5203,51 @@ mod tests {
         app.menu_key(KEY_Escape);
         assert_eq!(app.ui.open_menu, None);
         assert_eq!(app.ui.menu_sel, None);
+    }
+
+    #[test]
+    fn menu_item_click_closes_dropdown() {
+        let store = temp_store("menuclick");
+        let mut app = App::new(store, false, true, &[]);
+        app.ui.open_menu = Some("File".into());
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 400).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 400.0);
+        // First File item ("New") sits just under the menu bar; the
+        // bar bottom is derived from the layout (CSD titlebar included).
+        let bar_bottom = app.panes[0].rect.y - TOOLBAR_H;
+        app.ui.on_press(30.0, bar_bottom + 15.0);
+        app.draw_frame(&ctx, 800.0, 400.0);
+        assert_eq!(app.ui.open_menu, None, "dropdown closes after a click");
+        assert_eq!(app.panes[0].tabs.len(), 2, "the item's action ran");
+    }
+
+    #[test]
+    fn context_menu_item_click_reaches_menu() {
+        let store = temp_store("ctxclick");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("hello world");
+            doc.anchor = Some(Pos::new(0, 0));
+            doc.caret = Pos::new(0, 5);
+        }
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 500).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 500.0);
+        let er = app.panes[0].editor_rect;
+        app.ui.on_right_press(er.x + 120.0, er.y + 80.0);
+        app.draw_frame(&ctx, 800.0, 500.0);
+        assert!(app.ctx_menu.is_some(), "right-click opens the menu");
+        // Copy is the 5th entry: Undo, Redo, Sep, Cut, Copy.
+        let r = ctx_menu_rect(app.ctx_menu.as_ref().unwrap(), 800.0, 500.0);
+        let copy_y = r.y + 4.0 + 24.0 + 24.0 + 9.0 + 24.0 + 12.0;
+        app.ui.on_press(r.x + 60.0, copy_y);
+        app.draw_frame(&ctx, 800.0, 500.0);
+        assert!(app.ctx_menu.is_none(), "the item click closes the menu");
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.caret, Pos::new(0, 5), "editor did not steal the click");
+        assert_eq!(doc.anchor, Some(Pos::new(0, 0)), "selection preserved");
     }
 
     #[test]
