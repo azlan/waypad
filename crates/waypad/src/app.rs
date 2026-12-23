@@ -275,6 +275,7 @@ pub enum Action {
     ToggleWordWrap,
     ToggleIndentGuides,
     ToggleWhitespace,
+    SetTabWidth(usize),
     About,
     ActivateTab(usize, usize),
     ReorderTab(usize, usize, usize),
@@ -1755,6 +1756,11 @@ impl App {
                 self.settings.show_whitespace = !self.settings.show_whitespace;
                 self.session_dirty = true;
             }
+            Action::SetTabWidth(n) => {
+                self.settings.tab_width = n.clamp(1, 16);
+                self.session_dirty = true;
+                self.pending_ensure = true;
+            }
             Action::ToggleTheme => {
                 self.settings.dark_theme = !self.settings.dark_theme;
                 self.session_dirty = true;
@@ -2804,6 +2810,13 @@ impl App {
                     MenuItem::check_sc("Word Wrap", "", self.settings.word_wrap),
                     MenuItem::check_sc("Indent Guides", "", self.settings.show_indent_guides),
                     MenuItem::check_sc("Show Whitespace", "", self.settings.show_whitespace),
+                    MenuItem::sub(
+                        "Tab Width",
+                        [2usize, 4, 8]
+                            .into_iter()
+                            .map(|n| MenuItem::radio(&format!("{n}"), self.settings.tab_width == n))
+                            .collect(),
+                    ),
                     MenuItem::check_sc("Dark Theme", "", self.settings.dark_theme),
                     MenuItem::sub("Language", {
                         let cur = self
