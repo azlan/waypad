@@ -1887,16 +1887,19 @@ fn main() {
     // A global advertised in a later batch still gets its chance.
     app.maybe_init_xdg_surface(&qh);
 
+    // At most one immediate follow-up frame per event batch: a
+    // frame that re-marks itself dirty (dialog actions run after
+    // drawing) is presented right away instead of waiting for the
+    // next timer, but a redraw that cannot make progress (busy
+    // buffers, deferred blink) must fall through to dispatching,
+    // or the release event that would unblock it never arrives.
+    let mut immediate = true;
     while app.running {
         if app.dirty {
             app.redraw(&qh);
         }
-        if app.dirty {
-            // The frame just drawn scheduled more work (e.g. a dialog
-            // action applied after drawing): draw it now instead of
-            // sleeping until the next timer or input event. Bounded:
-            // a redraw with both buffers busy clears dirty and sets
-            // pending_redraw, so this cannot spin.
+        if app.dirty && immediate {
+            immediate = false;
             continue;
         }
         let timeout = app.next_timeout_ms();
@@ -1905,6 +1908,7 @@ fn main() {
             break;
         }
         app.tick(&conn, &qh);
+        immediate = true;
     }
 
     app.shutdown();
