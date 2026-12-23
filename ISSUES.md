@@ -259,3 +259,22 @@ invariants plus exact undo/redo restoration. Findings fixed so far:
   cancelled data sources and replaced sessions are destroyed; ephemeral
   instances no longer create persistent compositor sessions, and a
   discarded-window close removes its session; child windows are reaped.
+
+- [x] Fuzz round 2 (file formats + larger edit sequences):
+  - `LineEnding::normalize` now converts CRLF and lone CR to LF for
+    every variant, so mixed-ending files open with no stray CRs;
+    `LineEnding::detect`/`dominant` count LF, CRLF and CR together
+    (no-ending files default LF) instead of letting one CRLF outvote
+    many LFs.
+  - `open_mapped` no longer trims a complete small file's invalid
+    tail and misclassifies a Latin-1 file ending in a high byte (e.g.
+    0xE9) as raw UTF-8; the 64 KiB prefix retry only runs when the
+    prefix actually cuts a longer file.
+  - `Document::reload` refreshes a read-only preview through the
+    bounded `open_preview` path (keeps it read-only/bounded).
+  - `replace_range` clears undo mergeability *before* `finish_edit`
+    so a line/range deletion following typing/backspace can no longer
+    merge into the typing step with a stale caret snapshot (found by
+    seed 36 undo fuzzing). Added `tests/fuzz_formats.rs` (encodings,
+    BOM, mixed endings, mapped vs normal open/save equivalence) and
+    expanded `tests/fuzz_ops.rs` seeds.

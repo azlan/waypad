@@ -86,10 +86,10 @@ fn check_cursors(doc: &Document, label: &str) {
 fn random_document_editing_ops_keep_cursors_valid_and_undoable() {
     let base = "  alpha beta\nsecond  line\n\n  third line\nlast";
     let mut r = Rng(4242);
-    for seed in 0..8 {
+    for seed in 0..40 {
         let mut d = Document::from_text("t", base, None);
         let mut hist = String::new();
-        for it in 0..120 {
+        for it in 0..200 {
             let op = r.n(31);
             hist.push_str(&format!(" {op}"));
             match op {
@@ -178,12 +178,12 @@ fn random_document_editing_ops_keep_cursors_valid_and_undoable() {
 
 #[test]
 fn random_multi_cursor_ops_keep_invariants() {
-    for seed in 1..=30u64 {
+    for seed in 1..=80u64 {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut d = Document::from_text("t", &rand_text(&mut r).repeat(r.n(4) + 1), None);
         let initial = d.text();
         let mut hist = String::new();
-        for it in 0..100 {
+        for it in 0..150 {
             let op = r.n(24);
             hist.push_str(&format!(" {op}"));
             match op {

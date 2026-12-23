@@ -152,23 +152,17 @@ pub enum LineEnding {
 
 impl LineEnding {
     pub fn detect(text: &str) -> Self {
-        let crlf = text.matches("\r\n").count();
-        let cr = text.matches('\r').count() - crlf;
-        if crlf > 0 && crlf >= cr {
-            LineEnding::Crlf
-        } else if cr > 0 {
-            LineEnding::Cr
-        } else {
-            LineEnding::Lf
-        }
+        LineEndingInfo::analyze(text).dominant()
     }
 
-    /// Normalize any line ending to LF for the in-memory buffer.
+    /// Normalize any line ending to LF for the in-memory buffer (a
+    /// mixed-ending file may contain all three styles regardless of
+    /// the dominant one saved for later).
     pub fn normalize(self, text: &str) -> String {
-        match self {
-            LineEnding::Lf => text.to_string(),
-            LineEnding::Crlf => text.replace("\r\n", "\n"),
-            LineEnding::Cr => text.replace('\r', "\n"),
+        if !text.contains('\r') {
+            text.to_string()
+        } else {
+            text.replace("\r\n", "\n").replace('\r', "\n")
         }
     }
 
@@ -223,11 +217,15 @@ impl LineEndingInfo {
             > 1
     }
 
-    /// The most frequent style (ties prefer CRLF, then LF).
+    /// The most frequent style (ties prefer CRLF, then LF; a file
+    /// with no line endings defaults to LF).
     pub fn dominant(&self) -> LineEnding {
-        if self.crlf >= self.lf && self.crlf >= self.cr && self.crlf > 0 {
+        if self.crlf == 0 && self.lf == 0 && self.cr == 0 {
+            return LineEnding::Lf;
+        }
+        if self.crlf >= self.lf && self.crlf >= self.cr {
             LineEnding::Crlf
-        } else if self.lf >= self.cr && self.lf > 0 {
+        } else if self.lf >= self.cr {
             LineEnding::Lf
         } else {
             LineEnding::Cr
@@ -476,9 +474,11 @@ impl Document {
         let prefix_len = map.len().min(64 * 1024);
         let prefix = &map[..prefix_len];
         let (mut encoding, mut bom) = Encoding::detect(prefix);
-        if encoding == Encoding::Latin1 {
-            // A prefix cut mid-UTF-8-sequence detects as Latin-1;
-            // retry on the trimmed valid prefix.
+        if encoding == Encoding::Latin1 && map.len() > prefix_len {
+            // The prefix may simply cut a multi-byte UTF-8 sequence
+            // at the 64 KiB boundary; retry on the trimmed valid
+            // prefix. A complete small file that fails UTF-8 is
+            // genuinely Latin-1 (e.g. ending in a lone 0xE9).
             let valid_len = match std::str::from_utf8(prefix) {
                 Ok(_) => prefix_len,
                 Err(e) if e.error_len().is_none() => e.valid_up_to(),
@@ -528,14 +528,9 @@ impl Document {
                     crlf: src.crlf as usize,
                     cr: src.cr as usize,
                 };
-                // Same thresholds as `LineEnding::detect`.
-                doc.line_ending = if info.crlf > 0 && info.crlf >= info.cr {
-                    LineEnding::Crlf
-                } else if info.cr > 0 {
-                    LineEnding::Cr
-                } else {
-                    LineEnding::Lf
-                };
+                // Most frequent raw ending (ties CRLF then LF); mixed
+                // files unify to this style on save.
+                doc.line_ending = info.dominant();
                 doc.encoding = encoding;
                 doc.bom = bom;
                 doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
@@ -890,7 +885,16 @@ impl Document {
                 "buffer has no file name",
             ));
         };
-        if self.mapped {
+        if self.readonly {
+            // A bounded preview must stay bounded on Revert instead of
+            // pulling a huge file into RAM.
+            let fresh = Self::open_preview(self.id.clone(), &path, 8 * 1024 * 1024)?;
+            self.buffer = fresh.buffer;
+            self.encoding = fresh.encoding;
+            self.bom = fresh.bom;
+            self.line_ending = fresh.line_ending;
+            self.mixed_endings = fresh.mixed_endings;
+        } else if self.mapped {
             let fresh = Self::open_mapped(self.id.clone(), &path)?;
             self.buffer = fresh.buffer;
             self.encoding = fresh.encoding;
@@ -1556,6 +1560,9 @@ impl Document {
         self.undo_extras = extras_old;
         self.caret = primary;
         self.anchor = None;
+        // A range replacement is its own undo action: never merge it
+        // into preceding typing, and do not absorb subsequent typing.
+        self.mergeable = false;
         self.finish_edit(caret_before, anchor_before, edits);
         self.mergeable = false;
     }
@@ -2430,6 +2437,15 @@ mod tests {
         assert_eq!(pure.dominant(), LineEnding::Lf);
         let cr = LineEndingInfo::analyze("a\rb");
         assert_eq!(cr.dominant(), LineEnding::Cr);
+        // Dominance counts all three styles (not just CRLF vs CR).
+        assert_eq!(LineEndingInfo::default().dominant(), LineEnding::Lf);
+        assert_eq!(
+            LineEnding::detect("a\r\nb\nc\nd\n"),
+            LineEnding::Lf,
+            "mostly LF with one CRLF is LF"
+        );
+        assert_eq!(LineEnding::detect("a\nb\nc\r"), LineEnding::Lf);
+        assert_eq!(LineEnding::detect("a\rb\rc\n"), LineEnding::Cr);
         // A document opened from a mixed file reports it and can convert.
         let dir = std::env::temp_dir().join(format!("waypad-mix-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2743,6 +2759,12 @@ mod tests {
         assert_eq!(doc.line_ending, LineEnding::Lf);
         assert_eq!(doc.encoding, Encoding::Utf8);
         assert!(!doc.dirty);
+        // Revert refreshes a preview but keeps it bounded/read-only.
+        std::fs::write(&path, "new preview text\n").unwrap();
+        doc.reload().unwrap();
+        assert!(doc.readonly);
+        assert_eq!(doc.text(), "new preview text\n");
+        assert!(doc.save().is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3147,6 +3169,27 @@ mod tests {
         d.set_caret(Pos::new(2, 0), true);
         d.remove_duplicate_lines();
         assert_eq!(d.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn range_edits_never_merge_into_previous_typing_or_deleting() {
+        let mut d = doc("a\n\n\n");
+        d.set_caret(Pos::new(3, 0), false);
+        d.backspace();
+        assert_eq!(d.text(), "a\n\n");
+        d.remove_empty_lines();
+        assert_eq!(d.text(), "a");
+        // Undo every step: the empty-line removals must not have been
+        // folded into the backspace edit (whose caret snapshot was not
+        // valid for the merged intermediate text), and every restored
+        // caret must stay in range.
+        let mut steps = 0;
+        while d.undo() {
+            steps += 1;
+            assert!(d.caret <= d.buffer.doc_end(), "step {steps}: {:?}", d.caret);
+            assert!(steps < 20);
+        }
+        assert_eq!(d.text(), "a\n\n\n");
     }
 
     #[test]
