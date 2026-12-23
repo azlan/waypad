@@ -263,6 +263,9 @@ pub enum Action {
     ReorderTab(usize, usize, usize),
     OpenRecent(usize),
     Reload,
+    SaveAll,
+    NextPane,
+    PrevPane,
     ReopenClosedTab,
     CloseOthers(usize, usize),
     CloseAllTabs,
@@ -1308,6 +1311,14 @@ impl App {
             self.exec_action(Action::InsertDateTime);
             return;
         }
+        if sym == KEY_F6 {
+            self.exec_action(if shift {
+                Action::PrevPane
+            } else {
+                Action::NextPane
+            });
+            return;
+        }
         if sym == KEY_F2 {
             let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
             let mut jumped = false;
@@ -1695,6 +1706,26 @@ impl App {
                     self.session_dirty = true;
                     self.backup_due = true;
                 }
+            }
+            Action::SaveAll => {
+                let mut saved = 0;
+                for pi in 0..self.panes.len() {
+                    for ti in 0..self.panes[pi].tabs.len() {
+                        let t = &self.panes[pi].tabs[ti];
+                        if t.doc.path.is_some() && t.doc.dirty && !t.doc.readonly {
+                            if self.save_tab(pi, ti) {
+                                saved += 1;
+                            }
+                        }
+                    }
+                }
+                self.status_msg = Some(format!("Saved {saved} tab(s)"));
+            }
+            Action::NextPane | Action::PrevPane => {
+                let forward = matches!(action, Action::NextPane);
+                let leaves = self.layout.leaves();
+                self.active_pane = next_pane(&leaves, self.active_pane, forward);
+                self.pending_ensure = true;
             }
             Action::Reload => {
                 let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
@@ -2469,6 +2500,7 @@ impl App {
                         MenuItem::sep(),
                         MenuItem::action("Save", "Ctrl+S"),
                         MenuItem::action("Save As...", "Ctrl+Shift+S"),
+                        MenuItem::action("Save All", ""),
                         MenuItem::action("Reload from Disk", ""),
                         MenuItem::sep(),
                         MenuItem::action("Close Tab", "Ctrl+W"),
@@ -2536,6 +2568,8 @@ impl App {
                     MenuItem::action("Split Right", ""),
                     MenuItem::action("Split Down", ""),
                     MenuItem::action_enabled("Close Pane (merge)", "", multi_pane),
+                    MenuItem::action("Next Pane", "F6"),
+                    MenuItem::action("Previous Pane", "Shift+F6"),
                     MenuItem::sep(),
                     MenuItem::check_sc("Line Numbers", "", self.settings.show_line_numbers),
                     MenuItem::check_sc("Word Wrap", "", self.settings.word_wrap),
@@ -2792,6 +2826,23 @@ fn backup_allowed(large: bool, since_last: Option<std::time::Duration>) -> bool 
         None => true,
         Some(d) => !large || d >= LARGE_BACKUP_INTERVAL,
     }
+}
+
+/// Next pane in layout order, wrapping around.
+fn next_pane(leaves: &[usize], current: usize, forward: bool) -> usize {
+    if leaves.is_empty() {
+        return current;
+    }
+    if leaves.len() == 1 {
+        return leaves[0];
+    }
+    let idx = leaves.iter().position(|p| *p == current).unwrap_or(0);
+    let n = leaves.len();
+    leaves[if forward {
+        (idx + 1) % n
+    } else {
+        (idx + n - 1) % n
+    }]
 }
 
 /// Next (or previous) bookmarked line from `line`, wrapping around.
@@ -4027,6 +4078,9 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("File", "Save") => Action::Save,
         ("File", "Save As...") => Action::SaveAs,
         ("File", "Reload from Disk") => Action::Reload,
+        ("File", "Save All") => Action::SaveAll,
+        ("View", "Next Pane") => Action::NextPane,
+        ("View", "Previous Pane") => Action::PrevPane,
         ("File", "Close Tab") => Action::CloseActiveTab,
         ("File", "Reopen Closed Tab") => Action::ReopenClosedTab,
         ("File", "Exit") => Action::Quit,
@@ -4710,6 +4764,37 @@ mod tests {
         // History is consumed.
         app.exec_action(Action::ReopenClosedTab);
         assert!(app.closed_tabs.is_empty() || app.panes[0].tabs.len() <= 2);
+    }
+
+    #[test]
+    fn pane_cycle_helper() {
+        assert_eq!(next_pane(&[0, 1, 2], 1, true), 2);
+        assert_eq!(next_pane(&[0, 1, 2], 2, true), 0);
+        assert_eq!(next_pane(&[0, 1, 2], 0, false), 2);
+        assert_eq!(next_pane(&[5], 5, true), 5);
+        assert_eq!(next_pane(&[], 3, true), 3);
+    }
+
+    #[test]
+    fn save_all_saves_file_tabs() {
+        let dir = std::env::temp_dir().join(format!("waypad-sa-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.txt");
+        std::fs::write(&file, "old").unwrap();
+        let store = temp_store("saveall");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&file);
+        app.active_doc_mut().unwrap().insert("new ");
+        app.new_tab_in(0);
+        app.active_doc_mut().unwrap().insert("scratch");
+        app.exec_action(Action::SaveAll);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new old");
+        // The untitled buffer stays dirty (nothing to save it to).
+        assert!(app.panes[0]
+            .tabs
+            .iter()
+            .any(|t| t.doc.dirty && t.doc.path.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -136,7 +136,8 @@ fn line_hits(
                     lower(c) == q[k]
                 }
             }) && (!whole_word
-                || (!i.checked_sub(1)
+                || (!i
+                    .checked_sub(1)
                     .and_then(|p| chars.get(p))
                     .map(|c| is_word_char(*c))
                     .unwrap_or(false)
@@ -229,7 +230,8 @@ fn find_materialized(
     }
     let from_off = doc.buffer.offset(from).min(n);
     let last_start = n - qlen;
-    let hit = |i: usize| matches_at(&chars, &q, i, match_case) && word_ok(&chars, i, qlen, whole_word);
+    let hit =
+        |i: usize| matches_at(&chars, &q, i, match_case) && word_ok(&chars, i, qlen, whole_word);
     let mut found = None;
     if backwards {
         if let Some(limit) = from_off.checked_sub(qlen) {
@@ -282,35 +284,71 @@ mod tests {
     #[test]
     fn forward_backward_wrap() {
         let d = doc("one two one two");
-        assert_eq!(find(&d, "one", true, false, p(0, 0), false), Some((p(0, 0), p(0, 3))));
-        assert_eq!(find(&d, "one", true, false, p(0, 1), false), Some((p(0, 8), p(0, 11))));
-        assert_eq!(find(&d, "one", true, false, p(0, 12), false), Some((p(0, 0), p(0, 3))));
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 0), false),
+            Some((p(0, 0), p(0, 3)))
+        );
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 1), false),
+            Some((p(0, 8), p(0, 11)))
+        );
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 12), false),
+            Some((p(0, 0), p(0, 3)))
+        );
         // Inside a match: previous wraps to the last one.
-        assert_eq!(find(&d, "one", true, false, p(0, 1), true), Some((p(0, 8), p(0, 11))));
-        assert_eq!(find(&d, "one", true, false, p(0, 10), true), Some((p(0, 0), p(0, 3))));
-        assert_eq!(find(&d, "one", true, false, p(0, 12), true), Some((p(0, 8), p(0, 11))));
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 1), true),
+            Some((p(0, 8), p(0, 11)))
+        );
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 10), true),
+            Some((p(0, 0), p(0, 3)))
+        );
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 12), true),
+            Some((p(0, 8), p(0, 11)))
+        );
     }
 
     #[test]
     fn case_insensitive() {
         let d = doc("Hello WORLD");
-        assert_eq!(find(&d, "world", false, false, p(0, 0), false), Some((p(0, 6), p(0, 11))));
+        assert_eq!(
+            find(&d, "world", false, false, p(0, 0), false),
+            Some((p(0, 6), p(0, 11)))
+        );
         assert_eq!(find(&d, "world", true, false, p(0, 0), false), None);
     }
 
     #[test]
     fn whole_word() {
         let d = doc("cat catalog cat");
-        assert_eq!(find(&d, "cat", true, true, p(0, 1), false), Some((p(0, 12), p(0, 15))));
-        assert_eq!(find(&d, "cat", true, false, p(0, 1), false), Some((p(0, 4), p(0, 7))));
+        assert_eq!(
+            find(&d, "cat", true, true, p(0, 1), false),
+            Some((p(0, 12), p(0, 15)))
+        );
+        assert_eq!(
+            find(&d, "cat", true, false, p(0, 1), false),
+            Some((p(0, 4), p(0, 7)))
+        );
     }
 
     #[test]
     fn multiline_query() {
         let d = doc("aaa\nbbb\nccc");
-        assert_eq!(find(&d, "aa\nbb", true, false, p(0, 0), false), Some((p(0, 1), p(1, 2))));
-        assert_eq!(collect(&d, "aa\nbb", true, false, 0), vec![(p(0, 1), p(1, 2))]);
-        assert_eq!(find(&d, "aa\nbb", true, false, p(2, 0), true), Some((p(0, 1), p(1, 2))));
+        assert_eq!(
+            find(&d, "aa\nbb", true, false, p(0, 0), false),
+            Some((p(0, 1), p(1, 2)))
+        );
+        assert_eq!(
+            collect(&d, "aa\nbb", true, false, 0),
+            vec![(p(0, 1), p(1, 2))]
+        );
+        assert_eq!(
+            find(&d, "aa\nbb", true, false, p(2, 0), true),
+            Some((p(0, 1), p(1, 2)))
+        );
     }
 
     #[test]
@@ -325,11 +363,17 @@ mod tests {
     #[test]
     fn unicode_and_edges() {
         let d = doc("héllo wörld");
-        assert_eq!(find(&d, "wörld", true, false, p(0, 0), false), Some((p(0, 6), p(0, 11))));
+        assert_eq!(
+            find(&d, "wörld", true, false, p(0, 0), false),
+            Some((p(0, 6), p(0, 11)))
+        );
         assert_eq!(find(&d, "", true, false, p(0, 0), false), None);
         assert_eq!(find(&d, "zzz", true, false, p(0, 0), false), None);
         let d = doc("ab");
-        assert_eq!(find(&d, "ab", true, false, p(0, 0), false), Some((p(0, 0), p(0, 2))));
+        assert_eq!(
+            find(&d, "ab", true, false, p(0, 0), false),
+            Some((p(0, 0), p(0, 2)))
+        );
     }
 
     #[test]
@@ -365,9 +409,7 @@ mod tests {
                             "collect {text:?} {q:?} case={case} whole={whole}"
                         );
                         for _ in 0..8 {
-                            let from = d
-                                .buffer
-                                .pos_at(rnd(d.buffer.char_count() + 1));
+                            let from = d.buffer.pos_at(rnd(d.buffer.char_count() + 1));
                             for backwards in [true, false] {
                                 assert_eq!(
                                     find(&d, q, case, whole, from, backwards),
