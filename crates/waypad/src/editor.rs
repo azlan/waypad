@@ -1069,20 +1069,22 @@ pub fn draw(
     }
     // Carets (primary first, then the multi-cursor ones).
     if active && blink {
-        for (i, cp) in doc.all_carets().iter().enumerate() {
+        for cp in doc.all_carets() {
             let line = doc.buffer.line(cp.line);
             let expanded = expand_tabs(&line, m.tab_width);
             let dc = display_col(&line, cp.col, m.tab_width);
             let (row, row_start) = if style.word_wrap {
-                wrap.row_of_pos(doc, *cp, m.tab_width)
+                wrap.row_of_pos(doc, cp, m.tab_width)
             } else {
                 (cp.line, 0)
             };
             let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w)
                 - x_of_display(ui, &expanded, row_start, m.font_size, m.char_w);
             let y = rect.y + row as f64 * m.line_h - scroll;
-            let wide = if i == 0 { 2.0 } else { 1.5 };
-            ui.fill(Rect::new(x, y + 1.0, wide, m.line_h - 2.0), pal.text);
+            // One pixel, exactly at the insertion point: the mono font
+            // has almost no side bearing, so a wider bar would overlap
+            // the next glyph's stem.
+            ui.fill(Rect::new(x, y + 1.0, 1.0, m.line_h - 2.0), pal.text);
         }
     }
     let _ = ui.ctx.restore();

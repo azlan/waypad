@@ -5477,6 +5477,25 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn caret_preview() {
+        let store = temp_store("caret");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("iiiiiiii\nMMMMMMMM\nWWWWWWWW\n");
+            doc.set_caret(Pos::new(1, 4), false);
+        }
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 520, 300).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 520.0, 300.0);
+        }
+        let mut f = std::fs::File::create("/tmp/waypad-caret.png").unwrap();
+        surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
+    #[ignore]
     fn wrap_preview() {
         let store = temp_store("wrapmd");
         let mut app = App::new(store, false, true, &[]);
