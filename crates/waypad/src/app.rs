@@ -225,6 +225,7 @@ pub enum Action {
     ToggleWordWrap,
     About,
     ActivateTab(usize, usize),
+    ReorderTab(usize, usize, usize),
     OpenRecent(usize),
     CloseOthers(usize, usize),
     CloseAllTabs,
@@ -260,6 +261,7 @@ struct FrameCtx<'a> {
     left_down: bool,
     middle_down: bool,
     column: &'a mut Option<(Pos, Pos)>,
+    tab_drag: &'a mut Option<(usize, usize, f64)>,
     blink: bool,
     active_pane: usize,
     modal: bool,
@@ -442,6 +444,7 @@ impl App {
             middle_down: false,
             column_drag: None,
             csd_active: false,
+            tab_drag: None,
             session_lock: lock,
             persist_enabled,
             sb_drag: None,
@@ -1454,6 +1457,22 @@ impl App {
                 }
                 self.session_dirty = true;
             }
+            Action::ReorderTab(p, from, to) => {
+                if p < self.panes.len() {
+                    let pane = &mut self.panes[p];
+                    if from < pane.tabs.len() && to < pane.tabs.len() {
+                        let tab = pane.tabs.remove(from);
+                        pane.tabs.insert(to, tab);
+                        pane.active = to;
+                        if let Some(d) = self.tab_drag.as_mut() {
+                            if d.0 == p {
+                                d.1 = to;
+                            }
+                        }
+                        self.session_dirty = true;
+                    }
+                }
+            }
             Action::ActivateTab(p, t) => {
                 if p < self.panes.len() && t < self.panes[p].tabs.len() {
                     self.panes[p].active = t;
@@ -1874,6 +1893,7 @@ impl App {
             let mut pending = self.pending_ensure;
             let mut sb_drag = self.sb_drag;
             let mut column_drag = self.column_drag;
+            let mut tab_drag = self.tab_drag;
             let active_pane = self.active_pane;
             let blink = self.blink_visible;
             let shift = self.shift_down;
@@ -1893,6 +1913,7 @@ impl App {
                     left_down,
                     middle_down: self.middle_down,
                     column: &mut column_drag,
+                    tab_drag: &mut tab_drag,
                     blink,
                     active_pane,
                     modal,
@@ -1906,6 +1927,10 @@ impl App {
             self.pending_ensure = pending;
             self.sb_drag = sb_drag;
             self.column_drag = column_drag;
+            self.tab_drag = tab_drag;
+            if ui.st.release.is_some() {
+                self.tab_drag = None;
+            }
             if ui.st.release.is_some() {
                 self.selecting = None;
             }
@@ -2406,6 +2431,20 @@ fn layout_walk(
 
 // ---------------------------------------------------------------- pane drawing
 
+/// Index a tab would be dropped on for pointer x, given the left
+/// edges and widths of the tabs (`None` if the slices differ).
+fn tab_index_at(lefts: &[f64], widths: &[f64], x: f64) -> usize {
+    if widths.is_empty() || lefts.len() != widths.len() {
+        return 0;
+    }
+    for (i, (l, w)) in lefts.iter().zip(widths).enumerate() {
+        if x < l + w / 2.0 {
+            return i;
+        }
+    }
+    widths.len() - 1
+}
+
 fn tab_title(tab: &Tab) -> String {
     tab.doc.title()
 }
@@ -2448,7 +2487,9 @@ fn draw_pane(
         pane.tab_scroll = 0.0;
     }
     let mut x = strip.x + 2.0 - pane.tab_scroll;
+    let mut tab_lefts: Vec<f64> = Vec::with_capacity(pane.tabs.len());
     for i in 0..pane.tabs.len() {
+        tab_lefts.push(x);
         let tw = widths[i];
         let tr = Rect::new(x, strip.y + 3.0, tw, strip.h - 3.0);
         if tr.right() > strip.x + 1.0 && tr.x < strip.right() - 30.0 {
@@ -2500,6 +2541,7 @@ fn draw_pane(
             }
             if ui.pressed(&format!("tab-{pane_idx}-{i}"), tr) {
                 fcx.actions.push(Action::ActivateTab(pane_idx, i));
+                *fcx.tab_drag = Some((pane_idx, i, ui.st.press.map(|p| p.0).unwrap_or(tr.x)));
             }
             if let Some((mx, my)) = ui.st.middle_press {
                 if tr.contains(mx, my) {
@@ -2529,6 +2571,20 @@ fn draw_pane(
             }
         }
         x += tw + 2.0;
+    }
+    // Dragging a tab past its neighbours reorders it live.
+    if fcx.left_down {
+        if let Some((dp, dt, sx)) = *fcx.tab_drag {
+            if dp == pane_idx && tab_lefts.len() == pane.tabs.len() {
+                let (px, _) = ui.st.pointer;
+                if (px - sx).abs() > 8.0 {
+                    let target = tab_index_at(&tab_lefts, &widths, px);
+                    if target != dt {
+                        fcx.actions.push(Action::ReorderTab(pane_idx, dt, target));
+                    }
+                }
+            }
+        }
     }
     let plus = Rect::new(strip.right() - 26.0, strip.y + 5.0, 20.0, strip.h - 10.0);
     if ui.button(&format!("newtab-{pane_idx}"), plus, "+", true) {
@@ -4050,6 +4106,30 @@ mod tests {
         app.menu_key(KEY_Escape);
         assert_eq!(app.ui.open_menu, None);
         assert_eq!(app.ui.menu_sel, None);
+    }
+
+    #[test]
+    fn tab_reorder_index() {
+        let lefts = [10.0, 110.0, 210.0];
+        let widths = [100.0, 100.0, 100.0];
+        assert_eq!(tab_index_at(&lefts, &widths, 5.0), 0);
+        assert_eq!(tab_index_at(&lefts, &widths, 59.0), 0);
+        assert_eq!(tab_index_at(&lefts, &widths, 61.0), 1);
+        assert_eq!(tab_index_at(&lefts, &widths, 999.0), 2);
+        assert_eq!(tab_index_at(&[], &[], 5.0), 0);
+    }
+
+    #[test]
+    fn reorder_tab_action() {
+        let store = temp_store("reorder");
+        let mut app = App::new(store, false, true, &[]);
+        app.new_tab_in(0);
+        app.panes[0].tabs[0].doc.insert("A");
+        app.panes[0].tabs[1].doc.insert("B");
+        app.exec_action(Action::ReorderTab(0, 1, 0));
+        assert_eq!(app.panes[0].tabs[0].doc.text(), "B");
+        assert_eq!(app.panes[0].tabs[1].doc.text(), "A");
+        assert_eq!(app.panes[0].active, 0);
     }
 
     #[test]

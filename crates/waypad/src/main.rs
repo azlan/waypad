@@ -176,6 +176,8 @@ pub struct App {
     pub column_drag: Option<(Pos, Pos)>,
     /// Draw our own titlebar (compositor has no server-side decorations).
     pub csd_active: bool,
+    /// Dragging a tab: (pane, current tab index, press x).
+    pub tab_drag: Option<(usize, usize, f64)>,
     /// Held for the process lifetime: the session-state flock.
     pub session_lock: Option<File>,
     /// False when another instance owns the state (or --no-session).
