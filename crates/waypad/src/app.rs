@@ -2920,7 +2920,10 @@ impl App {
                         if row.is_dir {
                             toggle_dir = Some(row.path);
                         } else {
-                            open_path = Some((row.path, ui.st.press_double));
+                            // self.press_double, not ui.st.press_double:
+                            // the UiState copy is filled after the
+                            // sidebar draws.
+                            open_path = Some((row.path, self.press_double));
                         }
                     }
                 }
@@ -7766,6 +7769,26 @@ mod tests {
             app.draw_frame(&ctx, 900.0, 600.0);
             let mut out = std::fs::File::create("/tmp/waypad-sidebar-preview.png").unwrap();
             surf.write_to_png(&mut out).unwrap();
+            // Double-clicking the same row pins the preview tab.
+            let row = app
+                .sidebar
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .position(|r| !r.is_dir)
+                .unwrap();
+            let y = app.panes[0].rect.y + 24.0 + row as f64 * 20.0 + 10.0;
+            app.press_double = true;
+            app.ui.on_press(60.0, y);
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+            let tab = app.panes[0]
+                .tabs
+                .iter()
+                .find(|t| t.doc(&app.docs).path.as_deref() == Some(f.as_path()))
+                .unwrap();
+            assert!(!tab.transient, "double-click pins the preview tab");
         }
         let mut f = std::fs::File::create("/tmp/waypad-sidebar.png").unwrap();
         surf.write_to_png(&mut f).unwrap();
