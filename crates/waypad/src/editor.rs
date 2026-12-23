@@ -655,7 +655,12 @@ pub fn pos_at_point(
     };
     let line_str = doc.buffer.line(line);
     let expanded = expand_tabs(&line_str, style.tab_width);
-    let target = (x - m.text_x + scroll_x).max(0.0);
+    let mut target = (x - m.text_x + scroll_x).max(0.0);
+    // A wrapped row starts at its first column, so the click offset is
+    // relative to that column, not to the line start.
+    if let Some((s, _)) = row_range {
+        target += x_of_display(ui, &expanded, s, style.font_size, m.char_w);
+    }
     // Monotonic x per column: binary search the nearest char boundary.
     let total = char_len(&line_str);
     let mut lo = 0usize;
@@ -886,8 +891,12 @@ pub fn draw(
         visible_max = visible_max.max(end);
         let line = doc.buffer.line(line_i);
         let expanded = expand_tabs(&line, m.tab_width);
+        // x is relative to the row's first column: a wrapped
+        // continuation row starts at the left margin, not at the
+        // absolute column x (which would push it off the right edge).
+        let row_x0 = x_of_display(ui, &expanded, start, m.font_size, m.char_w);
         let x_at = |ui: &Ui, dc: usize| {
-            m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w)
+            m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w) - row_x0
         };
         if active && caret_lines.contains(&line_i) {
             ui.fill_rgba(
@@ -1064,12 +1073,13 @@ pub fn draw(
             let line = doc.buffer.line(cp.line);
             let expanded = expand_tabs(&line, m.tab_width);
             let dc = display_col(&line, cp.col, m.tab_width);
-            let row = if style.word_wrap {
-                wrap.row_of_pos(doc, *cp, m.tab_width).0
+            let (row, row_start) = if style.word_wrap {
+                wrap.row_of_pos(doc, *cp, m.tab_width)
             } else {
-                cp.line
+                (cp.line, 0)
             };
-            let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w);
+            let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w)
+                - x_of_display(ui, &expanded, row_start, m.font_size, m.char_w);
             let y = rect.y + row as f64 * m.line_h - scroll;
             let wide = if i == 0 { 2.0 } else { 1.5 };
             ui.fill(Rect::new(x, y + 1.0, wide, m.line_h - 2.0), pal.text);
@@ -1807,6 +1817,66 @@ mod tests {
             "off-screen long line leaked into the width: {}",
             width.visible_max()
         );
+    }
+
+    #[test]
+    fn wrapped_rows_paint_from_the_left_margin() {
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 520, 240).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = crate::ui::UiState::new();
+        let mut ui = Ui::new(&ctx, &mut st);
+        // One long unbroken line: every visual row is a hard wrap.
+        let doc = Document::from_text("t", &"x".repeat(300), None);
+        let rect = Rect::new(0.0, 0.0, 520.0, 240.0);
+        let mut style = EditorStyle::default();
+        style.word_wrap = true;
+        let m = metrics(&ui, &doc, rect, &style);
+        let mut wrap = WrapCache::new();
+        let mut width = WidthCache::new();
+        draw(
+            &mut ui,
+            &doc,
+            &[],
+            rect,
+            0.0,
+            0.0,
+            &style,
+            false,
+            false,
+            None,
+            &mut wrap,
+            &mut width,
+            false,
+            &std::collections::BTreeSet::new(),
+        );
+        drop(ui);
+        drop(ctx);
+        surf.flush();
+        let rows = wrap.total_rows();
+        assert!(rows > 2, "line should wrap over several rows, got {rows}");
+        // Every row must paint glyphs at the left margin. With the old
+        // absolute-x drawing, continuation rows started at
+        // start * char_w and the left margin stayed empty.
+        let stride = surf.stride() as usize;
+        let bytes: Vec<u8> = surf.data().unwrap().to_vec();
+        let px = |x: usize, y: usize| -> u32 {
+            let o = y * stride + x * 4;
+            u32::from_ne_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        };
+        let bg = px(m.text_x as usize + 2, 2);
+        let mut painted_rows = Vec::new();
+        for r in 0..rows.min((rect.h / m.line_h) as usize) {
+            let y0 = (r as f64 * m.line_h) as usize + 1;
+            let y1 = ((r as f64 + 1.0) * m.line_h) as usize - 1;
+            let painted = (y0..y1)
+                .any(|y| (m.text_x as usize..m.text_x as usize + 40).any(|x| px(x, y) != bg));
+            painted_rows.push(painted);
+        }
+        for (r, painted) in painted_rows.iter().enumerate() {
+            assert!(painted, "visual row {r} has no text at the left margin");
+        }
+        let mut f = std::fs::File::create("/tmp/waypad-wrap.png").unwrap();
+        surf.write_to_png(&mut f).unwrap();
     }
 
     #[test]

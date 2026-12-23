@@ -875,7 +875,12 @@ fn lex_markdown(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)>
         return vec![(0, len, TokenKind::Comment)];
     }
     if chars[first..].starts_with(&['-']) || chars[first..].starts_with(&['*']) {
-        return vec![(0, (first + 1).min(len), TokenKind::Operator)];
+        let mark = (first + 1).min(len);
+        let mut out = vec![(0, mark, TokenKind::Operator)];
+        if mark < len {
+            out.push((mark, len, TokenKind::Plain));
+        }
+        return out;
     }
     // Inline `code` spans.
     let mut out = Vec::new();
@@ -891,10 +896,21 @@ fn lex_markdown(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)>
         }
         i += 1;
     }
-    if out.is_empty() {
-        out.push((0, len, TokenKind::Plain));
+    // The renderer paints each span as-is, so the spans must cover
+    // the whole line: fill the gaps between styled spans with plain.
+    let mut filled = Vec::with_capacity(out.len() * 2 + 1);
+    let mut pos = 0;
+    for (s, e, kind) in out {
+        if s > pos {
+            filled.push((pos, s, TokenKind::Plain));
+        }
+        filled.push((s, e, kind));
+        pos = e;
     }
-    out
+    if pos < len || filled.is_empty() {
+        filled.push((pos, len, TokenKind::Plain));
+    }
+    filled
 }
 
 /// HTML/XML: tags, attribute strings, comments.
@@ -1165,6 +1181,27 @@ mod tests {
             lex_line(Lang::Markdown, "# Title", &mut st)[0].2,
             TokenKind::Keyword
         );
+    }
+
+    #[test]
+    fn markdown_spans_cover_the_line() {
+        // The renderer paints spans as-is: a gap means invisible text.
+        for line in [
+            "- First item with a description",
+            "  * nested item",
+            "text with `code` in the middle",
+            "`only code`",
+            "plain text",
+        ] {
+            let mut st = LexState::default();
+            let spans = lex_line(Lang::Markdown, line, &mut st);
+            let len = line.chars().count();
+            assert_eq!(spans.first().unwrap().0, 0, "{line:?}");
+            assert_eq!(spans.last().unwrap().1, len, "{line:?}");
+            for pair in spans.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0, "gap in {line:?}: {spans:?}");
+            }
+        }
     }
 
     #[test]

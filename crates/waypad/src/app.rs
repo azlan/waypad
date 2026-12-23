@@ -5453,6 +5453,28 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn wrap_preview() {
+        let store = temp_store("wrapmd");
+        let mut app = App::new(store, false, true, &[]);
+        app.settings.word_wrap = true;
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("## Controls\n\n- First item with a fairly long description that must wrap around the view width.\n- Second item, also long enough to wrap because the window is narrow.\n- Third one.\n");
+            doc.path = Some(std::path::PathBuf::from("/tmp/controls.md"));
+            doc.anchor = Some(Pos::new(2, 0));
+            doc.caret = Pos::new(4, 12);
+        }
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 520, 300).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 520.0, 300.0);
+        }
+        let mut f = std::fs::File::create("/tmp/waypad-wrap.png").unwrap();
+        surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
     fn screenshot_scene() {
         let store = temp_store("shot");
         let mut app = App::new(store, false, true, &[]);
