@@ -95,6 +95,10 @@ pub struct Pane {
     pub active: usize,
     /// Horizontal offset of the tab strip when tabs overflow.
     pub tab_scroll: f64,
+    /// Read-only mirror of another pane's tab: (source pane, doc id).
+    pub mirror: Option<(usize, String)>,
+    pub mirror_scroll: f64,
+    pub mirror_scroll_x: f64,
     // Computed every frame:
     pub rect: Rect,
     pub strip_rect: Rect,
@@ -107,6 +111,9 @@ impl Default for Pane {
             tabs: Vec::new(),
             active: 0,
             tab_scroll: 0.0,
+            mirror: None,
+            mirror_scroll: 0.0,
+            mirror_scroll_x: 0.0,
             rect: Rect::default(),
             strip_rect: Rect::default(),
             editor_rect: Rect::default(),
@@ -249,6 +256,7 @@ pub enum Action {
     SplitColumn,
     ClosePane,
     MoveTabOther,
+    MirrorToOtherView,
     NextTab,
     PrevTab,
     ToggleLineNumbers,
@@ -856,6 +864,13 @@ impl App {
             .unwrap_or(LayoutNode::Leaf { pane: 0 });
         self.layout.renumber(pane_idx);
         self.panes.remove(pane_idx);
+        for p in &mut self.panes {
+            match p.mirror.clone() {
+                Some((src, _)) if src == pane_idx => p.mirror = None,
+                Some((src, id)) if src > pane_idx => p.mirror = Some((src - 1, id)),
+                _ => {}
+            }
+        }
         if pane_idx < self.active_pane {
             self.active_pane -= 1;
         }
@@ -873,6 +888,10 @@ impl App {
     /// Close the active pane by merging its tabs into another pane.
     fn merge_pane(&mut self) {
         if self.panes.len() <= 1 {
+            return;
+        }
+        if self.panes[self.active_pane].mirror.is_some() {
+            self.panes[self.active_pane].mirror = None;
             return;
         }
         let src = self.active_pane;
@@ -1134,7 +1153,10 @@ impl App {
         }
         for (i, p) in self.panes.iter().enumerate() {
             if p.rect.contains(x, y) {
-                self.active_pane = i;
+                self.active_pane = match p.mirror {
+                    Some((src, _)) if src < self.panes.len() => src,
+                    _ => i,
+                };
             }
         }
     }
@@ -1650,6 +1672,31 @@ impl App {
             Action::SplitColumn => self.split_pane(SplitDir::Column),
             Action::ClosePane => self.merge_pane(),
             Action::MoveTabOther => self.move_tab_to_other(),
+            Action::MirrorToOtherView => {
+                if self.panes.len() > 1 {
+                    let src = self.active_pane;
+                    let Some(id) = self.panes[src]
+                        .tabs
+                        .get(self.panes[src].active)
+                        .map(|t| t.doc.id.clone())
+                    else {
+                        return;
+                    };
+                    let target = self
+                        .layout
+                        .leaves()
+                        .into_iter()
+                        .find(|p| *p != src)
+                        .unwrap_or(0);
+                    if self.panes[target].mirror == Some((src, id.clone())) {
+                        self.panes[target].mirror = None;
+                    } else {
+                        self.panes[target].mirror = Some((src, id));
+                        self.panes[target].mirror_scroll = 0.0;
+                        self.active_pane = src;
+                    }
+                }
+            }
             Action::NextTab => self.cycle_tab(1),
             Action::PrevTab => self.cycle_tab(-1),
             Action::ToggleLineNumbers => {
@@ -1762,8 +1809,20 @@ impl App {
             }
             Action::NextPane | Action::PrevPane => {
                 let forward = matches!(action, Action::NextPane);
-                let leaves = self.layout.leaves();
-                self.active_pane = next_pane(&leaves, self.active_pane, forward);
+                let leaves: Vec<usize> = self
+                    .layout
+                    .leaves()
+                    .into_iter()
+                    .filter(|p| {
+                        self.panes
+                            .get(*p)
+                            .map(|x| x.mirror.is_none())
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if !leaves.is_empty() {
+                    self.active_pane = next_pane(&leaves, self.active_pane, forward);
+                }
                 self.pending_ensure = true;
             }
             Action::Reload => {
@@ -2315,8 +2374,31 @@ impl App {
                     modal,
                     multi_pane: self.panes.len() > 1,
                 };
-                for (pi, pane) in self.panes.iter_mut().enumerate() {
-                    draw_pane(&mut ui, pane, pi, &style, find_matches, &mut fcx);
+                for pi in 0..self.panes.len() {
+                    let mirror = self.panes[pi].mirror.clone();
+                    if let Some((src_pane, src_id)) = mirror {
+                        if src_pane < self.panes.len() && src_pane != pi {
+                            // Disjoint borrows: mirror pane + its source.
+                            let (a, b) = if pi < src_pane {
+                                let (l, r) = self.panes.split_at_mut(src_pane);
+                                (&mut l[pi], &mut r[0])
+                            } else {
+                                let (l, r) = self.panes.split_at_mut(pi);
+                                (&mut r[0], &mut l[src_pane])
+                            };
+                            draw_mirror(&mut ui, a, b, &src_id, &style);
+                            continue;
+                        }
+                        self.panes[pi].mirror = None;
+                    }
+                    draw_pane(
+                        &mut ui,
+                        &mut self.panes[pi],
+                        pi,
+                        &style,
+                        find_matches,
+                        &mut fcx,
+                    );
                 }
             }
             self.selecting = selecting;
@@ -2641,6 +2723,7 @@ impl App {
                     MenuItem::action("Next Tab", "Ctrl+Tab"),
                     MenuItem::action("Previous Tab", "Ctrl+Shift+Tab"),
                     MenuItem::action_enabled("Move to Other View", "", multi_pane),
+                    MenuItem::action_enabled("Mirror to Other View", "", multi_pane),
                 ],
             },
             MenuDef {
@@ -2929,6 +3012,83 @@ fn tab_title(tab: &Tab) -> String {
 
 fn tab_width(ui: &Ui, tab: &Tab) -> f64 {
     (ui.measure(&tab_title(tab), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
+}
+
+/// Read-only mirror of another pane's document (same buffer, second
+/// view). Scrolls independently; clicking the pane focuses the source.
+fn draw_mirror(
+    ui: &mut Ui,
+    mirror: &mut Pane,
+    source: &mut Pane,
+    src_id: &str,
+    style: &EditorStyle,
+) {
+    let strip = mirror.strip_rect;
+    let editor_rect = mirror.editor_rect;
+    ui.fill(strip, ui.st.palette.window);
+    ui.hline(
+        strip.x,
+        strip.right(),
+        strip.bottom() - 0.5,
+        ui.st.palette.border,
+    );
+    let title = source
+        .tabs
+        .iter()
+        .find(|t| t.doc.id == src_id)
+        .map(|t| t.doc.title())
+        .unwrap_or_else(|| "(closed)".to_string());
+    let label = format!("⇄ {title}");
+    let shown = elide(ui, &label, FontKind::Sans, 13.0, (strip.w - 40.0).max(10.0));
+    ui.text(
+        strip.x + 10.0,
+        ui.line_top(strip, 13.0),
+        &shown,
+        FontKind::Sans,
+        13.0,
+        ui.st.palette.text_dim,
+    );
+    let cr = Rect::new(strip.right() - 25.0, strip.y + 6.0, 18.0, 18.0);
+    if ui.button(&format!("unmirror-{src_id}"), cr, "×", true) {
+        mirror.mirror = None;
+        return;
+    }
+    let Some(tab_i) = source.tabs.iter().position(|t| t.doc.id == src_id) else {
+        ui.fill(editor_rect, ui.st.palette.field_bg);
+        return;
+    };
+    let tab = &mut source.tabs[tab_i];
+    let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+    let max = editor::max_scroll(ui, &tab.doc, editor_rect, style, &mut tab.wrap);
+    if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
+        mirror.mirror_scroll -= ui.st.wheel as f64 * m.line_h * 3.0;
+        ui.st.wheel = 0;
+    }
+    mirror.mirror_scroll = mirror.mirror_scroll.clamp(0.0, max);
+    let lang = tab
+        .lang
+        .unwrap_or_else(|| crate::syntax::detect(tab.doc.path.as_deref()));
+    let syn = if lang == crate::syntax::Lang::Plain {
+        None
+    } else {
+        Some((lang, &mut tab.lex))
+    };
+    editor::draw(
+        ui,
+        &tab.doc,
+        &[],
+        editor_rect,
+        mirror.mirror_scroll,
+        mirror.mirror_scroll_x,
+        style,
+        false,
+        false,
+        syn,
+        &mut tab.wrap,
+        &mut tab.width,
+        tab.large,
+        &tab.bookmarks,
+    );
 }
 
 fn draw_pane(
@@ -4166,6 +4326,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Tabs", "Next Tab") => Action::NextTab,
         ("Tabs", "Previous Tab") => Action::PrevTab,
         ("Tabs", "Move to Other View") => Action::MoveTabOther,
+        ("Tabs", "Mirror to Other View") => Action::MirrorToOtherView,
         ("Encoding", "UTF-8") => Action::SetEncoding(waypad_core::Encoding::Utf8),
         ("Encoding", "UTF-16 LE") => Action::SetEncoding(waypad_core::Encoding::Utf16Le),
         ("Encoding", "UTF-16 BE") => Action::SetEncoding(waypad_core::Encoding::Utf16Be),
