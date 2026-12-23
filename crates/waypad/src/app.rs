@@ -5329,10 +5329,15 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         } else {
             e.name.clone()
         };
+        // Size of the visible row only: listing never stats files.
         let size_s = if e.is_dir {
             String::new()
         } else {
-            format_size(e.size)
+            format_size(
+                std::fs::metadata(picker.dir.join(&e.name))
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+            )
         };
         let size_w = ui.measure(&size_s, FontKind::Sans, 12.0);
         // Keep the name clear of the size column.

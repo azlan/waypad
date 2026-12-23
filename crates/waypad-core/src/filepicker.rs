@@ -116,12 +116,14 @@ impl FilePicker {
                             return None;
                         }
                         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                        let size = if is_dir {
-                            0
-                        } else {
-                            e.metadata().map(|m| m.len()).unwrap_or(0)
-                        };
-                        Some(Entry { name, is_dir, size })
+                        // No stat per entry here: a 4000-file dir
+                        // costs tens of ms. Sizes are filled lazily
+                        // (see `set_sort` and the picker drawing).
+                        Some(Entry {
+                            name,
+                            is_dir,
+                            size: 0,
+                        })
                     })
                     .collect();
                 if let Some(field) = self.sort_field {
@@ -150,6 +152,17 @@ impl FilePicker {
     /// picking the active column again flips the direction. The
     /// selection follows its entry to the new position.
     pub fn set_sort(&mut self, field: SortField) {
+        if field == SortField::Size {
+            // Sizes were skipped while listing: one stat pass, only
+            // when the user actually asks to sort by size.
+            for e in &mut self.entries {
+                if !e.is_dir {
+                    e.size = std::fs::metadata(self.dir.join(&e.name))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                }
+            }
+        }
         if self.sort_field == Some(field) {
             self.sort_ascending = !self.sort_ascending;
         } else {
@@ -267,9 +280,13 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, vec!["..", "A.txt", "b.txt", "sub"]);
         assert_eq!(p.sort_field, None);
-        let size = |n: &str| p.entries.iter().find(|e| e.name == n).unwrap().size;
-        assert_eq!(size("b.txt"), 1);
-        assert_eq!(size("A.txt"), 1);
+        // Sizes are lazily filled: zero until a Size sort asks.
+        let size = |p: &FilePicker, n: &str| p.entries.iter().find(|e| e.name == n).unwrap().size;
+        assert_eq!(size(&p, "b.txt"), 0);
+        let mut p = p;
+        p.set_sort(SortField::Size);
+        assert_eq!(size(&p, "b.txt"), 1);
+        assert_eq!(size(&p, "A.txt"), 1);
         assert!(p.entries.iter().find(|e| e.name == "sub").unwrap().is_dir);
         let _ = std::fs::remove_dir_all(d);
     }
@@ -343,6 +360,16 @@ mod tests {
         );
         assert_eq!(p.entries[p.selected.unwrap()].name, "big.txt");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    #[ignore]
+    fn picker_listing_perf() {
+        for dir in ["/usr/bin", "/usr/lib64"] {
+            let t = std::time::Instant::now();
+            let p = FilePicker::new(PathBuf::from(dir));
+            eprintln!("{}: {} entries in {:?}", dir, p.entries.len(), t.elapsed());
+        }
     }
 
     #[test]
