@@ -166,6 +166,37 @@ preview threshold and a read-only preview path). Syntax highlighting is a hand-w
 suggested tree-sitter as a possible future replacement for accurate,
 incremental highlighting.
 
+## Shared-document migration plan (Tab.doc -> DocId)
+
+State: `DocumentStore` (core, reference-counted `DocId` handles) is
+implemented and tested; an interactive read-only mirror pane renders a
+second view of the same document with independent scrolling; document
+access is centralized in `App::tab_doc`/`tab_doc_mut`.
+
+Remaining work (one slice per commit, suite green after each):
+1. Add `docs: DocumentStore` to `App` and open every tab document into
+   it in `App::new`/`open_path`, keeping `Tab.doc` as the source field
+   for now (store holds a second reference is impossible - instead
+   start by moving only *new* tabs and dual-resolving in the accessors).
+2. Change `Tab.doc: Document` to `Tab.doc_id: DocId`; `tab_doc`/
+   `tab_doc_mut` resolve through `self.docs`. This is the big step:
+   ~93 direct `.doc.` accesses in `app.rs` (plus `draw_pane`,
+   `draw_mirror`, `session_snapshot`, `save_tab`, `reload_tab`,
+   `autosave`, `shutdown`, `restore_tab`).
+3. Free functions take `docs: &mut DocumentStore` next to `pane:
+   &mut Pane`; panes and docs are disjoint `App` fields, so borrows
+   coexist. Mirrors keep using `split_at_mut` for two panes.
+4. Session snapshot resolves `doc_id` per tab; restore opens files into
+   the store (preview/read-only tabs too).
+5. Closing a tab releases the handle; the reopen history keeps one
+   reference until evicted.
+6. Tests construct documents through the store (`DocumentStore::add`).
+
+Borrow gotchas found so far: `active_doc`/`active_doc_mut` must read the
+pane's active index before mutating; `close_tab_now` removes the Tab
+before touching the document; the mirror already solves two-pane
+borrows with `split_at_mut`.
+
 ## Conventions
 
 - Rust 2021, `cargo fmt` style, no `unsafe` except the Wayland/FFI
