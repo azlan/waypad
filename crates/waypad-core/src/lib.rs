@@ -19,7 +19,9 @@ pub mod search;
 pub mod session;
 
 pub use buffer::{Pos, TextBuffer};
-pub use document::{CaseMode, Document, EditSpan, Encoding, LineEnding, Movement};
+pub use document::{
+    text_stats, CaseMode, Document, EditSpan, Encoding, LineEnding, Movement, TextStats,
+};
 pub use findfiles::{find_in_files, Hit, SearchOptions};
 pub use largefile::{LargeFile, LineIndex, LineView, MappedFile};
 pub use multicursor::Cursor;

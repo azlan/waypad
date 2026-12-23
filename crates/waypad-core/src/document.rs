@@ -198,6 +198,25 @@ impl LineEnding {
     }
 }
 
+/// Simple document statistics (shown by the Statistics dialog).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextStats {
+    pub lines: usize,
+    pub words: usize,
+    pub chars: usize,
+    pub chars_no_spaces: usize,
+}
+
+/// Count lines (buffer semantics), words, chars and non-space chars.
+pub fn text_stats(text: &str) -> TextStats {
+    TextStats {
+        lines: text.split('\n').count(),
+        words: text.split_whitespace().count(),
+        chars: text.chars().count(),
+        chars_no_spaces: text.chars().filter(|c| !c.is_whitespace()).count(),
+    }
+}
+
 /// Line-level extent of the last edit: view caches (word wrap) use it
 /// to update only the affected rows instead of rescanning the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1387,6 +1406,29 @@ mod tests {
         assert_eq!(d.path.as_deref(), Some(orig.as_path()));
         assert!(d.dirty);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_statistics() {
+        let st = text_stats("");
+        assert_eq!(st.lines, 1);
+        assert_eq!(
+            st,
+            TextStats {
+                lines: 1,
+                words: 0,
+                chars: 0,
+                chars_no_spaces: 0
+            }
+        );
+        let st = text_stats("hello world\nsecond  line\n");
+        assert_eq!(st.lines, 3);
+        assert_eq!(st.words, 4);
+        assert_eq!(st.chars, 25);
+        assert_eq!(st.chars_no_spaces, 20);
+        let st = text_stats("héllo");
+        assert_eq!(st.chars, 5);
+        assert_eq!(st.words, 1);
     }
 
     #[test]

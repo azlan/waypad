@@ -265,6 +265,7 @@ pub enum Action {
     Reload,
     SaveAll,
     SaveCopy,
+    DocStats,
     NextPane,
     PrevPane,
     ReopenClosedTab,
@@ -1708,6 +1709,23 @@ impl App {
                     self.backup_due = true;
                 }
             }
+            Action::DocStats => {
+                if let Some(doc) = self.active_doc() {
+                    let st = waypad_core::text_stats(&doc.text());
+                    self.dialog = Some(Dialog::Message {
+                        title: "Document Statistics".into(),
+                        text: format!(
+                            "Lines: {}\nWords: {}\nCharacters: {}\nCharacters (no spaces): {}\n\nEncoding: {}   Line endings: {}",
+                            st.lines,
+                            st.words,
+                            st.chars,
+                            st.chars_no_spaces,
+                            doc.encoding.label(),
+                            doc.line_ending.label()
+                        ),
+                    });
+                }
+            }
             Action::SaveCopy => {
                 let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
                 let title = self.panes[pi].tabs[ti].doc.title();
@@ -2578,6 +2596,8 @@ impl App {
                     MenuItem::action("Trim Trailing Whitespace", ""),
                     MenuItem::sep(),
                     MenuItem::action("Insert Date/Time", "F5"),
+                    MenuItem::sep(),
+                    MenuItem::action("Document Statistics", ""),
                     MenuItem::sep(),
                     MenuItem::action("Find...", "Ctrl+F"),
                     MenuItem::action("Replace...", "Ctrl+H"),
@@ -4129,6 +4149,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Sort Lines Descending") => Action::SortDesc,
         ("Edit", "Trim Trailing Whitespace") => Action::TrimWhitespace,
         ("Edit", "Insert Date/Time") => Action::InsertDateTime,
+        ("Edit", "Document Statistics") => Action::DocStats,
         ("Edit", "Find...") => Action::Find,
         ("Edit", "Replace...") => Action::Replace,
         ("Edit", "Go to Line...") => Action::Goto,
