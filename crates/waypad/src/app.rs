@@ -2572,6 +2572,9 @@ impl App {
                 ui.st.wheel_x = 0;
             }
             let press_double = std::mem::take(&mut self.press_double);
+            // The dialog (drawn later this frame) reads the double
+            // state from UiState, like press_claimed.
+            ui.st.press_double = press_double;
             let mut selecting = self.selecting;
             let mut pending = self.pending_ensure;
             let mut sb_drag = self.sb_drag;
@@ -2792,6 +2795,7 @@ impl App {
                 self.set_clipboard(&qh, text);
             }
         }
+        let dialog_acted = !matches!(dialog_action, DialogAction::None);
         self.dialog = match dialog_action {
             DialogAction::None => dialog_taken,
             DialogAction::Close => {
@@ -2854,8 +2858,16 @@ impl App {
                 self.dialog.take()
             }
         };
+        // Dialog/menu actions execute after this frame was drawn, so
+        // what they changed is not on screen yet. Re-mark dirty so
+        // the next loop iteration presents it immediately instead of
+        // waiting for the next input event (the perceived open lag).
+        let acted = dialog_acted || !actions.is_empty();
         for a in actions {
             self.exec_action(a);
+        }
+        if acted {
+            self.mark_dirty();
         }
         // Window title follows the active tab.
         let title = match self.active_doc() {
@@ -4902,6 +4914,17 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
             *list_scroll = 0.0;
         } else {
             *name = e.name.clone();
+            // Double-click opens straight away (Open mode only: in
+            // Save modes a double-click must not overwrite a file
+            // without the user pressing Save deliberately).
+            if ui.st.press_double && *mode == FileMode::Open {
+                return DialogAction::FileChosen {
+                    path: picker.dir.join(&e.name),
+                    mode: *mode,
+                    target: *target,
+                    close_after: *close_after,
+                };
+            }
         }
     }
     let fr = Rect::new(
@@ -6130,6 +6153,99 @@ mod tests {
         }
         let mut f = std::fs::File::create("/tmp/waypad-filepicker.png").unwrap();
         surf.write_to_png(&mut f).unwrap();
+    }
+
+    fn picker_test_app(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-picker-{tag}-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        let store = temp_store(tag);
+        let mut app = App::new(store, false, true, &[]);
+        app.dialog = Some(Dialog::FilePicker {
+            picker: waypad_core::filepicker::FilePicker::new(dir.clone()),
+            mode: FileMode::Open,
+            target: None,
+            name: String::new(),
+            list_scroll: 0.0,
+            close_after: false,
+        });
+        (app, dir)
+    }
+
+    // Picker geometry at 800x600 (560x480 dialog centred): the
+    // "hello.txt" row (entry 1, after "..") and the Open button.
+    const PICKER_ROW: (f64, f64) = (400.0, 149.0);
+    const PICKER_OPEN: (f64, f64) = (538.0, 511.0);
+
+    #[test]
+    fn picker_single_click_selects_double_click_opens() {
+        let (mut app, dir) = picker_test_app("dblopen");
+        let file = dir.join("hello.txt");
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        // Single click: selects the file and fills the name field,
+        // the dialog stays open.
+        app.ui.on_press(PICKER_ROW.0, PICKER_ROW.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        match &app.dialog {
+            Some(Dialog::FilePicker { name, .. }) => assert_eq!(name, "hello.txt"),
+            _ => panic!("picker should stay open after a single click"),
+        }
+        assert_ne!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(file.as_path())
+        );
+        // Double-click (a press whose double flag is set): opens the
+        // file immediately.
+        app.press_double = true;
+        app.ui.on_press(PICKER_ROW.0, PICKER_ROW.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(app.dialog.is_none(), "double-click closes the picker");
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(file.as_path())
+        );
+        assert_eq!(app.active_doc().unwrap().text(), "hello\n");
+        // The frame that opened the file was drawn before the open
+        // executed, so a follow-up frame must already be scheduled
+        // (otherwise the new tab waits for the next input event).
+        assert!(app.dirty, "opening must schedule a redraw");
+        // ...and that follow-up frame terminates (no redraw loop).
+        app.dirty = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(!app.dirty, "a quiet frame must not schedule another");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_open_button_opens_and_schedules_redraw() {
+        let (mut app, dir) = picker_test_app("openbtn");
+        let file = dir.join("hello.txt");
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_press(PICKER_ROW.0, PICKER_ROW.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        // Buttons arm on press and fire on release inside.
+        app.ui.on_press(PICKER_OPEN.0, PICKER_OPEN.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(PICKER_OPEN.0, PICKER_OPEN.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(file.as_path())
+        );
+        assert!(app.dirty, "opening must schedule a redraw");
+        app.dirty = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(!app.dirty, "a quiet frame must not schedule another");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

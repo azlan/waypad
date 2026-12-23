@@ -146,6 +146,9 @@ pub struct UiState {
     pub middle_press: Option<(f64, f64)>,
     pub release: Option<(f64, f64)>,
     pub press_claimed: bool,
+    /// This frame's press was the second half of a double-click
+    /// (set by the app from its own click tracking).
+    pub press_double: bool,
     pub active: Option<String>,
     pub wheel: i64,
     pub wheel_x: i64,
@@ -367,6 +370,7 @@ impl<'a> Ui<'a> {
         self.st.text_rects.clear();
         self.st.click_rects.clear();
         self.st.press_claimed = false;
+        self.st.press_double = false;
         self.st.claim_priority = false;
     }
 
