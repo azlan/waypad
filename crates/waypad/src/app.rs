@@ -214,6 +214,9 @@ pub enum Dialog {
         list_scroll: f64,
         /// Close the tab after saving (save-and-close flow).
         close_after: bool,
+        /// The second press of a double-click that navigated a
+        /// directory must not act on the freshly listed row.
+        suppress_double: bool,
     },
 }
 
@@ -820,6 +823,10 @@ impl App {
             find_cache_key: None,
             drop_offer: None,
             drop_mimes: Vec::new(),
+            pending_source_actions: None,
+            drop_source_actions: None,
+            drop_action: None,
+            discard_compositor_session: false,
         };
         app.active_pane = app.active_pane.min(app.panes.len() - 1);
         for pane in &mut app.panes {
@@ -1219,6 +1226,7 @@ impl App {
             name: String::new(),
             list_scroll: 0.0,
             close_after: false,
+            suppress_double: false,
         });
     }
 
@@ -1231,6 +1239,7 @@ impl App {
             name: String::new(),
             list_scroll: 0.0,
             close_after: false,
+            suppress_double: false,
         });
         self.ui.focus_field("fp_name", 0, true);
     }
@@ -1258,6 +1267,7 @@ impl App {
             name,
             list_scroll: 0.0,
             close_after: false,
+            suppress_double: false,
         });
         self.ui.focus_field("fp_name", len, true);
     }
@@ -1645,6 +1655,12 @@ impl App {
         let doc_id = src_tab.doc_id;
         let rev = src_tab.doc(&self.docs).revision;
         let backup = src_tab.backup.clone();
+        let lang = src_tab.lang;
+        let large = src_tab.large;
+        let scroll = src_tab.scroll;
+        let scroll_x = src_tab.scroll_x;
+        let src_preview = src_tab.preview.is_some();
+        let src_path = src_tab.doc(&self.docs).path.clone();
         let target = self
             .layout
             .leaves()
@@ -1675,6 +1691,15 @@ impl App {
         } else if self.docs.acquire(doc_id).is_some() {
             let mut tab = Tab::new(doc_id, rev);
             tab.backup = backup;
+            tab.lang = lang;
+            tab.large = large || src_preview;
+            tab.scroll = scroll;
+            tab.scroll_x = scroll_x;
+            if src_preview {
+                tab.preview = src_path
+                    .as_deref()
+                    .and_then(|p| waypad_core::LineView::open(p, 1).ok());
+            }
             self.panes[target].tabs.push(tab);
             self.panes[target].active = self.panes[target].tabs.len() - 1;
             self.session_dirty = true;
@@ -2048,6 +2073,11 @@ impl App {
     }
     pub fn on_pointer_press(&mut self, x: f64, y: f64, double: bool) {
         self.press_double = double;
+        // A menu, context menu or modal dialog owns the press; it must
+        // not switch the active pane or start a splitter drag behind it.
+        if self.dialog.is_some() || self.ui.open_menu.is_some() || self.ctx_menu.is_some() {
+            return;
+        }
         if let Some(sp) = self.splitter_at(x, y) {
             self.dragging_split = Some(sp.path);
             return;
@@ -2441,21 +2471,13 @@ impl App {
                 self.reset_blink();
             }
             EditEffect::Copy => {
-                let text = self
-                    .panes
-                    .get(self.active_pane)
-                    .and_then(|p| p.tabs.get(p.active))
-                    .map(|t| t.doc(&self.docs).text_for_clipboard());
+                let text = self.selected_or_line_text();
                 if let Some(t) = text {
                     self.set_clipboard(qh, t);
                 }
             }
             EditEffect::Cut => {
-                let text = self
-                    .panes
-                    .get(self.active_pane)
-                    .and_then(|p| p.tabs.get(p.active))
-                    .map(|t| t.doc(&self.docs).text_for_clipboard());
+                let text = self.selected_or_line_text();
                 if let Some(t) = text {
                     self.set_clipboard(qh, t);
                     if let Some(doc) = self.active_doc_mut() {
@@ -2490,6 +2512,19 @@ impl App {
             EditEffect::Goto => self.goto_dialog(),
             EditEffect::NotHandled => {}
         }
+    }
+
+    /// Clipboard text for keyboard copy/cut: every selection (joined
+    /// by newlines) when any exists, otherwise the caret line.
+    fn selected_or_line_text(&self) -> Option<String> {
+        self.panes
+            .get(self.active_pane)
+            .and_then(|p| p.tabs.get(p.active))
+            .map(|t| {
+                let d = t.doc(&self.docs);
+                d.all_selected_text()
+                    .unwrap_or_else(|| d.text_for_clipboard())
+            })
     }
 
     fn open_find(&mut self, replace: bool) {
@@ -2586,13 +2621,17 @@ impl App {
             Action::Quit => self.request_quit(),
             Action::Undo => {
                 if let Some(d) = self.active_doc_mut() {
-                    d.undo();
+                    if d.undo() {
+                        self.backup_due = true;
+                    }
                 }
                 self.pending_ensure = true;
             }
             Action::Redo => {
                 if let Some(d) = self.active_doc_mut() {
-                    d.redo();
+                    if d.redo() {
+                        self.backup_due = true;
+                    }
                 }
                 self.pending_ensure = true;
             }
@@ -2611,6 +2650,7 @@ impl App {
                     if let Some(d) = self.active_doc_mut() {
                         d.delete_selection();
                     }
+                    self.backup_due = true;
                 }
             }
             Action::Paste => {
@@ -2761,7 +2801,7 @@ impl App {
             }
             Action::DocStats => {
                 if let Some(doc) = self.active_doc() {
-                    let st = waypad_core::text_stats(&doc.text());
+                    let st = doc.stats();
                     self.dialog = Some(Dialog::Message {
                         title: "Document Statistics".into(),
                         text: format!(
@@ -3284,6 +3324,7 @@ impl App {
     /// state, as before.
     fn discard_window_state(&mut self) {
         let backups = self.own_backup_names();
+        self.discard_compositor_session = true;
         if self.window_id.is_some() {
             self.store.remove_window_state(self.effective_window_id());
         } else if self.session_lock.is_some() {
@@ -3839,7 +3880,7 @@ impl App {
         }
         let dialog_acted = !matches!(dialog_action, DialogAction::None);
         self.dialog = match dialog_action {
-            DialogAction::None => dialog_taken,
+            DialogAction::None => self.dialog.take().or(dialog_taken),
             DialogAction::Close => {
                 self.ui.focus = None;
                 self.pending_close_window_save = false;
@@ -4961,9 +5002,11 @@ fn draw_pane(
                 }
             }
         }
-        // Right-click opens the editor context menu.
+        // Right-click opens the editor context menu and targets the
+        // pane/tab that was clicked, not whichever pane had focus.
         if let Some((px, py)) = ui.st.right_press {
             if editor_rect.contains(px, py) && !fcx.modal {
+                fcx.actions.push(Action::ActivateTab(pane_idx, i));
                 *fcx.ctx_menu = Some(CtxMenu {
                     x: px,
                     y: py,
@@ -5627,12 +5670,15 @@ fn draw_find_bar(
             13.0,
         )) + 8.0;
     let f = Rect::new(field_x, y, 200.0, 24.0);
-    if ui.text_field("find_q", f, &mut find.query, true) == FieldOutcome::Submitted {
+    let q_out = ui.text_field("find_q", f, &mut find.query, true);
+    if q_out == FieldOutcome::Submitted {
         actions.push(if find.in_files {
             Action::RunFindInFiles
         } else {
             Action::FindNext
         });
+    } else if q_out == FieldOutcome::Cancelled {
+        actions.push(Action::CloseFind);
     }
     // Size each checkbox from its measured label (box at +1, text
     // at +20): fixed widths let "Match case"/"Whole word" overflow
@@ -5706,7 +5752,9 @@ fn draw_find_bar(
             ui.st.palette.text,
         );
         let f2 = Rect::new(field_x, y2, 420.0, 24.0);
-        ui.text_field("find_dir", f2, &mut find.dir, true);
+        if ui.text_field("find_dir", f2, &mut find.dir, true) == FieldOutcome::Cancelled {
+            actions.push(Action::CloseFind);
+        }
         if ui.button(
             "find_all",
             Rect::new(f2.right() + 8.0, y2, 90.0, 24.0),
@@ -5726,8 +5774,11 @@ fn draw_find_bar(
             ui.st.palette.text,
         );
         let f2 = Rect::new(field_x, y2, 240.0, 24.0);
-        if ui.text_field("find_r", f2, &mut find.replacement, true) == FieldOutcome::Submitted {
+        let r_out = ui.text_field("find_r", f2, &mut find.replacement, true);
+        if r_out == FieldOutcome::Submitted {
             actions.push(Action::ReplaceOne);
+        } else if r_out == FieldOutcome::Cancelled {
+            actions.push(Action::CloseFind);
         }
         let mut x = f2.right() + 8.0;
         if ui.button("repl_one", Rect::new(x, y2, 80.0, 24.0), "Replace", true) {
@@ -6036,6 +6087,7 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         name,
         list_scroll,
         close_after,
+        suppress_double,
     } = dlg
     else {
         return DialogAction::None;
@@ -6207,23 +6259,31 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         );
     }
     if let Some(i) = clicked {
-        picker.selected = Some(i);
-        let e = picker.entries[i].clone();
-        if e.is_dir {
-            picker.activate(i);
-            *list_scroll = 0.0;
+        // The second press of a double-click that navigated a
+        // directory lands on a row of the new listing: swallow it.
+        if *suppress_double && ui.st.press_double {
+            *suppress_double = false;
         } else {
-            *name = e.name.clone();
-            // Double-click opens straight away (Open mode only: in
-            // Save modes a double-click must not overwrite a file
-            // without the user pressing Save deliberately).
-            if ui.st.press_double && *mode == FileMode::Open {
-                return DialogAction::FileChosen {
-                    path: picker.dir.join(&e.name),
-                    mode: *mode,
-                    target: *target,
-                    close_after: *close_after,
-                };
+            *suppress_double = false;
+            picker.selected = Some(i);
+            let e = picker.entries[i].clone();
+            if e.is_dir {
+                picker.activate(i);
+                *list_scroll = 0.0;
+                *suppress_double = true;
+            } else {
+                *name = e.name.clone();
+                // Double-click opens straight away (Open mode only:
+                // in Save modes a double-click must not overwrite a
+                // file without the user pressing Save deliberately).
+                if ui.st.press_double && *mode == FileMode::Open {
+                    return DialogAction::FileChosen {
+                        path: picker.dir.join(&e.name),
+                        mode: *mode,
+                        target: *target,
+                        close_after: *close_after,
+                    };
+                }
             }
         }
     }
@@ -6440,6 +6500,9 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
             );
             let fr = Rect::new(r.x + 20.0, r.y + 42.0, dw - 40.0, 26.0);
             let out = ui.text_field("goto_field", fr, text, true);
+            if out == FieldOutcome::Cancelled {
+                close = true;
+            }
             let submit = out == FieldOutcome::Submitted
                 || ui.button(
                     "dlg_ok",
@@ -7928,6 +7991,7 @@ mod tests {
             name: String::new(),
             list_scroll: 0.0,
             close_after: false,
+            suppress_double: false,
         });
         (app, dir)
     }
@@ -10246,5 +10310,249 @@ mod tests {
         let sum: f64 = rects.iter().map(|r| r.w).sum();
         assert!((sum + SPLIT_GAP - area.w).abs() < 0.01);
         assert!(rects[0].x < rects[1].x);
+    }
+
+    #[test]
+    fn readonly_preview_rejects_menu_edits() {
+        let store = temp_store("roedit");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("hello world");
+            doc.dirty = false;
+            doc.readonly = true;
+            doc.anchor = Some(Pos::new(0, 0));
+            doc.caret = Pos::new(0, 5);
+        }
+        let before = app.active_doc().unwrap().text();
+        for a in [
+            Action::Cut,
+            Action::DuplicateLine,
+            Action::DeleteLine,
+            Action::InsertDateTime,
+            Action::UpperCase,
+            Action::LowerCase,
+            Action::ToggleComment,
+            Action::JoinLines,
+            Action::RemoveEmptyLines,
+            Action::RemoveDuplicateLines,
+            Action::SortAsc,
+            Action::IndentToSpaces,
+            Action::IndentToTabs,
+            Action::TrimWhitespace,
+            Action::SetLineEnding(LineEnding::Crlf),
+            Action::SetEncoding(waypad_core::Encoding::Utf16Le),
+        ] {
+            app.exec_action(a);
+        }
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.text(), before, "readonly preview must not change");
+        assert!(!doc.dirty);
+        assert_eq!(doc.line_ending, LineEnding::Lf);
+        assert_eq!(doc.encoding, waypad_core::Encoding::Utf8);
+    }
+
+    #[test]
+    fn menu_undo_redo_cut_schedule_backup() {
+        let store = temp_store("menuauto");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("abc");
+        app.backup_due = false;
+        app.exec_action(Action::Undo);
+        assert_eq!(app.active_doc().unwrap().text(), "");
+        assert!(app.backup_due, "menu Undo must schedule a backup/session write");
+        app.backup_due = false;
+        app.exec_action(Action::Redo);
+        assert_eq!(app.active_doc().unwrap().text(), "abc");
+        assert!(app.backup_due, "menu Redo must schedule a backup/session write");
+        app.active_doc_mut().unwrap().select_all();
+        app.backup_due = false;
+        app.exec_action(Action::Cut);
+        assert_eq!(app.active_doc().unwrap().text(), "");
+        assert!(app.backup_due, "menu Cut must schedule a backup");
+    }
+
+    #[test]
+    fn keyboard_copy_text_contains_all_selections() {
+        let store = temp_store("multicopy");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("foo foo");
+            doc.set_caret(Pos::new(0, 1), false);
+        }
+        app.active_doc_mut().unwrap().add_next_occurrence();
+        app.active_doc_mut().unwrap().add_next_occurrence();
+        assert_eq!(app.active_doc().unwrap().cursor_count(), 2);
+        assert_eq!(app.selected_or_line_text().as_deref(), Some("foo\nfoo"));
+        app.active_doc_mut().unwrap().delete_selection();
+        assert_eq!(app.active_doc().unwrap().text(), " ");
+    }
+
+    #[test]
+    fn escape_closes_goto_and_find_on_first_press() {
+        let store = temp_store("escdlg");
+        let mut app = App::new(store, false, true, &[]);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        let draw = |app: &mut App| {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        };
+        let esc = || crate::ui::KeyEv {
+            sym: xkbcommon::xkb::keysyms::KEY_Escape,
+            ctrl: false,
+            shift: false,
+            utf8: String::new(),
+        };
+        app.exec_action(Action::Goto);
+        assert!(matches!(app.dialog, Some(Dialog::GoTo { .. })));
+        app.ui.push_key(esc());
+        draw(&mut app);
+        assert!(app.dialog.is_none(), "Escape closes Go To on first press");
+        app.exec_action(Action::Find);
+        assert!(app.find.open);
+        app.ui.push_key(esc());
+        draw(&mut app);
+        assert!(!app.find.open, "Escape closes Find on first press");
+    }
+
+    #[test]
+    fn right_click_editor_activates_that_pane() {
+        let store = temp_store("rightpane");
+        let mut app = App::new(store, false, true, &[]);
+        app.split_pane(SplitDir::Row);
+        app.active_pane = 0;
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 500).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 500.0);
+        }
+        let er = app.panes[1].editor_rect;
+        app.ui.on_right_press(er.x + 40.0, er.y + 40.0);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 500.0);
+        }
+        assert_eq!(app.active_pane, 1, "right-click targets the clicked pane");
+        assert!(app.ctx_menu.is_some());
+    }
+
+    #[test]
+    fn overlay_press_does_not_touch_pane_or_splitter() {
+        let store = temp_store("overlaypress");
+        let mut app = App::new(store, false, true, &[]);
+        app.split_pane(SplitDir::Row);
+        app.active_pane = 0;
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 500).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 500.0);
+        }
+        let p1 = app.panes[1].rect;
+        let sp = app.splitters[0].rect;
+        app.dialog = Some(Dialog::Message {
+            title: "t".into(),
+            text: "x".into(),
+        });
+        app.on_pointer_press(p1.x + 20.0, p1.y + 20.0, false);
+        assert_eq!(app.active_pane, 0);
+        app.on_pointer_press(sp.x + sp.w / 2.0, sp.y + sp.h / 2.0, false);
+        assert!(app.dragging_split.is_none());
+    }
+
+    #[test]
+    fn mirror_copies_large_preview_language_and_scroll() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-mirrorflags-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.txt");
+        std::fs::write(&file, "line1\nline2\n").unwrap();
+        let store = temp_store("mirrorflags");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().path = Some(file.clone());
+        {
+            let tab = &mut app.panes[0].tabs[0];
+            tab.large = true;
+            tab.lang = Some(crate::syntax::Lang::Rust);
+            tab.scroll = 42.0;
+            tab.scroll_x = 7.0;
+            tab.preview = Some(waypad_core::LineView::open(&file, 1).unwrap());
+        }
+        app.split_pane(SplitDir::Row);
+        app.active_pane = 0;
+        app.exec_action(Action::MirrorToOtherView);
+        let src_id = app.panes[0].tabs[0].doc_id;
+        let clone = app.panes[1]
+            .tabs
+            .iter()
+            .find(|t| t.doc_id == src_id)
+            .expect("mirrored tab");
+        assert!(clone.large);
+        assert!(clone.preview.is_some());
+        assert_eq!(clone.lang, Some(crate::syntax::Lang::Rust));
+        assert_eq!(clone.scroll, 42.0);
+        assert_eq!(clone.scroll_x, 7.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_double_click_directory_swallows_second_press() {
+        use waypad_core::filepicker::SortField;
+        let (mut app, dir) = picker_test_app("dbldir");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
+        if let Some(Dialog::FilePicker { picker, .. }) = app.dialog.as_mut() {
+            picker.refresh();
+            picker.set_sort(SortField::Name);
+        }
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        // Row 1 is "sub" with Name sort (".." is row 0).
+        app.ui.on_press(PICKER_ROW.0, PICKER_ROW.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        match &app.dialog {
+            Some(Dialog::FilePicker { picker, .. }) => {
+                assert_eq!(picker.dir, dir.join("sub").canonicalize().unwrap());
+            }
+            _ => panic!("picker should still be open after navigating"),
+        }
+        // Second half of the double-click at the same coordinates:
+        // row 1 is now inside.txt; it must be ignored, not opened.
+        app.press_double = true;
+        app.ui.on_press(PICKER_ROW.0, PICKER_ROW.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(matches!(app.dialog, Some(Dialog::FilePicker { .. })));
+        assert_ne!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(dir.join("sub/inside.txt").as_path())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dialog_created_during_frame_is_kept() {
+        let store = temp_store("midframe");
+        store
+            .write_window_pid("win-other", std::process::id())
+            .unwrap();
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("dirty");
+        app.csd_active = true;
+        app.last_title = "demo - Waypad".into();
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 700, 420).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 700.0, 420.0);
+        app.ui.on_press(682.0, 16.0);
+        app.draw_frame(&ctx, 700.0, 420.0);
+        app.ui.on_release(682.0, 16.0);
+        app.draw_frame(&ctx, 700.0, 420.0);
+        assert!(
+            matches!(app.dialog, Some(Dialog::ConfirmCloseWindow { .. })),
+            "mid-frame confirm dialog was overwritten"
+        );
     }
 }

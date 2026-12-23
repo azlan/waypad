@@ -228,3 +228,34 @@ invariants plus exact undo/redo restoration. Findings fixed so far:
 - [x] Find in Files splits LF/CRLF/CR-only lines like the editor,
   reports correct line/column for CR files, and honours Whole word
   (`SearchOptions::whole_word`, wired from the find bar).
+
+- [x] Auto-pair only treats quotes as literal after a word when there
+  is no selection, wraps selections (including multi-line ones) with
+  the caret before the closer, and only steps over a closer without a
+  selection. Read-only preview documents reject every mutating method
+  (menus, context menu, shortcuts, line/encoding operations) inside
+  `Document`, not just the editor key path.
+- [x] Right-click in an editor activates the clicked pane/tab before
+  actions run; pointer presses while a menu/context menu/dialog is open
+  no longer change the active pane or start splitter drags behind it.
+  Keyboard copy/cut use all multi-cursor selections; menu Undo/Redo/Cut
+  schedule backups; Escape closes Go To/Find on the first press; a
+  dialog created mid-frame (titlebar Close, sidebar open error/mixed
+  endings) is no longer overwritten; mirroring preserves preview,
+  large, language, scroll and scroll_x. File picker swallows the
+  second press of a double-click that navigated a directory.
+- [x] Document Statistics streams pieces in constant memory
+  (`TextBuffer::stats` / `Document::stats`) instead of materializing a
+  mapped multi-GB file; verified against `text_stats` including invalid
+  UTF-8. Added seeded lexer span fuzz + journal/transcoder fuzz tests
+  (`tests/fuzz_io.rs`).
+- [x] Wayland hardening: `set_buffer_scale` gated to wl_surface v3+;
+  buffer/pool size math checks overflow and signed stride/pool limits;
+  pointer capability loss clears drag/button state and stale cursor
+  devices; repeated capabilities events do not recreate unchanged
+  devices; drag-and-drop negotiates actions against `source_actions`
+  and calls `finish` on a completed v3 drop; `wl_data_source::Send`
+  writes on a thread so a slow reader cannot block redraw/autosave;
+  cancelled data sources and replaced sessions are destroyed; ephemeral
+  instances no longer create persistent compositor sessions, and a
+  discarded-window close removes its session; child windows are reaped.

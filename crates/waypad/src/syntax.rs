@@ -1336,6 +1336,66 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_lexer_spans_stay_within_line_and_non_overlapping() {
+        let langs = [
+            Lang::Plain,
+            Lang::Rust,
+            Lang::C,
+            Lang::Cpp,
+            Lang::Python,
+            Lang::JavaScript,
+            Lang::TypeScript,
+            Lang::Json,
+            Lang::Shell,
+            Lang::Toml,
+            Lang::Markdown,
+            Lang::Html,
+            Lang::Css,
+            Lang::Sql,
+            Lang::Yaml,
+            Lang::Go,
+            Lang::Java,
+        ];
+        let pieces = [
+            "fn", "let", "x", " ", "\t", "\"", "'", "`", "\\", "/", "*", "#", "<", ">",
+            "<!--", "-->", "```", "\"\"\"", "0x1f", "42", "é", "日", "(", ")", "[", "]",
+            "{", "}", ";", ",", ":", "=", "if", "return", "-", "_",
+        ];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for lang in langs {
+            let mut st = LexState::default();
+            for _ in 0..400 {
+                let n = (next() >> 33) as usize % 24;
+                let mut line = String::new();
+                for _ in 0..n {
+                    line.push_str(pieces[(next() >> 33) as usize % pieces.len()]);
+                }
+                let len = line.chars().count();
+                let spans = lex_line(lang, &line, &mut st);
+                let mut prev_end = 0usize;
+                for (s, e, _) in spans {
+                    assert!(s >= prev_end, "{lang:?} overlap {line:?}");
+                    assert!(s <= e, "{lang:?} reversed span {line:?}");
+                    assert!(e <= len, "{lang:?} span past line end {line:?}");
+                    if len > 0 {
+                        assert!(e > s, "{lang:?} empty span on non-empty line {line:?}");
+                    }
+                    prev_end = e;
+                }
+                // Every line kind may have gaps, but spans must be
+                // valid char indices (the lexer counts chars).
+                let _ = len;
+            }
+        }
+    }
+
+    #[test]
     fn cache_states_per_line() {
         let buf = waypad_core::TextBuffer::from_text("/* a\nb */\nlet x = 1;");
         let mut cache = LexCache::new();

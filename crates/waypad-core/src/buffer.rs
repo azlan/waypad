@@ -479,6 +479,94 @@ impl TextBuffer {
         self.table.is_empty()
     }
 
+    /// Streaming document statistics (lines, words, chars) over the
+    /// piece table without materializing the text.
+    pub fn stats(&self) -> crate::document::TextStats {
+        struct Counter {
+            lines: usize,
+            words: usize,
+            chars: usize,
+            chars_no_spaces: usize,
+            in_word: bool,
+            pending: Vec<u8>,
+        }
+        impl Counter {
+            fn feed_char(&mut self, c: char) {
+                self.chars += 1;
+                if c.is_whitespace() {
+                    self.in_word = false;
+                } else {
+                    self.chars_no_spaces += 1;
+                    if !self.in_word {
+                        self.words += 1;
+                        self.in_word = true;
+                    }
+                }
+            }
+            fn feed_str(&mut self, s: &str) {
+                for c in s.chars() {
+                    self.feed_char(c);
+                }
+            }
+        }
+        impl std::io::Write for Counter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.lines += data.iter().filter(|b| **b == b'\n').count();
+                let mut buf = std::mem::take(&mut self.pending);
+                buf.extend_from_slice(data);
+                let mut start = 0usize;
+                while start < buf.len() {
+                    match std::str::from_utf8(&buf[start..]) {
+                        Ok(s) => {
+                            self.feed_str(s);
+                            start = buf.len();
+                        }
+                        Err(e) => {
+                            let valid = e.valid_up_to();
+                            if valid > 0 {
+                                let s = std::str::from_utf8(&buf[start..start + valid])
+                                    .expect("valid prefix");
+                                self.feed_str(s);
+                                start += valid;
+                            } else if let Some(len) = e.error_len() {
+                                self.feed_char('\u{FFFD}');
+                                start += len;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.pending = buf[start..].to_vec();
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = Counter {
+            lines: 1,
+            words: 0,
+            chars: 0,
+            chars_no_spaces: 0,
+            in_word: false,
+            pending: Vec::new(),
+        };
+        let _ = self.write_to(&mut counter);
+        if !counter.pending.is_empty() {
+            // A truncated UTF-8 sequence at EOF is one replacement
+            // character in the lossy text.
+            counter.feed_char('\u{FFFD}');
+        }
+        crate::document::TextStats {
+            lines: counter.lines,
+            words: counter.words,
+            chars: counter.chars,
+            chars_no_spaces: counter.chars_no_spaces,
+        }
+    }
+
     /// Clamp a position to the buffer (line and column).
     pub fn clamp(&self, p: Pos) -> Pos {
         let line = p.line.min(self.line_count() - 1);
@@ -823,6 +911,28 @@ mod tests {
         assert_eq!(b.line_count(), 3);
         assert_eq!(&*b.line(99), "");
         assert_eq!(b.char_count(), 13);
+    }
+
+    #[test]
+    fn streaming_stats_match_text_stats() {
+        let text: String = (0..5000)
+            .map(|i| format!("héllo 日本語 line {i}\twords\n"))
+            .collect();
+        let mut b = TextBuffer::from_text(&text);
+        b.insert(Pos::new(0, 1), "splice é ");
+        b.delete(Pos::new(100, 2), Pos::new(120, 5));
+        let expected = crate::document::text_stats(&b.to_text());
+        assert_eq!(b.stats(), expected);
+        // Invalid bytes and a truncated sequence at EOF count as
+        // replacement characters like the lossy text.
+        for raw in [
+            b"a\xFF\xFEb\n".to_vec(),
+            vec![b'a'; 70_000],
+            b"ok \xF0\x9F\x98".to_vec(),
+        ] {
+            let b = TextBuffer::from_source(Arc::new(raw));
+            assert_eq!(b.stats(), crate::document::text_stats(&b.to_text()));
+        }
     }
 
     #[test]

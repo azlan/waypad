@@ -595,6 +595,11 @@ impl Document {
         self.line_ending.apply(&self.buffer.to_text())
     }
 
+    /// Streaming statistics; safe on huge mapped files.
+    pub fn stats(&self) -> TextStats {
+        self.buffer.stats()
+    }
+
     pub fn len_lines(&self) -> usize {
         self.buffer.line_count()
     }
@@ -930,6 +935,9 @@ impl Document {
     /// Convert the stored line ending (marks the document modified;
     /// bytes are rewritten on save).
     pub fn set_line_ending(&mut self, le: LineEnding) {
+        if self.readonly {
+            return;
+        }
         if self.line_ending != le {
             self.line_ending = le;
             self.mixed_endings = None;
@@ -941,7 +949,7 @@ impl Document {
     /// Re-encode the document (the text stays the same; bytes on disk
     /// change on the next save). UTF-16 gets a BOM, Latin-1 none.
     pub fn set_encoding(&mut self, enc: Encoding) {
-        if self.encoding == enc {
+        if self.readonly || self.encoding == enc {
             return;
         }
         self.encoding = enc;
@@ -1191,6 +1199,9 @@ impl Document {
     // ---- editing ----
 
     pub fn insert(&mut self, text: &str) {
+        if self.readonly {
+            return;
+        }
         if !text.is_empty() {
             self.multi_pattern = None;
             self.edit_all(crate::multicursor::EditKind::Insert(text));
@@ -1198,16 +1209,25 @@ impl Document {
     }
 
     pub fn delete_selection(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
         self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::DeleteSelection)
     }
 
     pub fn backspace(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
         self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::Backspace)
     }
 
     pub fn delete_forward(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
         self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::DeleteForward)
     }
@@ -1215,6 +1235,9 @@ impl Document {
     /// Ctrl+Backspace: delete the selection or the word before every
     /// cursor.
     pub fn delete_word_back(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
         self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::DeleteWordBack)
     }
@@ -1222,12 +1245,18 @@ impl Document {
     /// Ctrl+Delete: delete the selection or the word after every
     /// cursor.
     pub fn delete_word_forward(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
         self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::DeleteWordForward)
     }
 
     /// Insert a newline keeping the current line's indentation.
     pub fn newline(&mut self) {
+        if self.readonly {
+            return;
+        }
         let line = self.buffer.line(self.caret.line);
         let indent: String = line
             .chars()
@@ -1402,6 +1431,9 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
         let Some(step) = self.undo.pop() else {
             return false;
         };
@@ -1430,6 +1462,9 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.readonly {
+            return false;
+        }
         let Some(step) = self.redo.pop() else {
             return false;
         };
@@ -1461,6 +1496,9 @@ impl Document {
 
     /// Convenience for replacing an arbitrary range (find/replace).
     pub fn replace_range(&mut self, lo: Pos, hi: Pos, text: &str) {
+        if self.readonly {
+            return;
+        }
         let lo = self.buffer.clamp(lo);
         let hi = self.buffer.clamp(hi);
         let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
@@ -1526,6 +1564,9 @@ impl Document {
 
     /// Duplicate the caret line below itself; the caret follows the copy.
     pub fn duplicate_line(&mut self) {
+        if self.readonly {
+            return;
+        }
         let line = self.caret.line.min(self.buffer.line_count() - 1);
         let col = self.caret.col;
         let text = self.buffer.line(line).to_string();
@@ -1543,6 +1584,9 @@ impl Document {
 
     /// Delete the caret line (or every line touched by the selection).
     pub fn delete_lines(&mut self) {
+        if self.readonly {
+            return;
+        }
         let last = self.buffer.line_count() - 1;
         let (start, end) = match self.selection_range() {
             Some((lo, hi)) => {
@@ -1591,6 +1635,9 @@ impl Document {
 
     /// Move the caret line up or down by one.
     pub fn move_line(&mut self, up: bool) {
+        if self.readonly {
+            return;
+        }
         let line = self.caret.line.min(self.buffer.line_count() - 1);
         let col = self.caret.col;
         let target = if up {
@@ -1615,6 +1662,9 @@ impl Document {
     /// Ctrl+K Ctrl+K: delete the selection, or from the caret to the
     /// end of its line.
     pub fn delete_to_line_end(&mut self) {
+        if self.readonly {
+            return;
+        }
         if let Some((lo, hi)) = self.selection_range() {
             self.replace_range(lo, hi, "");
             return;
@@ -1628,6 +1678,9 @@ impl Document {
     /// Ctrl+K Ctrl+Backspace: delete the selection, or from the start
     /// of the line to the caret.
     pub fn delete_to_line_start(&mut self) {
+        if self.readonly {
+            return;
+        }
         if let Some((lo, hi)) = self.selection_range() {
             self.replace_range(lo, hi, "");
             return;
@@ -1657,7 +1710,7 @@ impl Document {
     /// Comment or uncomment the affected lines with `prefix`
     /// ("//", "#", "--" depending on the language).
     pub fn toggle_comment(&mut self, prefix: &str) {
-        if prefix.is_empty() {
+        if self.readonly || prefix.is_empty() {
             return;
         }
         let (lo, hi) = self.affected_lines();
@@ -1714,6 +1767,9 @@ impl Document {
     /// Indent every affected line by one tab stop (`tab_width`
     /// spaces), as Tab on a multi-line selection should.
     pub fn indent_lines(&mut self, tab_width: usize) {
+        if self.readonly {
+            return;
+        }
         let tw = tab_width.max(1);
         let (lo, hi) = self.affected_lines();
         for line in (lo..=hi).rev() {
@@ -1729,6 +1785,9 @@ impl Document {
     /// Remove up to one tab stop of leading whitespace from every
     /// affected line (Shift+Tab), keeping the caret near where it was.
     pub fn unindent_lines(&mut self, tab_width: usize) {
+        if self.readonly {
+            return;
+        }
         let tw = tab_width.max(1);
         let (lo, hi) = self.affected_lines();
         let caret = self.caret;
@@ -1782,6 +1841,9 @@ impl Document {
     /// whitespace of the next line is trimmed, a space is added
     /// between non-empty content).
     pub fn join_lines(&mut self) {
+        if self.readonly {
+            return;
+        }
         let line = self.caret.line;
         if line + 1 >= self.buffer.line_count() {
             return;
@@ -1803,6 +1865,9 @@ impl Document {
 
     /// Remove whitespace-only lines.
     pub fn remove_empty_lines(&mut self) {
+        if self.readonly {
+            return;
+        }
         let saved = self.caret;
         let anchor_saved = self.anchor;
         let extras_saved = self.extra_cursors.clone();
@@ -1836,6 +1901,9 @@ impl Document {
 
     /// Remove repeated lines, keeping the first occurrence.
     pub fn remove_duplicate_lines(&mut self) {
+        if self.readonly {
+            return;
+        }
         let saved = self.caret;
         let anchor_saved = self.anchor;
         let extras_saved = self.extra_cursors.clone();
@@ -1883,6 +1951,9 @@ impl Document {
     /// Convert leading indentation to spaces (`to_tabs = false`) or
     /// tabs, using `tab_width` columns per tab.
     pub fn convert_indentation(&mut self, tab_width: usize, to_tabs: bool) {
+        if self.readonly {
+            return;
+        }
         let tw = tab_width.max(1);
         let (lo, hi) = self.op_lines();
         let caret = self.caret;
@@ -1922,6 +1993,9 @@ impl Document {
 
     /// Sort the selected lines (or the whole document).
     pub fn sort_lines(&mut self, ascending: bool) {
+        if self.readonly {
+            return;
+        }
         let (lo, hi) = match self.selection_range() {
             Some(_) => self.affected_lines(),
             None => (0, self.buffer.line_count().saturating_sub(1)),
@@ -1944,6 +2018,9 @@ impl Document {
 
     /// Remove trailing spaces/tabs on every line.
     pub fn trim_trailing_whitespace(&mut self) {
+        if self.readonly {
+            return;
+        }
         let caret = self.caret;
         let mut changed = false;
         for line in (0..self.buffer.line_count()).rev() {
@@ -1966,6 +2043,9 @@ impl Document {
     /// Upper-case / lower-case / invert-case the selection or the
     /// current word.
     pub fn transform_case(&mut self, mode: CaseMode) {
+        if self.readonly {
+            return;
+        }
         let (lo, hi) = match self.selection_range() {
             Some(r) => r,
             None => self.buffer.word_span(self.caret),
@@ -2630,6 +2710,39 @@ mod tests {
         );
         doc.set_caret(Pos::new(1, 0), false);
         assert_eq!(doc.caret, Pos::new(1, 0));
+        let before = doc.text();
+        doc.insert("X");
+        doc.backspace();
+        doc.delete_forward();
+        doc.delete_word_back();
+        doc.delete_word_forward();
+        doc.delete_selection();
+        doc.newline();
+        doc.duplicate_line();
+        doc.delete_lines();
+        doc.move_line(true);
+        doc.delete_to_line_end();
+        doc.delete_to_line_start();
+        doc.toggle_comment("//");
+        doc.indent_lines(2);
+        doc.unindent_lines(2);
+        doc.join_lines();
+        doc.remove_empty_lines();
+        doc.remove_duplicate_lines();
+        doc.convert_indentation(2, true);
+        doc.sort_lines(true);
+        doc.trim_trailing_whitespace();
+        doc.transform_case(CaseMode::Upper);
+        doc.paste_multi("x\ny");
+        doc.replace_range(Pos::new(0, 0), Pos::new(0, 1), "Z");
+        doc.set_line_ending(LineEnding::Crlf);
+        doc.set_encoding(Encoding::Utf16Le);
+        assert!(!doc.undo());
+        assert!(!doc.redo());
+        assert_eq!(doc.text(), before, "readonly preview must reject edits");
+        assert_eq!(doc.line_ending, LineEnding::Lf);
+        assert_eq!(doc.encoding, Encoding::Utf8);
+        assert!(!doc.dirty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

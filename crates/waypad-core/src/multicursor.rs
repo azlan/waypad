@@ -130,6 +130,9 @@ impl Document {
     /// contiguous chunks when there are more lines, cycling when
     /// there are fewer. Single cursor / single line pastes normally.
     pub fn paste_multi(&mut self, text: &str) {
+        if self.readonly {
+            return;
+        }
         if self.cursor_count() <= 1 || !text.contains('\n') {
             self.insert(text);
             return;

@@ -1301,9 +1301,14 @@ pub fn select_between_brackets(doc: &mut Document) -> bool {
 /// its closer with the caret between; typing a closer that is already
 /// next to the caret just steps over it. Returns true when handled.
 fn auto_pair(doc: &mut Document, c: char) -> bool {
+    let has_selection = doc.selection_range().is_some();
     // A closer already next to the caret is the one we inserted:
-    // step over it instead of inserting another.
-    if matches!(c, ')' | ']' | '}' | '"' | '\'') && doc.buffer.char_at(doc.caret) == Some(c) {
+    // step over it instead of inserting another (only without a
+    // selection, which should be wrapped instead).
+    if !has_selection
+        && matches!(c, ')' | ']' | '}' | '"' | '\'')
+        && doc.buffer.char_at(doc.caret) == Some(c)
+    {
         doc.move_caret(Movement::Right, false, 20);
         return true;
     }
@@ -1316,23 +1321,26 @@ fn auto_pair(doc: &mut Document, c: char) -> bool {
         _ => None,
     };
     if let Some(close) = closer {
-        // A quote right after a word is literal text (the apostrophe
-        // in "don't"), not the start of a pair: closing it would give
-        // "don''t".
-        let after_word = (doc.caret.col > 0 || doc.caret.line > 0)
-            && doc
-                .buffer
-                .char_at(doc.buffer.prev_pos(doc.caret))
-                .is_some_and(|p| p.is_alphanumeric());
-        if (c == '\'' || c == '"') && after_word {
-            return false;
-        }
         if let Some((lo, hi)) = doc.selection_range() {
             let sel = doc.buffer.slice(lo, hi);
-            doc.replace_range(lo, hi, &format!("{c}{sel}{close}"));
-            doc.anchor = Some(Pos::new(lo.line, lo.col + 1));
-            doc.caret = Pos::new(hi.line, hi.col + 1);
+            let head = format!("{c}{sel}");
+            let anchor = Pos::new(lo.line, lo.col + 1);
+            let caret = waypad_core::document::advance(lo, &head);
+            doc.replace_range(lo, hi, &format!("{head}{close}"));
+            doc.anchor = Some(anchor);
+            doc.caret = caret;
         } else {
+            // A quote right after a word is literal text (the
+            // apostrophe in "don't"), not the start of a pair:
+            // closing it would give "don''t".
+            let after_word = (doc.caret.col > 0 || doc.caret.line > 0)
+                && doc
+                    .buffer
+                    .char_at(doc.buffer.prev_pos(doc.caret))
+                    .is_some_and(|p| p.is_alphanumeric());
+            if (c == '\'' || c == '"') && after_word {
+                return false;
+            }
             doc.insert(&format!("{c}{close}"));
             doc.move_caret(Movement::Left, false, 20);
         }
@@ -2064,6 +2072,24 @@ mod tests {
         handle_key(&mut d, 0, false, false, false, "'", 4);
         assert_eq!(d.text(), "''");
         assert_eq!(d.caret, Pos::new(0, 2));
+        // Wrapping a selected word with a quote still works even
+        // though the word ends in a letter, and wraps rather than
+        // stepping over an adjacent closer.
+        let mut d = Document::from_text("t", "hello", None);
+        d.anchor = Some(Pos::new(0, 0));
+        d.caret = Pos::new(0, 5);
+        handle_key(&mut d, 0, false, false, false, "\"", 4);
+        assert_eq!(d.text(), "\"hello\"");
+        assert_eq!(d.selected_text().unwrap(), "hello");
+        assert_eq!(d.caret, Pos::new(0, 6));
+        // Multi-line wrapping keeps the caret before the closing
+        // bracket on the last line, not after it.
+        let mut d = Document::from_text("t", "ab\ncd", None);
+        d.anchor = Some(Pos::new(0, 0));
+        d.caret = Pos::new(1, 2);
+        handle_key(&mut d, 0, false, false, false, "(", 4);
+        assert_eq!(d.text(), "(ab\ncd)");
+        assert_eq!(d.selection_range(), Some((Pos::new(0, 1), Pos::new(1, 2))));
     }
 
     #[test]

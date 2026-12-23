@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use wayland_client::{
     delegate_noop,
+    protocol::wl_data_device_manager::DndAction,
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
         wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
@@ -157,6 +158,11 @@ pub struct App {
     own_clipboard: bool,
     data_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>, bool)>,
     pending_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    /// Source actions advertised for the pending / active drag offer.
+    pending_source_actions: Option<wl_data_device_manager::DndAction>,
+    /// Set when a persistent window's state is discarded on close so
+    /// main removes its compositor-side session before exiting.
+    pub discard_compositor_session: bool,
     expect_own_offer: bool,
     serial: u32,
     // cursor
@@ -305,6 +311,8 @@ pub struct App {
     /// Drag-and-drop file offer (text/uri-list).
     drop_offer: Option<wl_data_offer::WlDataOffer>,
     drop_mimes: Vec<String>,
+    drop_source_actions: Option<wl_data_device_manager::DndAction>,
+    drop_action: Option<wl_data_device_manager::DndAction>,
     /// Find-bar hits of the active tab (cache key: tab id, doc
     /// revision, query, match case, whole word).
     pub find_matches: Vec<(Pos, Pos)>,
@@ -382,6 +390,15 @@ impl App {
 
     /// Run due timer work: caret blink toggle, key repeat, autosave.
     pub fn tick(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        // Reap child window processes so crashed slots do not linger
+        // as zombies under this window.
+        loop {
+            let mut status = 0i32;
+            let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if r <= 0 {
+                break;
+            }
+        }
         // A sibling's Exit (or `kill`, a desktop shutdown) lands here
         // as SIGTERM: save and close just like a local Ctrl+Q.
         if QUIT_SIGNAL.swap(false, std::sync::atomic::Ordering::SeqCst) && !self.quit_all {
@@ -496,12 +513,14 @@ impl App {
         let Some(mgr) = self.session_manager.clone() else {
             return;
         };
+        // Only windows whose state we persist adopt the compositor
+        // session protocol; an ephemeral instance/slot must not create
+        // an untracked persistent session it would never clean up.
         self.session_adopt = self.may_adopt_session();
-        let saved = if self.session_adopt {
-            self.session_id.clone().filter(|s| !s.is_empty())
-        } else {
-            None
-        };
+        if !self.session_adopt {
+            return;
+        }
+        let saved = self.session_id.clone().filter(|s| !s.is_empty());
         let session = mgr.get_session(
             xdg_session_manager_v1::Reason::Launch,
             saved.clone(),
@@ -556,9 +575,13 @@ impl App {
         if !self.configured || self.surface.is_none() || self.shm.is_none() {
             return false;
         }
-        let scale = self.scale.max(1) as u32;
-        let bw = self.size.0.max(1) * scale;
-        let bh = self.size.1.max(1) * scale;
+        let scale = self.scale.clamp(1, 16) as u32;
+        let Some(bw) = self.size.0.max(1).checked_mul(scale) else {
+            return false;
+        };
+        let Some(bh) = self.size.1.max(1).checked_mul(scale) else {
+            return false;
+        };
         let need_new = match &self.pool {
             Some(p) if p.w == bw && p.h == bh => false,
             // Resize: recreate the pool immediately even if buffers
@@ -642,7 +665,10 @@ impl App {
         pool.busy[idx] = true;
         let surface = self.surface.as_ref().unwrap().clone();
         if self.applied_scale != self.scale {
-            surface.set_buffer_scale(self.scale.max(1));
+            // set_buffer_scale is wl_surface v3+.
+            if surface.version() >= 3 {
+                surface.set_buffer_scale(self.scale.clamp(1, 16));
+            }
             self.applied_scale = self.scale;
         }
         surface.attach(Some(&buffer), 0, 0);
@@ -855,11 +881,28 @@ impl App {
                 file
             }
         };
-        let one = (bw * bh * 4) as u64;
-        if file.set_len(one * 2).is_err() {
+        let Some(one) = (bw as u64)
+            .checked_mul(bh as u64)
+            .and_then(|v| v.checked_mul(4))
+        else {
+            return;
+        };
+        let total = one.saturating_mul(2);
+        // wl_shm_pool.create_pool takes a signed 32-bit size and the
+        // wl_buffer stride is signed too; reject dimensions that do
+        // not fit instead of overflowing.
+        let Some(stride) = bw.checked_mul(4).filter(|s| *s <= i32::MAX as u32) else {
+            return;
+        };
+        if total > i32::MAX as u64 {
             return;
         }
-        let map_len = (one * 2) as usize;
+        if file.set_len(total).is_err() {
+            return;
+        }
+        let Ok(map_len) = usize::try_from(total) else {
+            return;
+        };
         let map = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -873,7 +916,7 @@ impl App {
         if map == libc::MAP_FAILED {
             return;
         }
-        let pool = shm.create_pool(file.as_fd(), (one * 2) as i32, qh, ());
+        let pool = shm.create_pool(file.as_fd(), total as i32, qh, ());
         let gen = self.next_pool_gen;
         self.next_pool_gen += 1;
         let mk = |qh: &QueueHandle<Self>, off: i32, ud: usize| {
@@ -881,7 +924,7 @@ impl App {
                 off,
                 bw as i32,
                 bh as i32,
-                (bw * 4) as i32,
+                stride as i32,
                 wl_shm::Format::Argb8888,
                 qh,
                 ud,
@@ -1294,8 +1337,12 @@ impl Dispatch<xdg_session_v1::XdgSessionV1, ()> for App {
             // Another client took over the session: our handles are
             // inert now.
             xdg_session_v1::Event::Replaced => {
-                state.session = None;
-                state.toplevel_session = None;
+                if let Some(ts) = state.toplevel_session.take() {
+                    ts.destroy();
+                }
+                if let Some(session) = state.session.take() {
+                    session.destroy();
+                }
                 state.session_adopt = false;
             }
             _ => {}
@@ -1496,12 +1543,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             // `release` is wl_keyboard/wl_pointer v3+: on older
             // compositors just drop the proxy.
             if caps.contains(wl_seat::Capability::Keyboard) {
-                if let Some(old) = state.keyboard_proxy.take() {
-                    if old.version() >= 3 {
-                        old.release();
-                    }
+                if state.keyboard_proxy.is_none() {
+                    state.keyboard_proxy = Some(seat.get_keyboard(qh, ()));
                 }
-                state.keyboard_proxy = Some(seat.get_keyboard(qh, ()));
             } else if let Some(old) = state.keyboard_proxy.take() {
                 if old.version() >= 3 {
                     old.release();
@@ -1516,16 +1560,30 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
                 state.mark_dirty();
             }
             if caps.contains(wl_seat::Capability::Pointer) {
-                if let Some(old) = state.pointer_proxy.take() {
-                    if old.version() >= 3 {
-                        old.release();
-                    }
+                if state.pointer_proxy.is_none() {
+                    state.pointer_proxy = Some(seat.get_pointer(qh, ()));
                 }
-                state.pointer_proxy = Some(seat.get_pointer(qh, ()));
             } else if let Some(old) = state.pointer_proxy.take() {
                 if old.version() >= 3 {
                     old.release();
                 }
+                // Unplugged mid-drag: no release event will arrive, so
+                // drop all held-button/drag state as well as stale
+                // cursor-shape devices tied to the old pointer.
+                state.left_down = false;
+                state.middle_down = false;
+                state.dragging_split = None;
+                state.selecting = None;
+                state.sb_drag = None;
+                state.column_drag = None;
+                state.tab_drag = None;
+                state.sidebar_dragging = false;
+                for d in state.cursor_devices.drain(..) {
+                    d.device.destroy();
+                }
+                state.cursor_shape = None;
+                state.last_enter_serial = 0;
+                state.mark_dirty();
             }
         }
     }
@@ -1875,19 +1933,36 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                         }
                         None => Vec::new(),
                     };
-                    if ours && mimes.iter().any(|m| m == "text/uri-list") {
-                        use wayland_client::protocol::wl_data_device_manager::DndAction;
-                        // set_actions is wl_data_offer v3+.
+                    let source_actions = state
+                        .pending_source_actions
+                        .take()
+                        .unwrap_or(DndAction::Copy | DndAction::Move);
+                    let accepted_actions = source_actions & (DndAction::Copy | DndAction::Move);
+                    if ours
+                        && mimes.iter().any(|m| m == "text/uri-list")
+                        && !accepted_actions.is_empty()
+                    {
+                        // set_actions is wl_data_offer v3+; only offer
+                        // actions the drag source actually supports.
                         if id.version() >= 3 {
-                            id.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                            let preferred = if accepted_actions.contains(DndAction::Copy) {
+                                DndAction::Copy
+                            } else {
+                                DndAction::Move
+                            };
+                            id.set_actions(accepted_actions, preferred);
+                            state.drop_source_actions = Some(source_actions);
                         }
                         id.accept(serial, Some("text/uri-list".to_string()));
                         state.drop_offer = Some(id);
                         state.drop_mimes = mimes;
+                        state.drop_action = None;
                     } else {
                         id.destroy();
                         state.drop_offer = None;
                         state.drop_mimes = Vec::new();
+                        state.drop_source_actions = None;
+                        state.drop_action = None;
                     }
                 }
             }
@@ -1899,19 +1974,34 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                     offer.destroy();
                 }
                 state.drop_mimes = Vec::new();
+                state.drop_source_actions = None;
+                state.drop_action = None;
             }
             wl_data_device::Event::Drop => {
                 if let Some(offer) = state.drop_offer.take() {
                     let has_uri = state.drop_mimes.iter().any(|m| m == "text/uri-list");
+                    let action = state.drop_action.take();
                     state.drop_mimes = Vec::new();
+                    state.drop_source_actions = None;
+                    let mut received = false;
                     if has_uri {
                         if let Some(text) = state.receive_offer_text(conn, &offer, "text/uri-list")
                         {
+                            received = true;
                             for path in app::parse_uri_list(&text) {
                                 state.open_path(&path);
                             }
                             state.mark_dirty();
                         }
+                    }
+                    // v3+: tell the source the drop completed with a
+                    // non-null mime and a chosen action; otherwise just
+                    // destroy (cancels the drag).
+                    if offer.version() >= 3
+                        && received
+                        && action.is_some_and(|a| !a.is_empty())
+                    {
+                        offer.finish();
                     }
                     offer.destroy();
                 }
@@ -1920,6 +2010,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                 if let Some((old, _)) = state.pending_offer.take() {
                     old.destroy();
                 }
+                state.pending_source_actions = None;
                 state.pending_offer = Some((id, Vec::new()));
             }
             wl_data_device::Event::Selection { id } => {
@@ -1931,6 +2022,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                 if !own {
                     state.own_clipboard = false;
                 }
+                state.pending_source_actions = None;
                 state.data_offer = id.map(|offer| {
                     let mimes = match state.pending_offer.take() {
                         Some((pending, mimes)) if pending == offer => mimes,
@@ -1957,18 +2049,42 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            if let Some((pending, mimes)) = state.pending_offer.as_mut() {
-                if pending == offer {
-                    mimes.push(mime_type);
-                    return;
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                if let Some((pending, mimes)) = state.pending_offer.as_mut() {
+                    if pending == offer {
+                        mimes.push(mime_type);
+                        return;
+                    }
+                }
+                if let Some((stored, mimes, _)) = state.data_offer.as_mut() {
+                    if stored == offer {
+                        mimes.push(mime_type);
+                    }
                 }
             }
-            if let Some((stored, mimes, _)) = state.data_offer.as_mut() {
-                if stored == offer {
-                    mimes.push(mime_type);
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                if let WEnum::Value(actions) = source_actions {
+                    if state
+                        .pending_offer
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending == offer)
+                    {
+                        state.pending_source_actions = Some(actions);
+                    }
+                    if state.drop_offer.as_ref().is_some_and(|o| o == offer) {
+                        state.drop_source_actions = Some(actions);
+                    }
                 }
             }
+            wl_data_offer::Event::Action { dnd_action } => {
+                if let WEnum::Value(action) = dnd_action {
+                    if state.drop_offer.as_ref().is_some_and(|o| o == offer) {
+                        state.drop_action = Some(action);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1984,12 +2100,19 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     ) {
         match event {
             wl_data_source::Event::Send { fd, .. } => {
-                let mut file = File::from(fd);
-                let _ = file.write_all(state.clipboard_text.as_bytes());
-                let _ = file.flush();
+                // A slow/blocked reader must not freeze the event loop;
+                // hand the fd and a text snapshot to a writer thread.
+                let text = state.clipboard_text.clone();
+                std::thread::spawn(move || {
+                    let mut file = File::from(fd);
+                    let _ = file.write_all(text.as_bytes());
+                    let _ = file.flush();
+                });
             }
             wl_data_source::Event::Cancelled => {
-                state.data_source = None;
+                if let Some(old) = state.data_source.take() {
+                    old.destroy();
+                }
                 state.own_clipboard = false;
             }
             _ => {}
@@ -2184,6 +2307,15 @@ fn main() {
     }
 
     app.shutdown();
+    if app.discard_compositor_session {
+        if let Some(session) = app.session.take() {
+            session.remove();
+        }
+        if let Some(ts) = app.toplevel_session.take() {
+            ts.destroy();
+        }
+        let _ = conn.flush();
+    }
 }
 
 #[cfg(test)]
