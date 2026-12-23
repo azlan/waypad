@@ -1875,6 +1875,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                         state.drop_offer = Some(id);
                         state.drop_mimes = mimes;
                     } else {
+                        id.destroy();
                         state.drop_offer = None;
                         state.drop_mimes = Vec::new();
                     }
@@ -1882,7 +1883,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
             }
             wl_data_device::Event::Motion { .. } => {}
             wl_data_device::Event::Leave => {
-                state.drop_offer = None;
+                // The offer object is ours to destroy: dropping the
+                // proxy would leak one server object per drag.
+                if let Some(offer) = state.drop_offer.take() {
+                    offer.destroy();
+                }
                 state.drop_mimes = Vec::new();
             }
             wl_data_device::Event::Drop => {

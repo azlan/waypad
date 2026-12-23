@@ -151,9 +151,12 @@ are fixed; each fix keeps the suite green.
   short wrapped rows (per cursor, via the cursor goals).
 - [ ] Editor/lexer, remaining: several separate undo steps between two
   frames only leave the last one's span for the caches.
-- [ ] Model/persistence, remaining: `process_alive` can be fooled by
-  PID reuse; `atomic_write_with` temp names collide for the same path
-  from one process.
+- [x] `process_alive` checks the process name (a recycled pid is not a
+  live window); `atomic_write_with` temp names carry a counter so two
+  writes cannot collide; a drag-and-drop `wl_data_offer` is destroyed on
+  leave/reject instead of leaking a server object.
 - [ ] `untitled_counter` is still persisted though titles are always
-  "untitled"; several vendored `ui.rs` widgets are unused
-  (`combo_overlay` is never called, so combo dropdowns cannot draw).
+  "untitled" (kept for session compatibility).
+- [ ] Vendored `ui.rs` widgets unused by waypad (`combo`, `radio`,
+  splitters, `keys`/`take_key`, `combo_overlay`) stay for parity with
+  the upstream hhd toolkit; no waypad widget relies on them.

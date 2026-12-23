@@ -173,13 +173,36 @@ impl Store {
         set.into_iter().collect()
     }
 
+    /// Is `pid` a running waypad process? `/proc/<pid>` alone can be a
+    /// recycled pid (the original window died and the kernel gave the
+    /// number to something else), which would make a dead slot look
+    /// alive forever; the process name must look like ours too.
     pub fn process_alive(pid: u32) -> bool {
         let procfs = Path::new("/proc");
         if !procfs.exists() {
             // Cannot tell: keep the data.
             return true;
         }
-        procfs.join(pid.to_string()).exists()
+        let dir = procfs.join(pid.to_string());
+        if !dir.exists() {
+            return false;
+        }
+        if let Ok(comm) = fs::read_to_string(dir.join("comm")) {
+            let comm = comm.trim();
+            if comm.starts_with("waypad") {
+                return true;
+            }
+        }
+        match fs::read_link(dir.join("exe")) {
+            Ok(exe) => exe
+                .file_name()
+                .map(|n| n.to_string_lossy().starts_with("waypad"))
+                .unwrap_or(false),
+            // Unreadable (other user): trust the pid exists rather
+            // than dropping someone's window state.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
+            Err(_) => false,
+        }
     }
 
     /// Recover buffers left behind by instances that died without a
@@ -483,6 +506,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with(path, |f| f.write_all(bytes))
 }
 
+/// Distinguishes concurrent temp files from one process (a pid alone
+/// would collide when two writes to the same target overlap).
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Fill a temp file next to `path` with `fill`, fsync it, then rename
 /// over the target: the file is always either the old or the new
 /// content, never a torn write. Streaming callers write piece by piece.
@@ -496,7 +523,11 @@ pub fn atomic_write_with(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let res = (|| {
         let mut f = File::create(&tmp)?;
         fill(&mut f)?;
