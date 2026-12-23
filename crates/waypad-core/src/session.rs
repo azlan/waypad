@@ -65,8 +65,7 @@ impl Default for SidebarState {
 /// Repair a window's panes/layout/active indices: at least one pane,
 /// layout referencing existing panes, every pane once, active indices
 /// in range.
-fn sanitize_window(panes: &mut Vec<PaneSession>, layout: &mut LayoutNode, active_pane: &mut usize) {
-    if panes.is_empty() {
+fn sanitize_window(panes: &mut Vec<PaneSession>, layout: &mut LayoutNode, active_pane: &mut usize) {    if panes.is_empty() {
         panes.push(PaneSession::default());
     }
     for p in panes.iter_mut() {
@@ -115,13 +114,43 @@ fn sanitize_window(panes: &mut Vec<PaneSession>, layout: &mut LayoutNode, active
     if layout.leaves().is_empty() {
         *layout = LayoutNode::Leaf { pane: 0 };
     }
+    clamp_layout(layout);
     *active_pane = (*active_pane).min(panes.len() - 1);
+}
+
+/// Keep split ratios finite and inside the interactive clamp range.
+fn clamp_layout(node: &mut LayoutNode) {
+    match node {
+        LayoutNode::Leaf { .. } => {}
+        LayoutNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            if !ratio.is_finite() {
+                *ratio = 0.5;
+            } else {
+                *ratio = ratio.clamp(0.05, 0.95);
+            }
+            clamp_layout(first);
+            clamp_layout(second);
+        }
+    }
+}
+
+/// Clamp restored window dimensions so corrupt session values cannot
+/// overflow later SHM size math.
+fn sanitize_window_size(window: &mut WindowSession) {
+    window.width = window.width.clamp(320, 16_384);
+    window.height = window.height.clamp(240, 16_384);
 }
 
 impl Session {
     /// Repair a session loaded from disk.
     pub fn sanitize(mut self) -> Self {
         sanitize_window(&mut self.panes, &mut self.layout, &mut self.active_pane);
+        sanitize_window_size(&mut self.window);
         if self.version == 0 {
             self.version = SESSION_VERSION;
         }
@@ -152,7 +181,10 @@ impl Session {
             .unwrap_or(LayoutNode::Leaf { pane: 0 });
         self.layout.renumber(pane);
         self.panes.remove(pane);
-        self.active_pane = self.active_pane.saturating_sub(1).min(self.panes.len() - 1);
+        if pane < self.active_pane {
+            self.active_pane -= 1;
+        }
+        self.active_pane = self.active_pane.min(self.panes.len() - 1);
         true
     }
 }
@@ -203,6 +235,7 @@ impl WindowState {
     /// Repair a state loaded from disk (see [`Session::sanitize`]).
     pub fn sanitize(mut self) -> Self {
         sanitize_window(&mut self.panes, &mut self.layout, &mut self.active_pane);
+        sanitize_window_size(&mut self.window);
         if self.id.is_empty() {
             self.id = "main".into();
         }
@@ -486,6 +519,46 @@ mod tests {
         // Pane 2 is renumbered to 1, layout keeps two leaves.
         assert_eq!(s.layout.leaves(), vec![0, 1]);
         assert_eq!(s.panes.len(), 2);
+    }
+
+    #[test]
+    fn close_pane_keeps_active_when_later_pane_closes() {
+        let mut s = Session::default();
+        s.split(0, SplitDir::Row);
+        s.split(1, SplitDir::Column);
+        s.active_pane = 1;
+        assert!(s.close_pane(2));
+        assert_eq!(s.active_pane, 1, "closing a later pane must not move focus");
+        assert!(s.close_pane(0));
+        assert_eq!(s.active_pane, 0);
+        assert_eq!(s.panes.len(), 1);
+    }
+
+    #[test]
+    fn sanitize_clamps_ratios_and_window_size() {
+        let mut s = Session::default();
+        s.split(0, SplitDir::Row);
+        s.window.width = u32::MAX;
+        s.window.height = 0;
+        if let LayoutNode::Split { ratio, .. } = &mut s.layout {
+            *ratio = f64::NAN;
+        }
+        let mut s = s.sanitize();
+        assert_eq!(s.window.width, 16_384);
+        assert_eq!(s.window.height, 240);
+        match &mut s.layout {
+            LayoutNode::Split { ratio, .. } => {
+                assert_eq!(*ratio, 0.5);
+                *ratio = 99.0;
+            }
+            _ => panic!("expected split"),
+        }
+        // A large finite ratio is clamped on the next sanitize too.
+        let s = s.sanitize();
+        match s.layout {
+            LayoutNode::Split { ratio, .. } => assert_eq!(ratio, 0.95),
+            _ => panic!("expected split"),
+        }
     }
 
     #[test]

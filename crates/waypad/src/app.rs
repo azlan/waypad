@@ -2646,6 +2646,7 @@ impl App {
                     };
                     let opts = waypad_core::SearchOptions {
                         match_case: self.find.match_case,
+                        whole_word: self.find.whole_word,
                         ..Default::default()
                     };
                     self.find.hits = waypad_core::find_in_files(&dir, &query, &opts);

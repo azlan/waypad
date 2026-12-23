@@ -78,9 +78,11 @@ impl FilePicker {
     /// home directory (then `/`).
     pub fn new(dir: PathBuf) -> Self {
         let dir = if dir.is_dir() {
-            dir
+            dir.canonicalize().unwrap_or(dir)
         } else {
-            home_dir().unwrap_or_else(|| PathBuf::from("/"))
+            home_dir()
+                .map(|h| h.canonicalize().unwrap_or(h))
+                .unwrap_or_else(|| PathBuf::from("/"))
         };
         let mut p = Self {
             dir,
@@ -126,6 +128,15 @@ impl FilePicker {
                         })
                     })
                     .collect();
+                if self.sort_field == Some(SortField::Size) {
+                    for e in &mut items {
+                        if !e.is_dir {
+                            e.size = std::fs::metadata(self.dir.join(&e.name))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                        }
+                    }
+                }
                 if let Some(field) = self.sort_field {
                     let ascending = self.sort_ascending;
                     items.sort_by(|a, b| entry_cmp(field, ascending, a, b));
@@ -242,9 +253,13 @@ pub fn normalize(p: &Path) -> PathBuf {
     for c in p.components() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
             other => out.push(other),
         }
     }
@@ -386,6 +401,41 @@ mod tests {
         // A file returns its path.
         let i = p.entries.iter().position(|e| e.name == "b.txt").unwrap();
         assert_eq!(p.activate(i), Some(d.join("b.txt")));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn normalize_preserves_relative_parent_and_root() {
+        assert_eq!(normalize(Path::new("../foo")), PathBuf::from("../foo"));
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize(Path::new("/../b")), PathBuf::from("/b"));
+        assert_eq!(normalize(Path::new("./a//b/../c")), PathBuf::from("a/c"));
+    }
+
+    #[test]
+    fn new_with_relative_dir_is_absolutized() {
+        let p = FilePicker::new(PathBuf::from("."));
+        assert!(p.dir.is_absolute(), "dir was {:?}", p.dir);
+        assert!(p.error.is_none());
+    }
+
+    #[test]
+    fn size_sort_survives_navigation() {
+        let d = temp_dir("sizenav");
+        std::fs::write(d.join("sub/big.txt"), "0123456789").unwrap();
+        std::fs::write(d.join("sub/small.txt"), "x").unwrap();
+        let mut p = FilePicker::new(d.clone());
+        p.set_sort(SortField::Size);
+        let sub = p.entries.iter().position(|e| e.name == "sub").unwrap();
+        p.activate(sub);
+        let files: Vec<(&str, u64)> = p
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| (e.name.as_str(), e.size))
+            .collect();
+        assert_eq!(files, vec![("small.txt", 1), ("big.txt", 10)]);
+        assert_eq!(p.sort_field, Some(SortField::Size));
         let _ = std::fs::remove_dir_all(d);
     }
 

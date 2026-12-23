@@ -216,3 +216,15 @@ invariants plus exact undo/redo restoration. Findings fixed so far:
   atomic temp state/backup files are 0600 and created with
   `create_new` (no predictable symlink redirection), and window-state
   files/dirs get the same private modes.
+
+- [x] Session sanitize clamps split ratios (finite, 0.05..0.95) and
+  restored window sizes (320x240..16384) so corrupt JSON cannot give
+  panes negative sizes or overflow SHM math; close_pane only changes
+  active_pane when the closed pane was before it.
+- [x] File picker canonicalizes its starting dir (relative `waypad
+  src/main.rs` no longer breaks `..`), normalize preserves leading
+  `..`, and refresh fills sizes when Size sort is active so navigating
+  keeps the real size order.
+- [x] Find in Files splits LF/CRLF/CR-only lines like the editor,
+  reports correct line/column for CR files, and honours Whole word
+  (`SearchOptions::whole_word`, wired from the find bar).
