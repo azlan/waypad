@@ -5024,6 +5024,46 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
     if let Some(field) = sort_click {
         picker.set_sort(field);
     }
+    // Keyboard navigation: plain Up/Down move the list selection
+    // (a single-line field has no use for them), clamped to the
+    // list and scrolled into view. The name field is synced to the
+    // selected entry, so Enter submits it through the field below
+    // exactly like a mouse selection; key repeat drives held keys.
+    let mut nav: i32 = 0;
+    ui.st.keys.retain(|k| {
+        if !k.ctrl && !k.shift && k.sym == xkbcommon::xkb::keysyms::KEY_Up {
+            nav -= 1;
+            false
+        } else if !k.ctrl && !k.shift && k.sym == xkbcommon::xkb::keysyms::KEY_Down {
+            nav += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if nav != 0 && !picker.entries.is_empty() {
+        let last = picker.entries.len() as i32 - 1;
+        let cur = match picker.selected {
+            Some(i) => i as i32 + nav,
+            None => {
+                if nav > 0 {
+                    0
+                } else {
+                    last
+                }
+            }
+        };
+        let idx = cur.clamp(0, last) as usize;
+        picker.selected = Some(idx);
+        *name = picker.entries[idx].name.clone();
+        let top = idx as f64 * row_h;
+        if top < *list_scroll {
+            *list_scroll = top;
+        } else if top + row_h > *list_scroll + list.h {
+            *list_scroll = top + row_h - list.h;
+        }
+        *list_scroll = list_scroll.clamp(0.0, max_scroll);
+    }
     let fr = Rect::new(
         content.x + 84.0,
         content.bottom() - 62.0,
@@ -6381,6 +6421,56 @@ mod tests {
         app.draw_frame(&ctx, 800.0, 600.0);
         assert_eq!(sort_state(&app), (Some(SortField::Name), true));
         assert!(app.dialog.is_some(), "sorting keeps the picker open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_keyboard_navigation_opens_file() {
+        use xkbcommon::xkb::keysyms::{KEY_Down, KEY_Return, KEY_Up};
+        let (mut app, dir) = picker_test_app("kbnav");
+        let file = dir.join("hello.txt");
+        // Mirror open_files_dialog: the name field owns the keyboard.
+        app.ui.focus_field("fp_name", 0, true);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let key = |sym: u32| crate::ui::KeyEv {
+            sym,
+            ctrl: false,
+            shift: false,
+            utf8: String::new(),
+        };
+        let state = |app: &App| match &app.dialog {
+            Some(Dialog::FilePicker { picker, name, .. }) => (picker.selected, name.clone()),
+            _ => panic!("picker should be open"),
+        };
+        app.draw_frame(&ctx, 800.0, 600.0);
+        // Down from no selection lands on the first entry ("..").
+        app.ui.push_key(key(KEY_Down));
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(state(&app), (Some(0), "..".to_string()));
+        app.ui.push_key(key(KEY_Down));
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(state(&app), (Some(1), "hello.txt".to_string()));
+        // Clamped at both ends.
+        app.ui.push_key(key(KEY_Down));
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(state(&app).0, Some(1));
+        app.ui.push_key(key(KEY_Up));
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(state(&app), (Some(0), "..".to_string()));
+        app.ui.push_key(key(KEY_Up));
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(state(&app).0, Some(0));
+        // Enter on the file opens it.
+        app.ui.push_key(key(KEY_Down));
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.push_key(key(KEY_Return));
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(app.dialog.is_none(), "Enter opens the selected file");
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(file.as_path())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
