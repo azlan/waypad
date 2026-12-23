@@ -5724,6 +5724,19 @@ mod tests {
     }
 
     #[test]
+    fn tiny_window_renders_without_panic() {
+        let store = temp_store("tiny");
+        let mut app = App::new(store, false, true, &[]);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 120).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        // Shorter than the scrollbar's 24px minimum grab and than the
+        // fixed chrome: must lay out without panicking.
+        app.draw_frame(&ctx, 300.0, 120.0);
+        app.ui.open_menu = Some("Encoding".into());
+        app.draw_frame(&ctx, 300.0, 120.0);
+    }
+
+    #[test]
     fn click_outside_menu_closes_dropdown() {
         let store = temp_store("menuoutside");
         let mut app = App::new(store, false, true, &[]);

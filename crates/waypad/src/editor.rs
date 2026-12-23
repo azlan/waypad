@@ -708,7 +708,9 @@ pub fn thumb_rect(track: Rect, view: f64, content: f64, scroll: f64) -> Option<R
         return None;
     }
     let max = content - view;
-    let thumb_h = (track.h * view / content).clamp(24.0, track.h);
+    // A 24px minimum grab, but never more than the track itself (a
+    // tiny view makes the track shorter than the minimum).
+    let thumb_h = (track.h * view / content).clamp(track.h.min(24.0), track.h);
     let t = (scroll / max).clamp(0.0, 1.0);
     let y = track.y + (track.h - thumb_h) * t;
     Some(Rect::new(track.x + 2.0, y, 6.0, thumb_h))
@@ -762,7 +764,7 @@ pub fn hthumb_rect(track: Rect, view: f64, max_scroll: f64, scroll_x: f64) -> Op
         return None;
     }
     let content = view + max_scroll;
-    let thumb_w = (track.w * view / content).clamp(24.0, track.w);
+    let thumb_w = (track.w * view / content).clamp(track.w.min(24.0), track.w);
     let t = (scroll_x / max_scroll).clamp(0.0, 1.0);
     let x = track.x + (track.w - thumb_w) * t;
     Some(Rect::new(x, track.y + 2.0, thumb_w, 6.0))
@@ -1726,6 +1728,13 @@ mod tests {
         assert!((t.x - 150.0).abs() < 1e-9);
         let t = hthumb_rect(track, 100.0, 100_000.0, 0.0).unwrap();
         assert_eq!(t.w, 24.0);
+        // A track narrower than the 24px minimum grab must not panic
+        // (inverted clamp bounds) - it shrinks to the track.
+        let tiny = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let t = hthumb_rect(tiny, 5.0, 100.0, 0.0).unwrap();
+        assert_eq!(t.w, 10.0);
+        let t = thumb_rect(tiny, 5.0, 100.0, 0.0).unwrap();
+        assert_eq!(t.h, 10.0);
     }
 
     #[test]
