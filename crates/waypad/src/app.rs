@@ -2720,11 +2720,17 @@ impl App {
                     }
                 }
             }
+            // A press outside the menu bar and the open dropdown
+            // closes the menu, even when a widget underneath (editor,
+            // toolbar, tabs) claimed the press first.
             if ui.st.open_menu.is_some() {
-                if let Some((_, _)) = ui.st.press {
-                    if !ui.st.press_claimed {
+                if let Some((px, py)) = ui.st.press {
+                    let in_bar = py >= title_h && py <= title_h + MENU_H;
+                    let in_dropdown = ui.st.block_rects.iter().any(|r| r.contains(px, py));
+                    if !in_bar && !in_dropdown {
                         ui.st.open_menu = None;
                         ui.st.open_submenu = None;
+                        ui.st.menu_sel = None;
                     }
                 }
             }
@@ -5696,6 +5702,23 @@ mod tests {
         app.draw_frame(&ctx, 800.0, 400.0);
         assert_eq!(app.ui.open_menu, None, "dropdown closes after a click");
         assert_eq!(app.panes[0].tabs.len(), 2, "the item's action ran");
+    }
+
+    #[test]
+    fn click_outside_menu_closes_dropdown() {
+        let store = temp_store("menuoutside");
+        let mut app = App::new(store, false, true, &[]);
+        app.ui.open_menu = Some("Encoding".into());
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 400).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 400.0);
+        assert_eq!(app.ui.open_menu.as_deref(), Some("Encoding"));
+        // A click in the editor is claimed by the editor, but it must
+        // still dismiss the menu.
+        let er = app.panes[0].editor_rect;
+        app.ui.on_press(er.x + 100.0, er.y + 60.0);
+        app.draw_frame(&ctx, 800.0, 400.0);
+        assert_eq!(app.ui.open_menu, None, "outside click closes the menu");
     }
 
     #[test]
