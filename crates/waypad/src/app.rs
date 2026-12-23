@@ -3418,6 +3418,13 @@ fn draw_pane(
             }
         }
     }
+    // Double-click on empty strip space opens a new tab.
+    if let Some((px, py)) = ui.st.press {
+        if strip.contains(px, py) && !ui.st.press_claimed && fcx.press_double {
+            ui.st.press_claimed = true;
+            fcx.actions.push(Action::NewTabIn(pane_idx));
+        }
+    }
     let plus = Rect::new(strip.right() - 26.0, strip.y + 5.0, 20.0, strip.h - 10.0);
     if ui.button(&format!("newtab-{pane_idx}"), plus, "+", true) {
         fcx.actions.push(Action::NewTabIn(pane_idx));
@@ -5311,6 +5318,26 @@ mod tests {
             app.draw_frame(&ctx, 800.0, 400.0);
         }
         assert!(!app.panes[0].tabs[0].bookmarks.contains(&0));
+    }
+
+    #[test]
+    fn double_click_empty_tab_strip_opens_tab() {
+        let store = temp_store("dblstrip");
+        let mut app = App::new(store, false, true, &[]);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 700, 400).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 700.0, 400.0);
+        }
+        let strip = app.panes[0].strip_rect;
+        app.press_double = true;
+        app.ui
+            .on_press(strip.right() - 200.0, strip.y + strip.h / 2.0);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 700.0, 400.0);
+        }
+        assert_eq!(app.panes[0].tabs.len(), 2);
     }
 
     #[test]
