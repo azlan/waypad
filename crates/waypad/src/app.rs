@@ -42,6 +42,9 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub struct Tab {
     /// Handle into the App's `DocumentStore` (the single owner).
     pub doc_id: DocId,
+    /// Preview tab (Sublime): opened by a single click in the folder
+    /// sidebar and reused by the next one; double-click pins it.
+    pub transient: bool,
     /// Vertical scroll in pixels.
     pub scroll: f64,
     /// Horizontal scroll in pixels.
@@ -75,6 +78,7 @@ impl Tab {
     pub fn new(doc_id: DocId, backup_rev: u64) -> Self {
         Self {
             doc_id,
+            transient: false,
             scroll: 0.0,
             scroll_x: 0.0,
             backup: None,
@@ -742,6 +746,7 @@ impl App {
             let doc_id = self.docs.add(doc);
             let tab = Tab {
                 doc_id,
+                transient: false,
                 scroll: 0.0,
                 scroll_x: 0.0,
                 backup: Some(r.name),
@@ -810,6 +815,13 @@ impl App {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path) {
+        self.open_path_as(path, false);
+    }
+
+    /// `transient` opens a preview tab: the next transient open
+    /// reuses it instead of piling up tabs; a permanent open (or a
+    /// double-click) pins it. A dirty preview is never discarded.
+    pub(crate) fn open_path_as(&mut self, path: &Path, transient: bool) {
         // Above HUGE_FILE_BYTES the file is mapped rather than
         // loaded (editable, constant-ish RAM); only files the
         // mapped path rejects (UTF-16/BOM/CRLF) fall back to the
@@ -828,10 +840,33 @@ impl App {
                     _ => false,
                 };
                 if same {
+                    if !transient {
+                        // A deliberate open pins a preview tab.
+                        self.panes[pi].tabs[ti].transient = false;
+                    }
                     self.active_pane = pi;
                     self.panes[pi].active = ti;
                     self.pending_ensure = true;
                     return;
+                }
+            }
+        }
+        if transient {
+            let pi = self.active_pane;
+            if let Some(ti) = self
+                .panes
+                .get(pi)
+                .and_then(|p| p.tabs.iter().position(|t| t.transient))
+            {
+                let doc_id = self.panes[pi].tabs[ti].doc_id;
+                let dirty = self.docs.get(doc_id).map(|d| d.dirty).unwrap_or(false);
+                if !dirty {
+                    let t = self.panes[pi].tabs.remove(ti);
+                    self.docs.release(t.doc_id);
+                    let pane = &mut self.panes[pi];
+                    if pane.active >= pane.tabs.len() {
+                        pane.active = pane.tabs.len().saturating_sub(1);
+                    }
                 }
             }
         }
@@ -852,6 +887,7 @@ impl App {
                 let pane = &mut self.panes[pane_idx];
                 pane.tabs.push(Tab::new(doc_id, rev));
                 let last = pane.tabs.len() - 1;
+                pane.tabs[last].transient = transient;
                 pane.tabs[last].large = large || read_only;
                 if read_only {
                     pane.tabs[last].preview = waypad_core::LineView::open(path, 1).ok();
@@ -2805,7 +2841,7 @@ impl App {
                 ui.block_press(ctx_menu_rect(m, w, h));
             }
 
-            let mut open_path: Option<std::path::PathBuf> = None;
+            let mut open_path: Option<(std::path::PathBuf, bool)> = None;
             let mut toggle_dir: Option<std::path::PathBuf> = None;
             if let (Some(sb), Some(sr)) = (self.sidebar.as_mut(), sidebar_rect) {
                 ui.fill(sr, ui.st.palette.panel);
@@ -2884,7 +2920,7 @@ impl App {
                         if row.is_dir {
                             toggle_dir = Some(row.path);
                         } else {
-                            open_path = Some(row.path);
+                            open_path = Some((row.path, ui.st.press_double));
                         }
                     }
                 }
@@ -2898,8 +2934,9 @@ impl App {
                 // tree immediately instead of waiting for the release.
                 self.mark_dirty();
             }
-            if let Some(p) = open_path {
-                self.open_path(&p);
+            if let Some((p, double)) = open_path {
+                // Single click = preview (reused), double = permanent.
+                self.open_path_as(&p, !double);
                 self.mark_dirty();
             }
 
@@ -3438,6 +3475,7 @@ fn restore_tab(docs: &mut DocumentStore, store: &Store, ts: &TabSession) -> Tab 
     let backup_rev = doc.revision;
     let doc_id = docs.add(doc);
     Tab {
+        transient: false,
         backup_rev,
         backup: if ts.backup.is_some() {
             ts.backup.clone()
@@ -7822,6 +7860,43 @@ mod tests {
         }
         let frame2 = t2.elapsed() - expand;
         eprintln!("accept {accept:?} frame {frame:?} expand3000 {expand:?} frame-after {frame2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_preview_tabs_are_reused_and_pinned() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-preview-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let store = temp_store("preview");
+        let mut app = App::new(store, false, true, &[]);
+        let tabs = |app: &App| app.panes[0].tabs.len();
+        let start = tabs(&app);
+        // Single (transient) opens reuse one tab.
+        app.open_path_as(&dir.join("a.txt"), true);
+        assert_eq!(tabs(&app), start + 1);
+        assert!(app.panes[0].tabs[app.panes[0].active].transient);
+        app.open_path_as(&dir.join("b.txt"), true);
+        assert_eq!(tabs(&app), start + 1, "preview tab reused, not stacked");
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(dir.join("b.txt").as_path())
+        );
+        // A permanent open of the same file pins it.
+        app.open_path_as(&dir.join("b.txt"), false);
+        assert!(!app.panes[0].tabs[app.panes[0].active].transient);
+        app.open_path_as(&dir.join("a.txt"), true);
+        assert_eq!(tabs(&app), start + 2, "pinned tab is not reused");
+        // A dirty preview is never discarded by the next one.
+        app.active_doc_mut().unwrap().insert("edit");
+        app.open_path_as(&dir.join("c.txt"), true);
+        assert_eq!(tabs(&app), start + 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
