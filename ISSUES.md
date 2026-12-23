@@ -197,3 +197,10 @@ invariants plus exact undo/redo restoration. Findings fixed so far:
   and unit regressions for same-line multi-cursor carets, overlapping
   word deletes, no-op cursors, line-op caret remapping, selection
   preservation on undo/redo, and the removed-lines selection bug.
+
+- [x] Saving a mapped document opened through a symlink truncated the
+  symlink target under the live mmap (SIGBUS). Saves now resolve a
+  symlink-to-regular target and atomically rename over the resolved
+  target (preserving the link), use `O_EXCL` unique temp names (no
+  predictable temp symlink redirection), and a failed Save-As leaves
+  the document's path and dirty flag unchanged.

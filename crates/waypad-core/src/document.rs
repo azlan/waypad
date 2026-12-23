@@ -664,62 +664,82 @@ impl Document {
         // file. (A mapped document especially must not truncate its
         // own file under the live mapping - SIGBUS - but every save
         // benefits: a disk-full or a crash mid-write used to leave the
-        // original truncated.) Existing non-regular targets (symlinks,
-        // devices, FIFOs) keep the direct write so saving through them
-        // still writes instead of replacing them with a regular file.
-        let replace = std::fs::symlink_metadata(path)
-            .map(|md| md.file_type().is_file())
-            .unwrap_or(true);
-        let target = if replace {
-            let mut t = path.as_os_str().to_os_string();
-            t.push(format!(".waypad-tmp-{}", std::process::id()));
-            PathBuf::from(t)
-        } else {
-            path.to_path_buf()
+        // original truncated.) A symlink to a regular file is saved
+        // atomically through its resolved target, keeping the link
+        // itself; existing non-regular targets (FIFOs, devices, ...)
+        // keep the direct write.
+        let sym = std::fs::symlink_metadata(path);
+        let followed = std::fs::metadata(path);
+        let (replace_target, existing_md) = match (&sym, &followed) {
+            (Ok(sm), Ok(md))
+                if sm.file_type().is_file() && md.file_type().is_file() =>
+            {
+                (Some(path.to_path_buf()), Some(md.clone()))
+            }
+            (Ok(sm), Ok(md))
+                if sm.file_type().is_symlink() && md.file_type().is_file() =>
+            {
+                match path.canonicalize() {
+                    Ok(real) => (Some(real), Some(md.clone())),
+                    Err(_) => (None, Some(md.clone())),
+                }
+            }
+            (Err(e), _) if e.kind() == io::ErrorKind::NotFound => {
+                (Some(path.to_path_buf()), None)
+            }
+            _ => (None, followed.ok()),
         };
-        let mut result = self.write_content(&target);
-        if replace {
-            match &result {
-                Ok(()) => {
-                    // The rename keeps the temp file's identity:
-                    // carry the original permissions over so a save
-                    // does not widen a 0600 file to the umask default.
-                    if let Ok(md) = std::fs::metadata(path) {
-                        let _ = std::fs::set_permissions(&target, md.permissions());
+        if let Some(target) = replace_target {
+            match Self::open_save_temp(&target, existing_md.as_ref()) {
+                Ok((tmp, file)) => {
+                    let mut result = self.write_content(file);
+                    if result.is_ok() {
+                        if let Some(md) = &existing_md {
+                            if let Err(e) = std::fs::set_permissions(&tmp, md.permissions()) {
+                                result = Err(e);
+                            }
+                        }
                     }
-                    if let Err(e) = std::fs::rename(&target, path) {
-                        let _ = std::fs::remove_file(&target);
-                        return Err(e);
+                    if result.is_ok() {
+                        if let Err(e) = std::fs::rename(&tmp, &target) {
+                            result = Err(e);
+                        }
                     }
+                    if result.is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    return result;
                 }
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     // Read-only directory with a writable file: the
                     // atomic rename is impossible. Write in place,
                     // except over a mapped document's own file where
                     // truncating would fault the live mapping.
-                    let _ = std::fs::remove_file(&target);
                     if self.mapped && self.same_file(path) {
-                        return result;
+                        return Err(e);
                     }
-                    result = self.write_content(path);
                 }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&target);
-                }
+                Err(e) => return Err(e),
             }
         }
-        result
+        if self.mapped && self.same_file(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mapped file cannot be rewritten in place",
+            ));
+        }
+        let file = std::fs::File::create(path)?;
+        self.write_content(file)
     }
 
-    /// Encode and write the buffer to `target` (see `save_to`).
-    fn write_content(&self, target: &Path) -> io::Result<()> {
+    /// Encode and write the buffer to `file` (see `save_to`).
+    fn write_content(&self, file: std::fs::File) -> io::Result<()> {
+        use std::io::Write as _;
         match self.encoding {
             Encoding::Utf8 => {
                 // Stream piece by piece: a multi-GB document is never
                 // materialized for a plain save.
-                let file = std::fs::File::create(target)?;
                 let mut w = std::io::BufWriter::new(file);
-                use std::io::Write as _;
                 if self.bom {
                     w.write_all(&[0xEF, 0xBB, 0xBF])?;
                 }
@@ -734,9 +754,7 @@ impl Document {
             Encoding::Utf16Le | Encoding::Utf16Be | Encoding::Latin1 if self.mapped => {
                 // Stream line by line: a multi-GB transcoded document
                 // is never materialized for a save either.
-                let file = std::fs::File::create(target)?;
                 let mut w = std::io::BufWriter::new(file);
-                use std::io::Write as _;
                 let enc = self.encoding;
                 if self.bom {
                     let bom_bytes: &[u8] = match enc {
@@ -765,9 +783,51 @@ impl Document {
                 let bytes = self
                     .encoding
                     .encode(&self.text_with_line_ending(), self.bom);
-                std::fs::write(target, bytes)
+                let mut f = file;
+                f.write_all(&bytes)
             }
         }
+    }
+
+    /// Exclusive atomic temp file next to `target` (same directory,
+    /// O_EXCL so a pre-created symlink cannot redirect the write, and a
+    /// unique per-process suffix so repeated saves never collide).
+    fn open_save_temp(
+        target: &Path,
+        existing: Option<&std::fs::Metadata>,
+    ) -> io::Result<(PathBuf, std::fs::File)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = target.parent().unwrap_or_else(|| Path::new("."));
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        let mut last = None;
+        for _ in 0..1024 {
+            let tmp = dir.join(format!(
+                ".{name}.waypad-tmp-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+                let mode = match existing {
+                    Some(md) => md.permissions().mode(),
+                    None => 0o666,
+                };
+                opts.mode(mode);
+            }
+            match opts.open(&tmp) {
+                Ok(f) => return Ok((tmp, f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "temp files")))
     }
 
     /// Whether `path` resolves to the same file as this document's.
@@ -857,8 +917,14 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
-        self.path = Some(path.to_path_buf());
-        self.save()
+        let previous = self.path.replace(path.to_path_buf());
+        match self.save() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.path = previous;
+                Err(e)
+            }
+        }
     }
 
     /// Convert the stored line ending (marks the document modified;
@@ -2378,6 +2444,71 @@ mod tests {
         d.write_text_to(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "a\nb\nc");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_save_through_symlink_keeps_link_and_does_not_truncate_mapping() {
+        let dir = std::env::temp_dir().join(format!("waypad-map-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.txt");
+        std::fs::write(&real, "one\ntwo\nthree\n").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut doc = Document::open_mapped("m", &link).unwrap();
+        doc.set_caret(Pos::new(1, 0), false);
+        doc.insert("X");
+        doc.save().unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "one\nXtwo\nthree\n");
+        assert_eq!(doc.text(), "one\nXtwo\nthree\n");
+        assert!(doc.mapped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_as_keeps_path_and_dirty() {
+        let dir = std::env::temp_dir().join(format!("waypad-saveas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("orig.txt");
+        std::fs::write(&orig, "old").unwrap();
+        let mut d = Document::open("d", &orig).unwrap();
+        d.insert("new ");
+        assert!(d.dirty);
+        // Saving over a directory fails; the original target/path and
+        // dirty flag must survive so a retry or normal Ctrl+S works.
+        let bad = dir.join("subdir");
+        std::fs::create_dir_all(&bad).unwrap();
+        assert!(d.save_as(&bad).is_err());
+        assert_eq!(d.path.as_deref(), Some(orig.as_path()));
+        assert!(d.dirty);
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "old");
+        let good = dir.join("good.txt");
+        d.save_as(&good).unwrap();
+        assert_eq!(d.path.as_deref(), Some(good.as_path()));
+        assert!(!d.dirty);
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "new old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_replace_range_leaves_no_undo_step_or_dirty() {
+        let mut d = doc("abc");
+        let rev = d.revision;
+        d.replace_range(Pos::new(0, 1), Pos::new(0, 1), "");
+        assert!(!d.dirty);
+        assert!(!d.can_undo());
+        assert_eq!(d.revision, rev);
+        // Reversed bounds delete the sorted range.
+        d.replace_range(Pos::new(0, 3), Pos::new(0, 1), "X");
+        assert_eq!(d.text(), "aX");
+        assert!(d.undo());
+        assert_eq!(d.text(), "abc");
     }
 
     #[test]
