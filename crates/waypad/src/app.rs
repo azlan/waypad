@@ -2238,6 +2238,39 @@ impl App {
     // ---- persistence ----
 
     pub fn session_snapshot(&self) -> Session {
+        // Documents are resolved through `tab_doc` (the migration's
+        // single lookup point), not by touching `Tab.doc` directly.
+        let mut panes = Vec::with_capacity(self.panes.len());
+        for pi in 0..self.panes.len() {
+            let pane = &self.panes[pi];
+            let mut tabs = Vec::with_capacity(pane.tabs.len());
+            for ti in 0..pane.tabs.len() {
+                let Some(doc) = self.tab_doc(pi, ti) else {
+                    continue;
+                };
+                let t = &pane.tabs[ti];
+                tabs.push(TabSession {
+                    id: doc.id.clone(),
+                    path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    title: doc.untitled_title.clone(),
+                    dirty: doc.dirty,
+                    backup: t.backup.clone(),
+                    caret: (doc.caret.line, doc.caret.col),
+                    anchor: doc.anchor.map(|a| (a.line, a.col)),
+                    scroll: t.scroll,
+                    scroll_x: t.scroll_x,
+                    line_ending: le_str(doc.line_ending).to_string(),
+                    encoding: doc.encoding.key().to_string(),
+                    language: t.lang.map(|l| l.key().to_string()).unwrap_or_default(),
+                    readonly: doc.readonly,
+                    bom: doc.bom,
+                });
+            }
+            panes.push(PaneSession {
+                tabs,
+                active: pane.active,
+            });
+        }
         Session {
             version: SESSION_VERSION,
             window: WindowSession {
@@ -2246,37 +2279,7 @@ impl App {
                 maximized: self.toplevel_maximized,
             },
             layout: self.layout.clone(),
-            panes: self
-                .panes
-                .iter()
-                .map(|p| PaneSession {
-                    tabs: p
-                        .tabs
-                        .iter()
-                        .map(|t| TabSession {
-                            id: t.doc.id.clone(),
-                            path: t
-                                .doc
-                                .path
-                                .as_ref()
-                                .map(|p| p.to_string_lossy().into_owned()),
-                            title: t.doc.untitled_title.clone(),
-                            dirty: t.doc.dirty,
-                            backup: t.backup.clone(),
-                            caret: (t.doc.caret.line, t.doc.caret.col),
-                            anchor: t.doc.anchor.map(|a| (a.line, a.col)),
-                            scroll: t.scroll,
-                            scroll_x: t.scroll_x,
-                            line_ending: le_str(t.doc.line_ending).to_string(),
-                            encoding: t.doc.encoding.key().to_string(),
-                            language: t.lang.map(|l| l.key().to_string()).unwrap_or_default(),
-                            readonly: t.doc.readonly,
-                            bom: t.doc.bom,
-                        })
-                        .collect(),
-                    active: p.active,
-                })
-                .collect(),
+            panes,
             active_pane: self.active_pane,
             settings: self.settings.clone(),
             untitled_counter: self.untitled_counter,
