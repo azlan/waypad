@@ -369,6 +369,8 @@ enum DialogAction {
 #[derive(Clone, Debug)]
 pub enum Action {
     NewTabIn(usize),
+    NewWindow,
+    CloseWindow,
     Open,
     OpenFolder,
     ToggleSidebar,
@@ -1679,12 +1681,20 @@ impl App {
         }
         if ctrl {
             match sym {
+                s if s == KEY_n && shift => {
+                    self.exec_action(Action::NewWindow);
+                    return;
+                }
                 s if s == KEY_n => {
                     self.new_tab_in(self.active_pane);
                     return;
                 }
                 s if s == KEY_o => {
                     self.open_files_dialog();
+                    return;
+                }
+                s if s == KEY_w && shift => {
+                    self.exec_action(Action::CloseWindow);
                     return;
                 }
                 s if s == KEY_w => {
@@ -2026,6 +2036,16 @@ impl App {
                 let p = if p == usize::MAX { self.active_pane } else { p };
                 self.new_tab_in(p)
             }
+            // Each window is its own process (one toplevel per
+            // process); "New Window" starts a second instance which
+            // restores a snapshot of the session, "Close Window"
+            // closes this one (its state is saved on exit).
+            Action::NewWindow => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+            }
+            Action::CloseWindow => self.request_quit(),
             Action::Open => self.open_files_dialog(),
             Action::OpenFolder => self.open_folder_dialog(),
             Action::ToggleSidebar => match self.sidebar.as_mut() {
@@ -3314,6 +3334,8 @@ impl App {
                 items: {
                     let mut items = vec![
                         MenuItem::action("New", "Ctrl+N"),
+                        MenuItem::action("New Window", "Ctrl+Shift+N"),
+                        MenuItem::action("Close Window", "Ctrl+Shift+W"),
                         MenuItem::action("Open...", "Ctrl+O"),
                         MenuItem::action("Open Folder...", "Ctrl+K Ctrl+O"),
                         MenuItem::sep(),
@@ -5210,6 +5232,8 @@ fn menu_action(path: &[String]) -> Option<Action> {
     let item = path.last()?.as_str();
     Some(match (menu, item) {
         ("File", "New") => Action::NewTabIn(usize::MAX),
+        ("File", "New Window") => Action::NewWindow,
+        ("File", "Close Window") => Action::CloseWindow,
         ("File", "Open...") => Action::Open,
         ("File", "Open Folder...") => Action::OpenFolder,
         ("File", "Save") => Action::Save,
@@ -7400,6 +7424,11 @@ mod tests {
 
     #[test]
     fn huge_file_opens_mapped_and_editable() {
+        // One 600 MB tmpfs file at a time: parallel copies fill /tmp
+        // and unrelated tests fail with ENOSPC (seen in the visual
+        // fuzz).
+        static HUGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = HUGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Sparse 600 MB file (real text prefix + zero tail) on
         // tmpfs via temp_dir, so the test writes no real data.
         let dir = std::env::temp_dir().join(format!("waypad-huge-{}", std::process::id()));
