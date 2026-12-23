@@ -5092,6 +5092,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
     Some(match (menu, item) {
         ("File", "New") => Action::NewTabIn(usize::MAX),
         ("File", "Open...") => Action::Open,
+        ("File", "Open Folder...") => Action::OpenFolder,
         ("File", "Save") => Action::Save,
         ("File", "Save As...") => Action::SaveAs,
         ("File", "Reload from Disk") => Action::Reload,
