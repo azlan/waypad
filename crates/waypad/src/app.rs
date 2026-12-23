@@ -256,6 +256,7 @@ pub enum Action {
     FindPrev,
     ReplaceOne,
     ReplaceAll,
+    ReplaceAllDocs,
     RunFindInFiles,
     OpenHit(usize),
     CloseFind,
@@ -1703,6 +1704,7 @@ impl App {
             Action::FindPrev => self.find_next(true),
             Action::ReplaceOne => self.replace_one(),
             Action::ReplaceAll => self.replace_all(),
+            Action::ReplaceAllDocs => self.replace_all_everywhere(),
             Action::CloseFind => {
                 self.find.open = false;
                 self.ui.focus = None;
@@ -2195,24 +2197,32 @@ impl App {
         let Some(tab) = pane.tabs.get_mut(pane.active) else {
             return;
         };
-        let mut count = 0usize;
-        let mut from = Pos::new(0, 0);
-        while let Some((lo, hi)) =
-            waypad_core::search::find(&tab.doc, &query, case, whole, from, false)
-        {
-            if lo < from {
-                break;
-            }
-            tab.doc.replace_range(lo, hi, &replacement);
-            from = tab.doc.caret;
-            count += 1;
-            if count > 100_000 {
-                break;
-            }
-        }
+        let count = replace_all_in_doc(&mut tab.doc, &query, &replacement, case, whole);
         self.status_msg = Some(format!("Replaced {count} occurrence(s)"));
         self.backup_due = true;
         self.pending_ensure = true;
+    }
+
+    /// Replace in every open tab (all panes).
+    fn replace_all_everywhere(&mut self) {
+        let query = self.find.query.clone();
+        let replacement = self.find.replacement.clone();
+        if query.is_empty() {
+            self.open_find(true);
+            self.status_msg = Some("Enter a query to replace".into());
+            return;
+        }
+        let case = self.find.match_case;
+        let whole = self.find.whole_word;
+        let mut count = 0usize;
+        for pane in &mut self.panes {
+            for tab in &mut pane.tabs {
+                count += replace_all_in_doc(&mut tab.doc, &query, &replacement, case, whole);
+            }
+        }
+        self.status_msg = Some(format!("Replaced {count} occurrence(s) in all tabs"));
+        self.backup_due = true;
+        self.session_dirty = true;
     }
 
     // ---- persistence ----
@@ -2794,6 +2804,7 @@ impl App {
                     MenuItem::sep(),
                     MenuItem::action("Find...", "Ctrl+F"),
                     MenuItem::action("Replace...", "Ctrl+H"),
+                    MenuItem::action("Replace All in All Documents", ""),
                     MenuItem::action("Go to Line...", "Ctrl+G"),
                 ],
             },
@@ -2975,6 +2986,30 @@ fn text_matches(text: &str, query: &str, match_case: bool) -> bool {
     } else {
         text.to_lowercase() == query.to_lowercase()
     }
+}
+
+/// Replace every occurrence in one document; returns the count.
+fn replace_all_in_doc(
+    doc: &mut Document,
+    query: &str,
+    replacement: &str,
+    case: bool,
+    whole: bool,
+) -> usize {
+    let mut count = 0usize;
+    let mut from = Pos::new(0, 0);
+    while let Some((lo, hi)) = waypad_core::search::find(doc, query, case, whole, from, false) {
+        if lo < from {
+            break;
+        }
+        doc.replace_range(lo, hi, replacement);
+        from = doc.caret;
+        count += 1;
+        if count > 100_000 {
+            break;
+        }
+    }
+    count
 }
 
 // ---------------------------------------------------------------- layout
@@ -4454,6 +4489,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Document Statistics") => Action::DocStats,
         ("Edit", "Find...") => Action::Find,
         ("Edit", "Replace...") => Action::Replace,
+        ("Edit", "Replace All in All Documents") => Action::ReplaceAllDocs,
         ("Edit", "Go to Line...") => Action::Goto,
         ("View", "Split Right") => Action::SplitRow,
         ("View", "Split Down") => Action::SplitColumn,
@@ -5181,6 +5217,25 @@ mod tests {
             .iter()
             .any(|t| t.doc.dirty && t.doc.path.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_all_in_all_documents() {
+        let store = temp_store("rad");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("foo bar foo");
+        app.new_tab_in(0);
+        app.active_doc_mut().unwrap().insert("foo only");
+        app.find.query = "foo".into();
+        app.find.replacement = "X".into();
+        app.exec_action(Action::ReplaceAllDocs);
+        assert_eq!(app.panes[0].tabs[0].doc.text(), "X bar X");
+        assert_eq!(app.panes[0].tabs[1].doc.text(), "X only");
+        // Case sensitivity is honoured.
+        app.find.query = "x".into();
+        app.find.match_case = true;
+        app.exec_action(Action::ReplaceAllDocs);
+        assert_eq!(app.panes[0].tabs[0].doc.text(), "X bar X");
     }
 
     #[test]
