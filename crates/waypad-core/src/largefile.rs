@@ -112,7 +112,7 @@ pub struct LineIndex {
 
 /// Index of the first `\n` in `bytes[from..]`, scanning a word at
 /// a time (SWAR zero-byte detection on `w ^ 0x0A..`).
-fn next_newline(bytes: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn next_newline(bytes: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     while i + 8 <= bytes.len() {
         let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
@@ -397,7 +397,14 @@ mod tests {
         );
         // Spot-check lookups at block boundaries (the last line is
         // the trailing empty line after the final newline).
-        for ln in [0usize, 1023, 1024, 1025, idx.line_count() / 2, idx.line_count() - 2] {
+        for ln in [
+            0usize,
+            1023,
+            1024,
+            1025,
+            idx.line_count() / 2,
+            idx.line_count() - 2,
+        ] {
             let s = idx.line_start(&map, ln);
             assert!(map[s..].starts_with(b"line "), "line {ln}");
         }

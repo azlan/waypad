@@ -245,28 +245,88 @@ impl PieceTable {
     }
 }
 
-/// Line starts over a [`PieceTable`] snapshot: one scan of the pieces,
-/// then O(1) line ranges and per-line copies (never the whole text).
+/// Lines per index block (mirrors `largefile::LINE_BLOCK_LINES`).
+const BLOCK_LINES: usize = 1024;
+
+/// Chunked line index over a [`PieceTable`]: `(line, byte)` block
+/// starts roughly every `BLOCK_LINES` lines, so the index is
+/// O(lines / BLOCK_LINES) instead of O(lines), and an edit only
+/// rescans from its block until it resyncs with a shifted old
+/// block start (bounded by the edit size plus a block or two).
+/// Lookups scan at most a block span of bytes.
 #[derive(Clone, Debug)]
 pub struct PieceLines {
-    starts: Vec<usize>,
+    /// `(first line, byte offset)` per block, ascending.
+    blocks: Vec<(usize, usize)>,
+    lines: usize,
     len: usize,
+}
+
+/// Forward newline scanner over table bytes in fixed windows, so
+/// block scans never materialize more than a window.
+struct LineScanner<'a> {
+    table: &'a PieceTable,
+    buf: Vec<u8>,
+    base: usize,
+    pos: usize,
+}
+
+impl<'a> LineScanner<'a> {
+    fn new(table: &'a PieceTable, from: usize) -> Self {
+        let from = from.min(table.len());
+        let end = (from + 65_536).min(table.len());
+        Self {
+            table,
+            buf: table.range_bytes(from, end),
+            base: from,
+            pos: from,
+        }
+    }
+
+    /// Byte offset of the next `\n` at or after the cursor.
+    fn next_newline(&mut self) -> Option<usize> {
+        loop {
+            let start = self.pos - self.base;
+            if start >= self.buf.len() {
+                if self.base + self.buf.len() >= self.table.len() {
+                    return None;
+                }
+                self.base += self.buf.len();
+                let end = (self.base + 65_536).min(self.table.len());
+                self.buf = self.table.range_bytes(self.base, end);
+                continue;
+            }
+            match crate::largefile::next_newline(&self.buf, start) {
+                Some(rel) => {
+                    self.pos = self.base + rel + 1;
+                    return Some(self.base + rel);
+                }
+                None => self.pos = self.base + self.buf.len(),
+            }
+        }
+    }
 }
 
 impl PieceTable {
     pub fn lines(&self) -> PieceLines {
-        let mut starts = vec![0usize];
+        let mut blocks = vec![(0usize, 0usize)];
+        let mut lines = 1usize;
         let mut off = 0usize;
         for p in &self.pieces {
-            for (i, b) in self.piece_bytes(p).iter().enumerate() {
-                if *b == b'\n' {
-                    starts.push(off + i + 1);
+            let bytes = self.piece_bytes(p);
+            let mut pos = 0usize;
+            while let Some(nl) = crate::largefile::next_newline(bytes, pos) {
+                lines += 1;
+                if lines % BLOCK_LINES == 1 {
+                    blocks.push((lines - 1, off + nl + 1));
                 }
+                pos = nl + 1;
             }
             off += p.len;
         }
         PieceLines {
-            starts,
+            blocks,
+            lines,
             len: self.len,
         }
     }
@@ -296,56 +356,74 @@ impl PieceTable {
 }
 
 impl PieceLines {
-    /// Update the index after inserting `text` at byte `at` (no full
-    /// rescan: starts after `at` shift, new starts come from the
-    /// inserted newlines).
-    pub fn apply_insert(&mut self, at: usize, text: &str) {
-        let at = at.min(self.len);
-        let idx = self.starts.partition_point(|s| *s <= at);
-        for s in &mut self.starts[idx..] {
-            *s += text.len();
-        }
-        let new_starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| at + i + 1).collect();
-        self.starts.splice(idx..idx, new_starts);
-        self.len += text.len();
+    /// Last block whose first line is `<= line`.
+    fn block_for_line(&self, line: usize) -> usize {
+        self.blocks
+            .partition_point(|&(l, _)| l <= line)
+            .saturating_sub(1)
     }
 
-    /// Update the index after deleting `len` bytes at `at`.
-    pub fn apply_delete(&mut self, at: usize, len: usize) {
-        if len == 0 {
-            return;
+    /// Last block whose byte offset is `<= at`.
+    fn block_for_byte(&self, at: usize) -> usize {
+        self.blocks
+            .partition_point(|&(_, b)| b <= at)
+            .saturating_sub(1)
+    }
+
+    /// Byte offset of `line`'s start, scanning from its block start.
+    fn line_start(&self, table: &PieceTable, line: usize) -> usize {
+        if line >= self.lines {
+            return self.len;
         }
-        let at = at.min(self.len);
-        let len = len.min(self.len - at);
-        let end = at + len;
-        let lo = self.starts.partition_point(|s| *s <= at);
-        let hi = self.starts.partition_point(|s| *s <= end);
-        self.starts.drain(lo..hi);
-        for s in &mut self.starts[lo..] {
-            *s -= len;
+        let b = self.block_for_line(line);
+        let (bl, bb) = self.blocks[b];
+        if bl == line {
+            return bb;
         }
-        self.len -= len;
+        let mut scanner = LineScanner::new(table, bb);
+        let mut pos = bb;
+        for _ in bl..line {
+            match scanner.next_newline() {
+                Some(nl) => pos = nl + 1,
+                None => return self.len,
+            }
+        }
+        pos
     }
 
     pub fn line_count(&self) -> usize {
-        self.starts.len()
+        self.lines
     }
 
     /// Index of the line containing byte offset `at`.
-    pub fn line_at_byte(&self, at: usize) -> usize {
-        self.starts.partition_point(|s| *s <= at).saturating_sub(1)
+    pub fn line_at_byte(&self, table: &PieceTable, at: usize) -> usize {
+        let at = at.min(self.len);
+        let b = self.block_for_byte(at);
+        let (bl, bb) = self.blocks[b];
+        let mut scanner = LineScanner::new(table, bb);
+        let mut line = bl;
+        while let Some(nl) = scanner.next_newline() {
+            if nl >= at {
+                break;
+            }
+            line += 1;
+        }
+        line
     }
 
     /// Byte range of a line including its newline (if any).
-    pub fn byte_range(&self, line: usize) -> (usize, usize) {
-        let s = self.starts.get(line).copied().unwrap_or(self.len);
-        let e = self.starts.get(line + 1).copied().unwrap_or(self.len);
+    pub fn byte_range(&self, table: &PieceTable, line: usize) -> (usize, usize) {
+        if line >= self.lines {
+            return (self.len, self.len);
+        }
+        let s = self.line_start(table, line);
+        let e = self.line_start(table, line + 1);
         (s.min(self.len), e.min(self.len))
     }
 
     /// Line text without the trailing newline.
     pub fn line(&self, table: &PieceTable, line: usize) -> Vec<u8> {
-        let (s, e) = self.byte_range(line);
+        let (s, e) = self.byte_range(table, line);
         let mut bytes = table.range_bytes(s, e);
         if bytes.last() == Some(&b'\n') {
             bytes.pop();
@@ -355,6 +433,82 @@ impl PieceLines {
 
     pub fn line_str(&self, table: &PieceTable, line: usize) -> String {
         String::from_utf8_lossy(&self.line(table, line)).into_owned()
+    }
+
+    /// Rebuild the affected region after the table was edited at
+    /// `at` (bytes `[at, at+removed_len)` replaced by `inserted`;
+    /// `removed_newlines` counts `\n` in the removed bytes).
+    /// Rescans from the block containing `at` until it resyncs
+    /// with a shifted old block start, then adopts the remaining
+    /// shifted block starts verbatim.
+    fn apply_edit(
+        &mut self,
+        table: &PieceTable,
+        at: usize,
+        removed_len: usize,
+        inserted: &str,
+        removed_newlines: usize,
+    ) {
+        let at = at.min(self.len);
+        let removed_len = removed_len.min(self.len - at);
+        let delta_len = inserted.len() as i64 - removed_len as i64;
+        let delta_lines = inserted.matches('\n').count() as i64 - removed_newlines as i64;
+        let b = self.block_for_byte(at);
+        // Surviving later blocks, mapped into new coordinates.
+        let mut cand: Vec<(usize, usize)> = Vec::new();
+        for &(ol, ob) in &self.blocks[b + 1..] {
+            if ob >= at + removed_len {
+                cand.push((
+                    (ol as i64 + delta_lines) as usize,
+                    (ob as i64 + delta_len) as usize,
+                ));
+            }
+        }
+        let mut blocks: Vec<(usize, usize)> = self.blocks[..=b].to_vec();
+        let edit_end_new = at + inserted.len();
+        let mut scanner = LineScanner::new(table, self.blocks[b].1);
+        let mut pos = self.blocks[b].1;
+        let mut line = self.blocks[b].0;
+        let mut since = 0usize;
+        let mut ci = 0usize;
+        while let Some(nl) = scanner.next_newline() {
+            pos = nl + 1;
+            line += 1;
+            since += 1;
+            if ci < cand.len() && pos == cand[ci].1 && pos >= edit_end_new {
+                debug_assert_eq!(line, cand[ci].0, "resync line mismatch");
+                blocks.extend_from_slice(&cand[ci..]);
+                ci = cand.len();
+                break;
+            }
+            if since >= BLOCK_LINES {
+                blocks.push((line, pos));
+                since = 0;
+            }
+        }
+        let _ = ci;
+        self.blocks = blocks;
+        self.lines = (self.lines as i64 + delta_lines) as usize;
+        self.len = table.len();
+    }
+
+    /// Update after `table.insert(at, text)` was applied.
+    pub fn apply_insert(&mut self, table: &PieceTable, at: usize, text: &str) {
+        self.apply_edit(table, at, 0, text, 0);
+    }
+
+    /// Update after `table.delete(at, len)` was applied;
+    /// `removed_newlines` is the `\n` count of the deleted bytes
+    /// (from the pre-edit index: `line_at_byte(at+len) -
+    /// line_at_byte(at)`).
+    pub fn apply_delete(
+        &mut self,
+        table: &PieceTable,
+        at: usize,
+        len: usize,
+        removed_newlines: usize,
+    ) {
+        self.apply_edit(table, at, len, "", removed_newlines);
     }
 }
 
@@ -443,7 +597,7 @@ mod tests {
         assert_eq!(lines.line_str(&t, 0), "one");
         assert_eq!(lines.line_str(&t, 1), "two");
         assert_eq!(lines.line_str(&t, 2), "three");
-        assert_eq!(lines.byte_range(1), (4, 8));
+        assert_eq!(lines.byte_range(&t, 1), (4, 8));
         // Insert in the middle of line 1: the index is rebuilt from the
         // pieces and still lines up.
         t.insert(5, "XY");
@@ -477,17 +631,85 @@ mod tests {
                 let at = rnd(t.len() + 1);
                 let txt = ["x", "\n", "ab\ncd", "\n\n"][rnd(4)];
                 t.insert(at, txt);
-                inc.apply_insert(at, txt);
+                inc.apply_insert(&t, at, txt);
             } else {
                 let at = rnd(t.len());
                 let n = rnd(t.len() - at) + 1;
+                let removed_newlines = t
+                    .range_bytes(at, at + n)
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count();
                 t.delete(at, n);
-                inc.apply_delete(at, n);
+                inc.apply_delete(&t, at, n, removed_newlines);
             }
+            // Observable equivalence with a fresh rebuild (block
+            // placement may legitimately differ after resyncs).
             let rebuilt = t.lines();
-            assert_eq!(inc.starts, rebuilt.starts, "length {}", t.len());
+            assert_eq!(inc.line_count(), rebuilt.line_count(), "length {}", t.len());
             assert_eq!(inc.len, rebuilt.len);
+            for i in 0..rebuilt.line_count() {
+                assert_eq!(inc.byte_range(&t, i), rebuilt.byte_range(&t, i), "line {i}");
+                assert_eq!(inc.line_str(&t, i), rebuilt.line_str(&t, i), "line {i}");
+            }
         }
+    }
+
+    /// Edits that insert/delete thousands of lines across index
+    /// blocks (and at the file edges) keep the incremental index
+    /// equivalent to a rebuild and to the string model.
+    #[test]
+    fn incremental_lines_across_blocks() {
+        let base: String = (0..5000).map(|i| format!("l{i}\n")).collect();
+        let mut t = table(&base);
+        let mut inc = t.lines();
+        let mut model = base;
+        let check = |inc: &PieceLines, t: &PieceTable, model: &str| {
+            let expected: Vec<&str> = model.split('\n').collect();
+            assert_eq!(inc.line_count(), expected.len());
+            assert!(
+                inc.blocks.len() <= expected.len() / BLOCK_LINES + 3,
+                "blocks stay O(lines/{}): {}",
+                BLOCK_LINES,
+                inc.blocks.len()
+            );
+            for (i, e) in expected.iter().enumerate() {
+                assert_eq!(&inc.line_str(t, i), e, "line {i}");
+            }
+        };
+        check(&inc, &t, &model);
+        // Insert 3000 lines near the top.
+        let at = 100usize;
+        let ins = "new\n".repeat(3000);
+        t.insert(at, &ins);
+        model.insert_str(at, &ins);
+        inc.apply_insert(&t, at, &ins);
+        check(&inc, &t, &model);
+        // Delete a long span crossing many blocks.
+        let (at, n) = (5000usize, 20_000usize);
+        let removed_nl = model[at..at + n].matches('\n').count();
+        t.delete(at, n);
+        model.replace_range(at..at + n, "");
+        inc.apply_delete(&t, at, n, removed_nl);
+        check(&inc, &t, &model);
+        // Insert at the very start, delete at the very end.
+        t.insert(0, "head\n");
+        model.insert_str(0, "head\n");
+        inc.apply_insert(&t, 0, "head\n");
+        let at = model.len() - 3;
+        let removed_nl = model[at..].matches('\n').count();
+        let n = model.len() - at;
+        t.delete(at, n);
+        model.replace_range(at.., "");
+        inc.apply_delete(&t, at, n, removed_nl);
+        check(&inc, &t, &model);
+        // Delete everything.
+        let removed_nl = model.matches('\n').count();
+        let n = t.len();
+        t.delete(0, n);
+        model.clear();
+        inc.apply_delete(&t, 0, n, removed_nl);
+        check(&inc, &t, &model);
     }
 
     #[test]

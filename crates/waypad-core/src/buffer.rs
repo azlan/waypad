@@ -374,12 +374,11 @@ impl TextBuffer {
     pub fn from_text(text: &str) -> Self {
         let table = PieceTable::new(Arc::new(text.as_bytes().to_vec()));
         let lines = table.lines();
-        let counts = LineCounts::from_values((0..lines.line_count()).map(|i| {
-            String::from_utf8_lossy(&lines.line(&table, i))
-                .chars()
-                .count() as u32
-                + 1
-        }));
+        // One sequential pass over the source; per-line index
+        // lookups would rescan within blocks.
+        let counts =
+            LineCounts::from_values(text.split('\n').map(|l| l.chars().count() as u32 + 1));
+        debug_assert_eq!(counts.len(), lines.line_count());
         Self {
             table,
             lines,
@@ -393,7 +392,7 @@ impl TextBuffer {
     }
 
     fn prefix_suffix(&self, line: usize, local: usize) -> (usize, usize) {
-        let (ls, le) = self.lines.byte_range(line);
+        let (ls, le) = self.lines.byte_range(&self.table, line);
         let bytes = self.table.range_bytes(ls, le.min(ls + local.max(0)));
         let prefix = char_len(&String::from_utf8_lossy(&bytes));
         (prefix, self.chars_of(line).saturating_sub(prefix))
@@ -495,7 +494,7 @@ impl TextBuffer {
     /// Byte offset of a position in the whole document.
     fn pos_byte(&self, p: Pos) -> usize {
         let p = self.clamp(p);
-        let (start, _) = self.lines.byte_range(p.line);
+        let (start, _) = self.lines.byte_range(&self.table, p.line);
         start + byte_of(&self.line(p.line), p.col)
     }
 
@@ -508,8 +507,8 @@ impl TextBuffer {
         }
         let at = self.pos_byte(p);
         // Char-count bookkeeping for the affected line(s).
-        let line = self.lines.line_at_byte(at);
-        let (ls, _) = self.lines.byte_range(line);
+        let line = self.lines.line_at_byte(&self.table, at);
+        let (ls, _) = self.lines.byte_range(&self.table, line);
         let (prefix, suffix) = self.prefix_suffix(line, at - ls);
         let (first, rest) = match text.split_once('\n') {
             Some((f, r)) => (f, Some(r)),
@@ -536,7 +535,7 @@ impl TextBuffer {
                 .set(line, (prefix + char_len(first) + suffix + 1) as u32);
         }
         self.table.insert(at, text);
-        self.lines.apply_insert(at, text);
+        self.lines.apply_insert(&self.table, at, text);
         self.clamp(advance(p, text))
     }
 
@@ -569,10 +568,10 @@ impl TextBuffer {
         }
         let removed = self.slice(a, b);
         let (sa, sb) = (self.pos_byte(a), self.pos_byte(b));
-        let p = self.lines.line_at_byte(sa);
-        let q = self.lines.line_at_byte(sb);
-        let (pls, _) = self.lines.byte_range(p);
-        let (qls, _) = self.lines.byte_range(q);
+        let p = self.lines.line_at_byte(&self.table, sa);
+        let q = self.lines.line_at_byte(&self.table, sb);
+        let (pls, _) = self.lines.byte_range(&self.table, p);
+        let (qls, _) = self.lines.byte_range(&self.table, q);
         let (prefix, _) = self.prefix_suffix(p, sa - pls);
         let (_, suffix) = self.prefix_suffix(q, sb - qls);
         self.counts.set(p, (prefix + suffix + 1) as u32);
@@ -580,7 +579,7 @@ impl TextBuffer {
             self.counts.remove_range(p + 1..q + 1);
         }
         self.table.delete(sa, sb - sa);
-        self.lines.apply_delete(sa, sb - sa);
+        self.lines.apply_delete(&self.table, sa, sb - sa, q - p);
         removed
     }
 
