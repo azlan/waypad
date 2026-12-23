@@ -165,3 +165,35 @@ are fixed; each fix keeps the suite green.
 - Vendored `ui.rs` widgets unused by waypad (`combo`, `radio`,
   splitters, `keys`/`take_key`, `combo_overlay`) stay for parity with
   the upstream hhd toolkit; no waypad widget relies on them.
+
+## Round 2 (fuzzing + second review)
+
+Deterministic fuzzing (`cargo test -p waypad-core --test fuzz_ops`)
+drove random edit/move/multi-cursor sequences and checked cursor
+invariants plus exact undo/redo restoration. Findings fixed so far:
+
+- [x] Multi-cursor edits on the same line left later carets in the
+  wrong place after earlier insertions/deletions shifted them
+  (`edit_all`/`paste_multi` stored intermediate coordinates). All
+  per-cursor edits now work on char offsets, compute the final caret
+  through every accumulated delta, merge overlapping ranges (word
+  deletes inside one word no longer delete twice), and preserve
+  no-op cursors (e.g. Backspace at the start of the document).
+- [x] `replace_range` now clamps and orders reversed bounds, remaps
+  secondary carets/anchors through the edit, restores the selection
+  on undo, and does not emit an empty placeholder edit. Undo steps
+  keep `anchor_after` and operations that move the caret after the
+  primitive edit sync the step, so redo restores the real post-op
+  caret; pure-insert/pure-delete merge checks no longer merge a
+  placeholder with a contiguous deletion (which had dropped text on
+  undo).
+- [x] `remove_empty_lines` / `remove_duplicate_lines` left an old
+  selection anchor alive while setting the caret line-by-line, so
+  `delete_lines` deleted from the old selection to the current line.
+  They clear the anchor first (and skip out-of-range indices).
+  `duplicate_line` clamps its target caret after multi-cursor edits.
+- [x] Added `crates/waypad-core/tests/fuzz_ops.rs` (seeded random
+  editing and multi-cursor ops, cursor validity, undo/redo roundtrip)
+  and unit regressions for same-line multi-cursor carets, overlapping
+  word deletes, no-op cursors, line-op caret remapping, selection
+  preservation on undo/redo, and the removed-lines selection bug.

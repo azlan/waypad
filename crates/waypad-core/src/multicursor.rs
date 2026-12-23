@@ -6,8 +6,6 @@
 //! from the end of the buffer backwards, so earlier positions stay
 //! valid, and the whole batch is one undo step.
 
-use std::collections::HashMap;
-
 use crate::buffer::Pos;
 use crate::document::{Document, Edit};
 
@@ -158,54 +156,22 @@ impl Document {
                 lines[k % m].to_string()
             };
         }
-        // Targets: (cursor index, selection lo, selection hi), back to front.
-        let mut targets: Vec<(usize, Pos, Pos)> = Vec::new();
+        let mut raw = Vec::new();
         for (i, c) in cursors.iter().enumerate() {
+            let caret = self.buffer.offset(c.caret);
             let (lo, hi) = match c.anchor {
-                Some(a) if a != c.caret => (a.min(c.caret), a.max(c.caret)),
-                _ => (c.caret, c.caret),
+                Some(a) if a != c.caret => {
+                    let anchor = self.buffer.offset(a);
+                    (caret.min(anchor), caret.max(anchor))
+                }
+                _ => (caret, caret),
             };
-            targets.push((i, lo, hi));
-        }
-        targets.sort_by(|a, b| b.1.cmp(&a.1));
-        let caret_before = self.caret;
-        let anchor_before = self.anchor;
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut results: Vec<(usize, Pos)> = Vec::new();
-        for (idx, lo, hi) in targets {
-            if lo < hi {
-                let removed = self.buffer.delete(lo, hi);
-                edits.push(Edit {
-                    start: lo,
-                    removed,
-                    inserted: String::new(),
-                });
+            if lo == hi && parts[i].is_empty() {
+                continue;
             }
-            let caret = self.buffer.insert(lo, &parts[idx]);
-            edits.push(Edit {
-                start: lo,
-                removed: String::new(),
-                inserted: parts[idx].clone(),
-            });
-            results.push((idx, caret));
+            raw.push((i, lo, hi, parts[i].clone()));
         }
-        let mut extras: Vec<Cursor> = Vec::new();
-        for (idx, caret) in results {
-            if idx == 0 {
-                self.caret = caret;
-            } else {
-                extras.push(Cursor {
-                    caret,
-                    anchor: None,
-                    goal: None,
-                });
-            }
-        }
-        self.anchor = None;
-        let mut seen = std::collections::HashSet::new();
-        extras.retain(|c| c.caret != self.caret && seen.insert(c.caret));
-        self.extra_cursors = extras;
-        self.finish_edit(caret_before, anchor_before, edits);
+        self.apply_multi_edits(raw);
     }
 
     /// Ctrl+K Ctrl+D: advance past the next occurrence without adding
@@ -443,116 +409,204 @@ impl Document {
         self.mergeable = false;
     }
 
-    /// Apply one operation at every cursor as a single undo step.
-    pub(crate) fn edit_all(&mut self, kind: EditKind) -> bool {
-        // Undo restores the whole multi-cursor set, not just the
-        // primary caret.
-        self.undo_extras = self.extra_cursors.clone();
-        let mut raw: Vec<(bool, Pos, Option<Pos>)> = vec![(true, self.caret, self.anchor)];
-        for c in &self.extra_cursors {
-            raw.push((false, c.caret, c.anchor));
+    /// Apply per-cursor replacements as one undo step, from the end
+    /// of the buffer backwards, and remap every caret through the
+    /// accumulated offset deltas. Overlapping edit ranges merge (the
+    /// primary cursor's inserted text wins) instead of deleting the
+    /// same region twice; cursors with nothing to do stay put.
+    fn apply_multi_edits(&mut self, mut raw: Vec<(usize, usize, usize, String)>) -> bool {
+        struct MergedEdit {
+            lo: usize,
+            hi: usize,
+            text: String,
+            members: Vec<usize>,
+            primary: bool,
+            new_start: usize,
+            caret: usize,
         }
-        let mut ranges: Vec<(bool, Pos, Pos)> = Vec::new();
-        for (primary, caret, anchor) in raw {
-            let (lo, hi) = match anchor {
-                Some(a) if a != caret => (a.min(caret), a.max(caret)),
-                _ => match kind {
-                    EditKind::Insert(_) => (caret, caret),
-                    EditKind::Backspace => {
-                        if caret == Pos::new(0, 0) {
-                            continue;
-                        }
-                        (self.buffer.prev_pos(caret), caret)
-                    }
-                    EditKind::DeleteForward => {
-                        if caret == self.buffer.doc_end() {
-                            continue;
-                        }
-                        (caret, self.buffer.next_pos(caret))
-                    }
-                    EditKind::DeleteWordBack => {
-                        let lo = self.buffer.word_left(caret);
-                        if lo == caret {
-                            continue;
-                        }
-                        (lo, caret)
-                    }
-                    EditKind::DeleteWordForward => {
-                        let hi = self.buffer.word_right(caret);
-                        if hi == caret {
-                            continue;
-                        }
-                        (caret, hi)
-                    }
-                    EditKind::DeleteSelection => continue,
-                },
-            };
-            ranges.push((primary, lo, hi));
-        }
-        if ranges.is_empty() {
+        raw.retain(|(_, lo, hi, text)| lo < hi || !text.is_empty());
+        if raw.is_empty() {
             return false;
         }
-        // Back to front so earlier positions remain valid.
-        ranges.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
-        let mut kept: Vec<(bool, Pos, Pos)> = Vec::new();
-        let mut seen: HashMap<(Pos, Pos), usize> = HashMap::new();
-        for (primary, lo, hi) in ranges {
-            if let Some(&k) = seen.get(&(lo, hi)) {
-                // Two cursors on the same range: one edit, keep the
-                // primary flag so the primary caret is restored.
-                if primary {
-                    kept[k].0 = true;
-                }
-                continue;
-            }
-            seen.insert((lo, hi), kept.len());
-            kept.push((primary, lo, hi));
-        }
+        let cursors = self.all_cursors();
+        let old_offsets: Vec<usize> =
+            cursors.iter().map(|c| self.buffer.offset(c.caret)).collect();
+        let extras_before = self.extra_cursors.clone();
         let caret_before = self.caret;
         let anchor_before = self.anchor;
+
+        // Merge overlapping ranges (or two zero-length inserts at the
+        // same point) so overlapping word/selection edits stay one
+        // operation; adjacent ranges remain separate edits.
+        raw.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)));
+        let mut merged: Vec<MergedEdit> = Vec::new();
+        for (idx, lo, hi, text) in raw {
+            if let Some(last) = merged.last_mut() {
+                let same_empty = lo == hi && last.lo == last.hi && lo == last.lo;
+                if lo < last.hi || same_empty {
+                    if idx == 0 {
+                        last.primary = true;
+                        last.text = text;
+                    } else if !last.primary && last.text.is_empty() && !text.is_empty() {
+                        last.text = text;
+                    }
+                    last.hi = last.hi.max(hi);
+                    last.members.push(idx);
+                    continue;
+                }
+            }
+            merged.push(MergedEdit {
+                lo,
+                hi,
+                text,
+                members: vec![idx],
+                primary: idx == 0,
+                new_start: 0,
+                caret: 0,
+            });
+        }
+        let mut delta: i64 = 0;
+        for e in &mut merged {
+            let ins = crate::buffer::char_len(&e.text) as i64;
+            let old_len = (e.hi - e.lo) as i64;
+            let start = (e.lo as i64 + delta).max(0) as usize;
+            e.new_start = start;
+            e.caret = (e.lo as i64 + delta + ins).max(0) as usize;
+            delta += ins - old_len;
+        }
+
+        // Back to front keeps lower offsets valid; offsets of edits
+        // before the current one are unchanged by higher edits.
         let mut edits: Vec<Edit> = Vec::new();
-        let mut results: Vec<(bool, Pos)> = Vec::new();
-        for (primary, lo, hi) in kept {
-            if lo < hi {
-                let removed = self.buffer.delete(lo, hi);
+        for e in merged.iter().rev() {
+            let lo_pos = self.buffer.pos_at(e.lo);
+            let hi_pos = self.buffer.pos_at(e.hi);
+            if e.lo < e.hi {
+                let removed = self.buffer.delete(lo_pos, hi_pos);
                 edits.push(Edit {
-                    start: lo,
+                    start: lo_pos,
                     removed,
                     inserted: String::new(),
                 });
             }
-            let caret = match kind {
-                EditKind::Insert(text) => {
-                    let c = self.buffer.insert(lo, text);
-                    edits.push(Edit {
-                        start: lo,
-                        removed: String::new(),
-                        inserted: text.to_string(),
-                    });
-                    c
-                }
-                _ => lo,
-            };
-            results.push((primary, caret));
+            if !e.text.is_empty() {
+                self.buffer.insert(lo_pos, &e.text);
+                edits.push(Edit {
+                    start: lo_pos,
+                    removed: String::new(),
+                    inserted: e.text.clone(),
+                });
+            }
         }
-        let mut extras: Vec<Cursor> = Vec::new();
-        for (primary, caret) in results {
-            if primary {
-                self.caret = caret;
-            } else {
+
+        let mut member_caret: Vec<Option<usize>> = vec![None; cursors.len()];
+        for e in &merged {
+            for &m in &e.members {
+                if m < member_caret.len() {
+                    member_caret[m] = Some(e.caret);
+                }
+            }
+        }
+        let map_passive = |off: usize| -> usize {
+            let mut shift: i64 = 0;
+            for e in &merged {
+                if off < e.lo {
+                    break;
+                }
+                if off >= e.hi {
+                    shift += crate::buffer::char_len(&e.text) as i64 - (e.hi - e.lo) as i64;
+                } else {
+                    return e.new_start;
+                }
+            }
+            (off as i64 + shift).max(0) as usize
+        };
+        let result_off = |i: usize| -> usize {
+            match member_caret.get(i).copied().flatten() {
+                Some(off) => off,
+                None => map_passive(old_offsets.get(i).copied().unwrap_or(0)),
+            }
+        };
+        self.caret = self.buffer.pos_at(result_off(0));
+        self.anchor = None;
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(self.caret);
+        let mut extras = Vec::new();
+        for i in 1..cursors.len() {
+            let pos = self.buffer.pos_at(result_off(i));
+            if seen.insert(pos) {
                 extras.push(Cursor {
-                    caret,
+                    caret: pos,
                     anchor: None,
                     goal: None,
                 });
             }
         }
-        self.anchor = None;
-        let mut seen = std::collections::HashSet::new();
-        extras.retain(|c| c.caret != self.caret && seen.insert(c.caret));
         self.extra_cursors = extras;
+        self.undo_extras = extras_before;
         self.finish_edit(caret_before, anchor_before, edits);
         true
+    }
+
+    /// Apply one operation at every cursor as a single undo step.
+    pub(crate) fn edit_all(&mut self, kind: EditKind) -> bool {
+        let cursors = self.all_cursors();
+        let mut raw = Vec::new();
+        for (idx, c) in cursors.iter().enumerate() {
+            let caret = self.buffer.offset(c.caret);
+            let (lo, hi, text) = match c.anchor {
+                Some(a) if a != c.caret => {
+                    let anchor = self.buffer.offset(a);
+                    (
+                        caret.min(anchor),
+                        caret.max(anchor),
+                        match kind {
+                            EditKind::Insert(s) => s.to_string(),
+                            _ => String::new(),
+                        },
+                    )
+                }
+                _ => match kind {
+                    EditKind::Insert(s) => (caret, caret, s.to_string()),
+                    EditKind::Backspace => {
+                        if c.caret == Pos::new(0, 0) {
+                            continue;
+                        }
+                        let lo = self.buffer.offset(self.buffer.prev_pos(c.caret));
+                        (lo, caret, String::new())
+                    }
+                    EditKind::DeleteForward => {
+                        if c.caret == self.buffer.doc_end() {
+                            continue;
+                        }
+                        let hi = self.buffer.offset(self.buffer.next_pos(c.caret));
+                        (caret, hi, String::new())
+                    }
+                    EditKind::DeleteWordBack => {
+                        let lo = self.buffer.word_left(c.caret);
+                        if lo == c.caret {
+                            continue;
+                        }
+                        let lo = self.buffer.offset(lo);
+                        (lo, caret, String::new())
+                    }
+                    EditKind::DeleteWordForward => {
+                        let hi = self.buffer.word_right(c.caret);
+                        if hi == c.caret {
+                            continue;
+                        }
+                        let hi = self.buffer.offset(hi);
+                        (caret, hi, String::new())
+                    }
+                    EditKind::DeleteSelection => continue,
+                },
+            };
+            raw.push((idx, lo, hi, text));
+        }
+        if raw.is_empty() {
+            return false;
+        }
+        self.apply_multi_edits(raw)
     }
 }
 
@@ -651,7 +705,7 @@ mod tests {
         assert!(d.redo());
         assert_eq!(d.cursor_count(), 2);
         assert_eq!(d.text(), "Xa Xa a");
-        assert_eq!(d.all_carets(), vec![p(0, 1), p(0, 3)]);
+        assert_eq!(d.all_carets(), vec![p(0, 1), p(0, 4)]);
     }
 
     #[test]
@@ -811,6 +865,76 @@ mod tests {
         d.move_caret(Movement::Left, false, 1);
         assert_eq!(d.all_selections().len(), 0);
         assert_eq!(d.all_carets(), vec![p(1, 1), p(2, 4), p(2, 2)]);
+    }
+
+    #[test]
+    fn same_line_multi_cursor_carets_shift_after_edits() {
+        // Typing at several carets on one line: the earlier insertion
+        // shifts the later caret instead of leaving it inside the
+        // previously typed text.
+        let mut d = Document::from_text("t", "ab", None);
+        d.set_caret(p(0, 0), false);
+        d.add_cursor(p(0, 2), None);
+        d.insert("X");
+        assert_eq!(d.text(), "XabX");
+        assert_eq!(d.all_carets(), vec![p(0, 1), p(0, 4)]);
+        d.insert("Y");
+        assert_eq!(d.text(), "XYabXY");
+        assert_eq!(d.all_carets(), vec![p(0, 2), p(0, 6)]);
+        // Backspace at three carets on one line keeps every caret
+        // aligned with the text it actually deleted.
+        let mut d = Document::from_text("t", "abcdef", None);
+        d.set_caret(p(0, 5), false);
+        d.add_cursor(p(0, 3), None);
+        d.add_cursor(p(0, 1), None);
+        d.backspace();
+        assert_eq!(d.text(), "bdf");
+        let mut carets = d.all_carets();
+        carets.sort();
+        assert_eq!(carets, vec![p(0, 0), p(0, 1), p(0, 2)]);
+    }
+
+    #[test]
+    fn overlapping_word_deletes_merge() {
+        // Two carets inside the same word: Ctrl+Backspace must delete
+        // the word once, not delete a range twice.
+        let mut d = Document::from_text("t", "hello world", None);
+        d.set_caret(p(0, 3), false);
+        d.add_cursor(p(0, 5), None);
+        d.delete_word_back();
+        assert_eq!(d.text(), " world");
+        assert_eq!(d.cursor_count(), 1);
+        assert_eq!(d.caret, p(0, 0));
+        // Overlapping forward word deletes merge the same way.
+        let mut d = Document::from_text("t", "hello world", None);
+        d.set_caret(p(0, 0), false);
+        d.add_cursor(p(0, 2), None);
+        d.delete_word_forward();
+        assert_eq!(d.text(), " world");
+    }
+
+    #[test]
+    fn noop_cursor_survives_edit_at_other_cursor() {
+        // Backspace at the document start does nothing there, but the
+        // other cursor still edits and the no-op cursor remains.
+        let mut d = Document::from_text("t", "ab\ncd", None);
+        d.set_caret(p(0, 0), false);
+        d.add_cursor(p(1, 2), None);
+        d.backspace();
+        assert_eq!(d.text(), "ab\nc");
+        let mut carets = d.all_carets();
+        carets.sort();
+        assert_eq!(carets, vec![p(0, 0), p(1, 1)]);
+    }
+
+    #[test]
+    fn paste_multi_same_line_carets_remapped() {
+        let mut d = Document::from_text("t", "ab", None);
+        d.set_caret(p(0, 0), false);
+        d.add_cursor(p(0, 2), None);
+        d.paste_multi("X\nY");
+        assert_eq!(d.text(), "XabY");
+        assert_eq!(d.all_carets(), vec![p(0, 1), p(0, 4)]);
     }
 
     #[test]

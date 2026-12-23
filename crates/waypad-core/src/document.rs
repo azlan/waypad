@@ -299,6 +299,7 @@ struct UndoStep {
     caret_before: Pos,
     anchor_before: Option<Pos>,
     caret_after: Pos,
+    anchor_after: Option<Pos>,
     /// Dirty flag on either side of the step, so undoing back to the
     /// last saved state clears the "Modified" marker again.
     dirty_before: bool,
@@ -1186,6 +1187,12 @@ impl Document {
         anchor_before: Option<Pos>,
         edits: Vec<Edit>,
     ) {
+        if edits
+            .iter()
+            .all(|e| e.removed.is_empty() && e.inserted.is_empty())
+        {
+            return;
+        }
         let extras_before = std::mem::take(&mut self.undo_extras);
         let dirty_before = self.dirty;
         self.dirty = true;
@@ -1193,20 +1200,25 @@ impl Document {
         self.goal_col = None;
         self.redo.clear();
         // Try to merge into the last step: contiguous typing or
-        // backspacing keeps one undo unit.
+        // backspacing keeps one undo unit. Merge only pure-insertion
+        // with pure-insertion and pure-deletion with pure-deletion.
         if self.mergeable && edits.len() == 1 {
             if let Some(step) = self.undo.last_mut() {
                 if let Some(last) = step.edits.last_mut() {
                     let e = &edits[0];
-                    let merge = if last.removed.is_empty() && e.removed.is_empty() {
-                        advance(last.start, &last.inserted) == e.start
-                    } else if last.inserted.is_empty() && e.inserted.is_empty() {
-                        advance(e.start, &e.removed) == last.start || e.start == last.start
-                    } else {
-                        false
-                    };
+                    let last_insert = last.removed.is_empty() && !last.inserted.is_empty();
+                    let e_insert = e.removed.is_empty() && !e.inserted.is_empty();
+                    let last_delete = last.inserted.is_empty() && !last.removed.is_empty();
+                    let e_delete = e.inserted.is_empty() && !e.removed.is_empty();
+                    let merge = (last_insert
+                        && e_insert
+                        && advance(last.start, &last.inserted) == e.start)
+                        || (last_delete
+                            && e_delete
+                            && (advance(e.start, &e.removed) == last.start
+                                || e.start == last.start));
                     if merge {
-                        if last.removed.is_empty() {
+                        if last_insert {
                             last.inserted.push_str(&e.inserted);
                         } else if e.start < last.start {
                             // Backspace: prepend.
@@ -1217,6 +1229,7 @@ impl Document {
                             last.removed.push_str(&e.removed);
                         }
                         step.caret_after = self.caret;
+                        step.anchor_after = self.anchor;
                         step.extras_after = self.extra_cursors.clone();
                         step.dirty_after = self.dirty;
                         // The merged step covers more than the first
@@ -1235,6 +1248,7 @@ impl Document {
             caret_before,
             anchor_before,
             caret_after: self.caret,
+            anchor_after: self.anchor,
             dirty_before,
             dirty_after: self.dirty,
             extras_before,
@@ -1247,6 +1261,18 @@ impl Document {
         self.anchor = None;
         let span = self.undo.last().and_then(Self::span_of_step);
         self.note_span(span);
+    }
+
+    /// Refresh the last undo step's after-state. Operations that adjust
+    /// the caret/selection after the primitive edit (line moves, case
+    /// transforms) call this so redo restores the real post-op state.
+    pub(crate) fn sync_last_undo_after(&mut self) {
+        if let Some(step) = self.undo.last_mut() {
+            step.caret_after = self.caret;
+            step.anchor_after = self.anchor;
+            step.extras_after = self.extra_cursors.clone();
+            step.dirty_after = self.dirty;
+        }
     }
 
     /// Record the span of the revision just entered (see `last_edit`).
@@ -1347,7 +1373,7 @@ impl Document {
             self.buffer.insert(e.start, &e.inserted);
         }
         self.caret = step.caret_after;
-        self.anchor = None;
+        self.anchor = step.anchor_after;
         self.extra_cursors = step.extras_after.clone();
         self.goal_col = None;
         self.mergeable = false;
@@ -1369,7 +1395,21 @@ impl Document {
 
     /// Convenience for replacing an arbitrary range (find/replace).
     pub fn replace_range(&mut self, lo: Pos, hi: Pos, text: &str) {
+        let lo = self.buffer.clamp(lo);
+        let hi = self.buffer.clamp(hi);
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        if lo == hi && text.is_empty() {
+            return;
+        }
+        let start_off = self.buffer.offset(lo);
+        let old_end_off = self.buffer.offset(hi);
+        let extras_old = self.extra_cursors.clone();
+        let extras_offsets: Vec<(usize, Option<usize>)> = extras_old
+            .iter()
+            .map(|c| (self.buffer.offset(c.caret), c.anchor.map(|a| self.buffer.offset(a))))
+            .collect();
         let caret_before = self.caret;
+        let anchor_before = self.anchor;
         let mut edits = Vec::new();
         if lo < hi {
             let removed = self.buffer.delete(lo, hi);
@@ -1379,15 +1419,41 @@ impl Document {
                 inserted: String::new(),
             });
         }
-        self.buffer.insert(lo, text);
-        edits.push(Edit {
-            start: lo,
-            removed: String::new(),
-            inserted: text.to_string(),
-        });
-        self.caret = advance(lo, text);
+        if !text.is_empty() {
+            self.buffer.insert(lo, text);
+            edits.push(Edit {
+                start: lo,
+                removed: String::new(),
+                inserted: text.to_string(),
+            });
+        }
+        let new_end_off = start_off + char_len(text);
+        let map = |off: usize| -> usize {
+            if off < start_off {
+                off
+            } else if off >= old_end_off {
+                off - old_end_off + new_end_off
+            } else {
+                start_off
+            }
+        };
+        self.extra_cursors = extras_offsets
+            .into_iter()
+            .map(|(caret, anchor)| crate::multicursor::Cursor {
+                caret: self.buffer.pos_at(map(caret)),
+                anchor: anchor.map(|a| self.buffer.pos_at(map(a))),
+                goal: None,
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let primary = self.buffer.pos_at(new_end_off);
+        seen.insert(primary);
+        self.extra_cursors.retain(|c| seen.insert(c.caret));
+        self.undo_extras = extras_old;
+        self.caret = primary;
         self.anchor = None;
-        self.finish_edit(caret_before, None, edits);
+        self.finish_edit(caret_before, anchor_before, edits);
+        self.mergeable = false;
     }
 
     // ---- line operations ----
@@ -1398,9 +1464,14 @@ impl Document {
         let col = self.caret.col;
         let text = self.buffer.line(line).to_string();
         let end = self.buffer.line_end(line);
-        self.set_caret(end, false);
-        self.insert(&format!("\n{text}"));
-        self.caret = Pos::new(line + 1, col.min(self.buffer.line_len(line + 1)));
+        self.replace_range(end, end, &format!("\n{text}"));
+        let target = self
+            .buffer
+            .clamp(Pos::new(line + 1, col.min(self.buffer.line_len(line + 1))));
+        self.caret = target;
+        self.anchor = None;
+        self.extra_cursors.retain(|c| c.caret != target);
+        self.sync_last_undo_after();
         self.mergeable = false;
     }
 
@@ -1440,10 +1511,15 @@ impl Document {
                 }
             }
         };
-        self.replace_range(start, end, "");
+        if start < end {
+            self.replace_range(start, end, "");
+        }
         let line = start.line.min(self.buffer.line_count() - 1);
         self.caret = Pos::new(line, 0);
         self.anchor = None;
+        if start < end {
+            self.sync_last_undo_after();
+        }
         self.mergeable = false;
     }
 
@@ -1466,6 +1542,7 @@ impl Document {
         let hi = self.buffer.line_end(b);
         self.replace_range(lo, hi, &format!("{b_text}\n{a_text}"));
         self.caret = Pos::new(target, col.min(self.buffer.line_len(target)));
+        self.sync_last_undo_after();
         self.mergeable = false;
     }
 
@@ -1526,6 +1603,7 @@ impl Document {
         });
         let caret_before = self.caret;
         let anchor_before = self.anchor;
+        let mut changed = false;
         for line in (lo..=hi).rev() {
             let text = self.buffer.line(line).to_string();
             if text.trim().is_empty() {
@@ -1536,9 +1614,11 @@ impl Document {
                 let start = Pos::new(line, indent);
                 let end = Pos::new(line, (indent + plen).min(char_len(&text)));
                 self.replace_range(start, end, "");
+                changed = true;
             } else {
                 let at = Pos::new(line, indent);
                 self.replace_range(at, at, prefix);
+                changed = true;
             }
         }
         // Keep the selection over the same lines (columns shift by
@@ -1559,6 +1639,9 @@ impl Document {
         let anchor = anchor_before.map(|a| adjust(a, &self.buffer));
         self.caret = caret;
         self.anchor = anchor;
+        if changed {
+            self.sync_last_undo_after();
+        }
         self.mergeable = false;
     }
 
@@ -1584,6 +1667,7 @@ impl Document {
         let (lo, hi) = self.affected_lines();
         let caret = self.caret;
         let mut caret_removed = 0usize;
+        let mut changed = false;
         for line in (lo..=hi).rev() {
             let text = self.buffer.line(line).to_string();
             let mut n = 0;
@@ -1602,11 +1686,15 @@ impl Document {
                     caret_removed = n;
                 }
                 self.replace_range(Pos::new(line, 0), Pos::new(line, n), "");
+                changed = true;
             }
         }
         self.caret = self
             .buffer
             .clamp(Pos::new(caret.line, caret.col.saturating_sub(caret_removed)));
+        if changed {
+            self.sync_last_undo_after();
+        }
         self.mergeable = false;
     }
 
@@ -1643,26 +1731,49 @@ impl Document {
         };
         self.replace_range(end, Pos::new(line + 1, lead), sep);
         self.caret = Pos::new(line, end.col + char_len(sep));
+        self.sync_last_undo_after();
         self.mergeable = false;
     }
 
     /// Remove whitespace-only lines.
     pub fn remove_empty_lines(&mut self) {
         let saved = self.caret;
-        for line in (0..self.buffer.line_count()).rev() {
-            if self.buffer.line_count() > 1 && self.buffer.line(line).trim().is_empty() {
+        let anchor_saved = self.anchor;
+        let extras_saved = self.extra_cursors.clone();
+        let base_steps = self.undo.len();
+        let mut changed = false;
+        let mut line = self.buffer.line_count();
+        while line > 0 {
+            line -= 1;
+            if line >= self.buffer.line_count() || self.buffer.line_count() <= 1 {
+                continue;
+            }
+            if self.buffer.line(line).trim().is_empty() {
+                self.anchor = None;
                 self.caret = Pos::new(line, 0);
                 self.delete_lines();
+                changed = true;
             }
         }
         self.caret = self.buffer.clamp(saved);
         self.anchor = None;
+        if changed {
+            if let Some(step) = self.undo.get_mut(base_steps) {
+                step.caret_before = saved;
+                step.anchor_before = anchor_saved;
+                step.extras_before = extras_saved;
+            }
+            self.sync_last_undo_after();
+        }
         self.mergeable = false;
     }
 
     /// Remove repeated lines, keeping the first occurrence.
     pub fn remove_duplicate_lines(&mut self) {
         let saved = self.caret;
+        let anchor_saved = self.anchor;
+        let extras_saved = self.extra_cursors.clone();
+        let base_steps = self.undo.len();
         // Decide in a forward pass (keeps the first), delete from the
         // end so line numbers stay valid.
         let mut seen = std::collections::HashSet::new();
@@ -1672,12 +1783,25 @@ impl Document {
                 doomed.push(line);
             }
         }
+        let changed = !doomed.is_empty();
+        self.anchor = None;
         for line in doomed.into_iter().rev() {
+            if line >= self.buffer.line_count() {
+                continue;
+            }
             self.caret = Pos::new(line, 0);
             self.delete_lines();
         }
         self.caret = self.buffer.clamp(saved);
         self.anchor = None;
+        if changed {
+            if let Some(step) = self.undo.get_mut(base_steps) {
+                step.caret_before = saved;
+                step.anchor_before = anchor_saved;
+                step.extras_before = extras_saved;
+            }
+            self.sync_last_undo_after();
+        }
         self.mergeable = false;
     }
 
@@ -1696,6 +1820,7 @@ impl Document {
         let tw = tab_width.max(1);
         let (lo, hi) = self.op_lines();
         let caret = self.caret;
+        let mut changed = false;
         for line in (lo..=hi).rev() {
             let text = self.buffer.line(line).to_string();
             let mut width = 0usize;
@@ -1718,10 +1843,14 @@ impl Document {
             };
             if desired != text[..text.char_indices().nth(chars).map(|(b, _)| b).unwrap_or(0)] {
                 self.replace_range(Pos::new(line, 0), Pos::new(line, chars), &desired);
+                changed = true;
             }
         }
         self.caret = self.buffer.clamp(caret);
         self.anchor = None;
+        if changed {
+            self.sync_last_undo_after();
+        }
         self.mergeable = false;
     }
 
@@ -1743,24 +1872,29 @@ impl Document {
         self.replace_range(Pos::new(lo, 0), self.buffer.line_end(hi), &text);
         self.caret = Pos::new(lo, 0);
         self.anchor = None;
+        self.sync_last_undo_after();
         self.mergeable = false;
     }
 
     /// Remove trailing spaces/tabs on every line.
     pub fn trim_trailing_whitespace(&mut self) {
         let caret = self.caret;
+        let mut changed = false;
         for line in (0..self.buffer.line_count()).rev() {
             let text = self.buffer.line(line).to_string();
             let trimmed = text.trim_end();
             let n = char_len(trimmed);
             if n < char_len(&text) {
                 self.replace_range(Pos::new(line, n), Pos::new(line, char_len(&text)), "");
+                changed = true;
             }
         }
         self.caret = self.buffer.clamp(caret);
         self.anchor = None;
+        if changed {
+            self.sync_last_undo_after();
+        }
         self.mergeable = false;
-        self.revision += 1;
     }
 
     /// Upper-case / lower-case / invert-case the selection or the
@@ -1793,6 +1927,7 @@ impl Document {
         self.replace_range(lo, hi, &out);
         self.anchor = Some(lo);
         self.caret = advance(lo, &out);
+        self.sync_last_undo_after();
         self.mergeable = false;
     }
 }
@@ -1937,6 +2072,54 @@ mod tests {
         d.undo();
         assert_eq!(d.text(), "abcdef");
         assert_eq!(d.selection_range(), Some((Pos::new(0, 1), Pos::new(0, 2))));
+    }
+
+    #[test]
+    fn line_ops_remap_secondary_cursors() {
+        // Joining a line with a column selection must not leave a
+        // secondary cursor past the new document end.
+        let mut d = doc("aa\nbb\ncc");
+        d.set_column_selection(Pos::new(0, 0), Pos::new(2, 0));
+        d.set_caret(Pos::new(0, 1), false);
+        d.join_lines();
+        assert_eq!(d.text(), "aa bb\ncc");
+        for c in d.all_cursors() {
+            assert!(c.caret <= d.buffer.doc_end(), "{c:?}");
+        }
+        // Deleting the line under the primary cursor shifts the other
+        // carets up and keeps them clamped.
+        let mut d = doc("one\ntwo\nthree\nfour");
+        d.set_caret(Pos::new(0, 0), false);
+        d.add_cursor(Pos::new(2, 2), None);
+        d.add_cursor(Pos::new(3, 1), None);
+        d.delete_lines();
+        assert_eq!(d.text(), "two\nthree\nfour");
+        for c in d.all_cursors() {
+            assert!(c.caret <= d.buffer.doc_end(), "{c:?}");
+        }
+        // Duplicating a line while secondary selections exist cannot
+        // leave the primary caret out of bounds.
+        let mut d = doc("aa\nbb\ncc");
+        d.set_column_selection(Pos::new(0, 0), Pos::new(2, 2));
+        d.duplicate_line();
+        assert!(d.caret <= d.buffer.doc_end(), "{:?}", d.caret);
+    }
+
+    #[test]
+    fn replace_range_sorts_and_remaps() {
+        let mut d = doc("abcdef");
+        d.add_cursor(Pos::new(0, 5), None);
+        // Reversed bounds are normalized like TextBuffer::delete.
+        d.replace_range(Pos::new(0, 4), Pos::new(0, 1), "X");
+        assert_eq!(d.text(), "aXef");
+        let mut carets = d.all_carets();
+        carets.sort();
+        assert_eq!(carets, vec![Pos::new(0, 2), Pos::new(0, 3)]);
+        d.undo();
+        assert_eq!(d.text(), "abcdef");
+        let mut carets = d.all_carets();
+        carets.sort();
+        assert_eq!(carets, vec![Pos::new(0, 0), Pos::new(0, 5)]);
     }
 
     #[test]
@@ -2708,6 +2891,51 @@ mod tests {
             d.undo();
         }
         assert_eq!(d.text(), "a\nb\na\nc\nb");
+        // An active selection must not widen the per-line delete: only
+        // the whitespace-only line goes away.
+        let mut d = doc("a\n\nb\nc");
+        d.set_caret(Pos::new(0, 0), false);
+        d.set_caret(Pos::new(2, 0), true);
+        d.remove_empty_lines();
+        assert_eq!(d.text(), "a\nb\nc");
+        let mut d = doc("a\nb\na\nc");
+        d.set_caret(Pos::new(0, 0), false);
+        d.set_caret(Pos::new(2, 0), true);
+        d.remove_duplicate_lines();
+        assert_eq!(d.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn undo_after_delete_range_and_word_delete_restores_everything() {
+        // A range deletion followed by a contiguous backward word
+        // delete used to merge into one malformed edit with an empty
+        // placeholder, losing text on undo.
+        let mut d = doc("\t(\t日本語\t");
+        d.anchor = Some(Pos::new(0, 3));
+        d.caret = Pos::new(0, 7);
+        d.delete_to_line_end();
+        assert_eq!(d.text(), "\t(\t");
+        d.delete_word_back();
+        assert_eq!(d.text(), "\t");
+        assert!(d.undo());
+        assert_eq!(d.text(), "\t(\t");
+        assert!(d.undo());
+        assert_eq!(d.text(), "\t(\t日本語\t");
+    }
+
+    #[test]
+    fn redo_restores_case_transform_selection() {
+        let mut d = doc("hello world");
+        d.anchor = Some(Pos::new(0, 0));
+        d.caret = Pos::new(0, 5);
+        d.transform_case(CaseMode::Upper);
+        assert_eq!(d.text(), "HELLO world");
+        d.undo();
+        assert_eq!(d.text(), "hello world");
+        assert_eq!(d.selection_range(), Some((Pos::new(0, 0), Pos::new(0, 5))));
+        d.redo();
+        assert_eq!(d.text(), "HELLO world");
+        assert_eq!(d.selection_range(), Some((Pos::new(0, 0), Pos::new(0, 5))));
     }
 
     #[test]
