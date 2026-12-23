@@ -1131,7 +1131,15 @@ pub fn draw(
             rgba(pal.border_strong, if hovered { 0.95 } else { 0.55 }),
         );
     }
-    if let Some((track, thumb)) = hscrollbar(ui, doc, rect, scroll_x, style, width) {
+    // No horizontal scrollbar while wrapping: the wrapped view never
+    // scrolls sideways, so the bar would be inert (and steal presses
+    // over the text's bottom rows).
+    let hsb = if style.word_wrap {
+        None
+    } else {
+        hscrollbar(ui, doc, rect, scroll_x, style, width)
+    };
+    if let Some((track, thumb)) = hsb {
         let hovered = ui.hovered(track);
         if hovered {
             ui.fill_rrect_rgba(track, 3.0, rgba(pal.border, 0.18));
@@ -1171,10 +1179,15 @@ pub fn draw_mapped(
     let _ = ui.ctx.clip();
     for line_i in first..(first + count).min(view.line_count()) {
         let y = rect.y + line_i as f64 * m.line_h - scroll;
-        let text = expand_tabs(
-            &String::from_utf8_lossy(view.file.line(line_i)),
-            m.tab_width,
-        );
+        // Raw mapped bytes still hold CRs of mixed-ending files and
+        // other control bytes: never draw them as glyphs.
+        let raw = String::from_utf8_lossy(view.file.line(line_i));
+        let clean: String = raw
+            .trim_end_matches('\r')
+            .chars()
+            .map(|c| if c.is_control() && c != '\t' { '\u{FFFD}' } else { c })
+            .collect();
+        let text = expand_tabs(&clean, m.tab_width);
         ui.text(
             m.text_x,
             y + (m.line_h - m.text_h) / 2.0,

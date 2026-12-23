@@ -126,17 +126,17 @@ are fixed; each fix keeps the suite green.
   the future-tense `docstore.rs`/`piece_table.rs` docs, `app.rs`'s
   "each tab owns a Document", `new_for_window`'s session-id claim, and
   AGENTS.md's 4-col tab claim.
-- [ ] Editor/lexer, remaining: wrapped view draws an inert horizontal
-  scrollbar and does not clamp `scroll_x`; `visual_move` loses the goal
-  column across short wrapped rows; `whitespace_marks` misses a tab
-  overlapping the row start; wrapped text runs under the scrollbar;
-  `ensure_visible` reveals only the primary caret horizontally;
-  `draw_mapped` paints raw `\r`/control bytes; HTML sets `st.string`
-  but never consumes it; overlapping token spans in `lex_html`;
-  per-char heap allocation in `starts_with`/`find_seq`; undo wipes all
-  lexer checkpoints and re-wraps the whole file; `last_edit` only
-  tracks the latest step so an earlier lower-line edit can leave stale
-  checkpoints.
+- [x] Wrapped view no longer draws the inert horizontal scrollbar; the
+  mapped view no longer paints raw CR/control bytes; HTML consumes a
+  multi-line attribute string; `lex_html` emits non-overlapping spans;
+  `starts_with`/`find_seq` no longer allocate per call.
+- [ ] Editor/lexer, remaining: does not clamp `scroll_x`; `visual_move`
+  loses the goal column across short wrapped rows; `whitespace_marks`
+  misses a tab overlapping the row start; wrapped text runs under the
+  scrollbar; `ensure_visible` reveals only the primary caret
+  horizontally; undo wipes all lexer checkpoints and re-wraps the whole
+  file; `last_edit` only tracks the latest step so an earlier
+  lower-line edit can leave stale checkpoints.
 - [ ] Model/persistence, remaining: `process_alive` can be fooled by
   PID reuse; `atomic_write_with` temp names collide for the same path
   from one process.

@@ -663,19 +663,28 @@ fn chars_of(s: &str) -> Vec<char> {
 }
 
 fn starts_with(chars: &[char], at: usize, pat: &str) -> bool {
-    let p = chars_of(pat);
-    at + p.len() <= chars.len() && chars[at..at + p.len()] == p[..]
+    // Compare char by char: this runs per input char in the lexer, so
+    // no per-call Vec of the pattern.
+    let mut i = at;
+    for pc in pat.chars() {
+        if chars.get(i) != Some(&pc) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn find_seq(chars: &[char], from: usize, pat: &str) -> Option<usize> {
-    let p = chars_of(pat);
-    if p.is_empty() {
+    let plen = pat.chars().count();
+    if plen == 0 {
         return Some(from);
     }
-    if from + p.len() > chars.len() {
+    if from + plen > chars.len() {
         return None;
     }
-    (from..=chars.len() - p.len()).find(|&i| chars[i..i + p.len()] == p[..])
+    let first = pat.chars().next()?;
+    (from..=chars.len() - plen).find(|&i| chars[i] == first && starts_with(chars, i, pat))
 }
 
 fn string_end(chars: &[char], from: usize, quote: char) -> Option<usize> {
@@ -948,6 +957,17 @@ fn lex_html(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)> {
             None => return vec![(0, len, kind)],
         }
     }
+    if let Some(q) = st.string {
+        // An attribute value left open on the previous line.
+        match string_end(&chars, 0, q) {
+            Some(end) => {
+                out.push((0, end, TokenKind::Str));
+                st.string = None;
+                i = end;
+            }
+            None => return vec![(0, len, TokenKind::Str)],
+        }
+    }
     while i < chars.len() {
         if starts_with(&chars, i, "<!--") {
             if let Some(pos) = find_seq(&chars, i + 4, "-->") {
@@ -977,7 +997,7 @@ fn lex_html(line: &str, st: &mut LexState) -> Vec<(usize, usize, TokenKind)> {
             {
                 j += 1;
             }
-            out.push((i, j, TokenKind::Plain));
+            out.push((i, name_start, TokenKind::Plain));
             if name_start < j {
                 out.push((name_start, j, TokenKind::Keyword));
             }
@@ -1156,6 +1176,17 @@ mod tests {
         assert!(st.string.is_some());
         let out = lex_line(Lang::Rust, "def\";", &mut st);
         assert_eq!(out[0].2, TokenKind::Str);
+        assert!(st.string.is_none());
+    }
+
+    #[test]
+    fn html_multiline_attribute_string() {
+        let mut st = LexState::default();
+        let out = lex_line(Lang::Html, "<a href=\"one", &mut st);
+        assert_eq!(out.last().unwrap().2, TokenKind::Str);
+        assert!(st.string.is_some(), "attribute value stays open");
+        let out = lex_line(Lang::Html, "two\">x</a>", &mut st);
+        assert_eq!(out[0], (0, 4, TokenKind::Str));
         assert!(st.string.is_none());
     }
 
