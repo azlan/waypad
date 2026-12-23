@@ -16,7 +16,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::session::Session;
+use crate::session::{Session, WindowState};
 
 /// XDG-derived locations, overridable for tests.
 #[derive(Clone, Debug)]
@@ -60,6 +60,31 @@ impl Paths {
     pub fn backup_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
     }
+
+    /// Per-window slot files for multi-window launches: one
+    /// `WindowState` JSON per extra window (the first window keeps
+    /// using `session.json`).
+    pub fn windows_dir(&self) -> PathBuf {
+        self.config_dir.join("windows")
+    }
+}
+
+/// File-name-safe rendering of an id (buffer ids, window ids).
+fn sanitize_id(id: &str) -> String {
+    let mut safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        safe.push_str("buffer");
+    }
+    safe
 }
 
 fn home() -> Option<PathBuf> {
@@ -218,23 +243,107 @@ impl Store {
             .ok()
     }
 
+    // ---- per-window slots (multi-window) ----
+
+    fn window_state_path(&self, id: &str) -> PathBuf {
+        self.paths
+            .windows_dir()
+            .join(format!("{}.json", sanitize_id(id)))
+    }
+
+    fn window_pid_path(&self, id: &str) -> PathBuf {
+        self.paths
+            .windows_dir()
+            .join(format!("{}.pid", sanitize_id(id)))
+    }
+
+    /// Atomically save one window's slot file.
+    pub fn save_window_state(&self, state: &WindowState) -> io::Result<()> {
+        let json = serde_json::to_vec_pretty(state)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write(&self.window_state_path(&state.id), &json)
+    }
+
+    pub fn load_window_state(&self, id: &str) -> Option<WindowState> {
+        let text = fs::read_to_string(self.window_state_path(id)).ok()?;
+        serde_json::from_str::<WindowState>(&text)
+            .ok()
+            .map(|w| w.sanitize())
+    }
+
+    /// All slot files, sorted by file name (stable across launches).
+    /// Unreadable files are skipped rather than treated as fatal:
+    /// losing one window's layout must not lose the others.
+    pub fn load_window_states(&self) -> Vec<WindowState> {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.paths.windows_dir()) {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".json"))
+                .collect();
+            names.sort();
+            for name in names {
+                if let Ok(text) = fs::read_to_string(self.paths.windows_dir().join(&name)) {
+                    if let Ok(w) = serde_json::from_str::<WindowState>(&text) {
+                        out.push(w.sanitize());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn remove_window_state(&self, id: &str) {
+        let _ = fs::remove_file(self.window_state_path(id));
+        self.clear_window_pid(id);
+    }
+
+    /// Record the pid of the process showing window `id`, so siblings
+    /// can find (and, on Exit, signal) each other, and a relauncher
+    /// can tell a still-running window from one that needs restoring.
+    pub fn write_window_pid(&self, id: &str, pid: u32) -> io::Result<()> {
+        atomic_write(&self.window_pid_path(id), format!("{pid}\n").as_bytes())
+    }
+
+    pub fn clear_window_pid(&self, id: &str) {
+        let _ = fs::remove_file(self.window_pid_path(id));
+    }
+
+    /// `(window id, pid)` for every registered window process.
+    pub fn window_pids(&self) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.paths.windows_dir()) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(id) = name.strip_suffix(".pid") {
+                    if let Ok(text) = fs::read_to_string(e.path()) {
+                        if let Ok(pid) = text.trim().parse::<u32>() {
+                            out.push((id.to_string(), pid));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// True when window `id` has a registered, still-running process.
+    pub fn window_alive(&self, id: &str) -> bool {
+        let Ok(text) = fs::read_to_string(self.window_pid_path(id)) else {
+            return false;
+        };
+        match text.trim().parse::<u32>() {
+            Ok(pid) => Self::process_alive(pid),
+            Err(_) => false,
+        }
+    }
+
     // ---- buffer backups ----
 
     pub fn backup_name(id: &str) -> String {
-        let mut safe: String = id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        if safe.is_empty() {
-            safe.push_str("buffer");
-        }
-        format!("{safe}.bak")
+        format!("{}.bak", sanitize_id(id))
     }
 
     fn backup_path(&self, name: &str) -> PathBuf {
@@ -498,6 +607,39 @@ mod tests {
         atomic_write(&path, b"new content").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new content");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn window_slots_roundtrip_and_pids() {
+        let store = Store::new(temp_paths("winslots")).unwrap();
+        let mut a = WindowState::new("win-a");
+        a.window.width = 800;
+        let mut b = WindowState::new("win-b");
+        b.window.width = 900;
+        store.save_window_state(&b).unwrap();
+        store.save_window_state(&a).unwrap();
+        // Sorted by file name regardless of save order.
+        let loaded = store.load_window_states();
+        assert_eq!(
+            loaded.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            vec!["win-a", "win-b"]
+        );
+        assert_eq!(store.load_window_state("win-a").unwrap().window.width, 800);
+        assert!(store.load_window_state("win-missing").is_none());
+        // Pid registry: live self, dead stranger, clear removes.
+        store.write_window_pid("win-a", std::process::id()).unwrap();
+        store.write_window_pid("win-b", 999_999_999).unwrap();
+        let pids = store.window_pids();
+        assert_eq!(pids.len(), 2);
+        assert!(store.window_alive("win-a"));
+        assert!(!store.window_alive("win-b"));
+        assert!(!store.window_alive("win-none"));
+        store.clear_window_pid("win-a");
+        assert!(!store.window_alive("win-a"));
+        // Removing a slot removes its pid file too.
+        store.remove_window_state("win-b");
+        assert!(store.load_window_state("win-b").is_none());
+        assert_eq!(store.window_pids().len(), 0);
     }
 
     #[test]

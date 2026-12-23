@@ -79,6 +79,19 @@ Model:
   unsaved tabs. Backups referenced by nothing and older are removed.
 - Closing the window never loses data: exit persists everything.
   A clean tab has no backup and is simply re-opened from disk.
+- Multiple windows: one process per window. The primary window
+  persists to `session.json` as above; each extra window (File >
+  New Window, or a restored slot) persists a `WindowState` to
+  `config/windows/<id>.json` and shares the backup dir. Running
+  windows register pids in `windows/<id>.pid`; a launching primary
+  spawns `--window <id>` children for slots without a live pid
+  (adopting the first dead slot if `session.json` is missing).
+  Exit (Ctrl+Q) SIGTERMs every sibling pid (handled as a graceful
+  save-and-exit in `main`); Close Window only closes its own
+  window. Slot windows never take the session flock, orphan
+  recovery, or the compositor session id, and never clean shared
+  backups (the primary's cleanup keeps slot-referenced backups and
+  is skipped while any slot process is alive).
 
 ### Window position (xdg-session-management-v1)
 

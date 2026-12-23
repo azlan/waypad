@@ -35,32 +35,37 @@ impl Default for Session {
     }
 }
 
-impl Session {
-    /// Repair a session loaded from disk: at least one pane, layout
-    /// referencing existing panes, active indices in range.
-    pub fn sanitize(mut self) -> Self {
-        if self.panes.is_empty() {
-            self.panes.push(PaneSession::default());
-        }
-        for p in &mut self.panes {
-            if !p.tabs.is_empty() {
-                p.active = p.active.min(p.tabs.len() - 1);
-            } else {
-                p.active = 0;
-            }
-        }
-        let valid: Vec<usize> = self.layout.leaves();
-        if valid.is_empty() {
-            self.layout = LayoutNode::Leaf { pane: 0 };
+/// Repair a window's panes/layout/active indices: at least one pane,
+/// layout referencing existing panes, active indices in range.
+fn sanitize_window(panes: &mut Vec<PaneSession>, layout: &mut LayoutNode, active_pane: &mut usize) {
+    if panes.is_empty() {
+        panes.push(PaneSession::default());
+    }
+    for p in panes.iter_mut() {
+        if !p.tabs.is_empty() {
+            p.active = p.active.min(p.tabs.len() - 1);
         } else {
-            for p in valid {
-                if p >= self.panes.len() {
-                    self.layout = LayoutNode::Leaf { pane: 0 };
-                    break;
-                }
+            p.active = 0;
+        }
+    }
+    let valid: Vec<usize> = layout.leaves();
+    if valid.is_empty() {
+        *layout = LayoutNode::Leaf { pane: 0 };
+    } else {
+        for p in valid {
+            if p >= panes.len() {
+                *layout = LayoutNode::Leaf { pane: 0 };
+                break;
             }
         }
-        self.active_pane = self.active_pane.min(self.panes.len() - 1);
+    }
+    *active_pane = (*active_pane).min(panes.len() - 1);
+}
+
+impl Session {
+    /// Repair a session loaded from disk.
+    pub fn sanitize(mut self) -> Self {
+        sanitize_window(&mut self.panes, &mut self.layout, &mut self.active_pane);
         if self.version == 0 {
             self.version = SESSION_VERSION;
         }
@@ -93,6 +98,85 @@ impl Session {
         self.panes.remove(pane);
         self.active_pane = self.active_pane.saturating_sub(1).min(self.panes.len() - 1);
         true
+    }
+}
+
+/// One window's slice of a [`Session`]: its own size/layout/panes
+/// plus the (per-window copy of the) global settings. Multi-window
+/// launches persist each extra window as one of these in its own
+/// slot file (`windows/<id>.json`, see `persist::Store`); the first
+/// window keeps living in `session.json` as a plain `Session`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct WindowState {
+    pub id: String,
+    pub window: WindowSession,
+    pub layout: LayoutNode,
+    pub panes: Vec<PaneSession>,
+    pub active_pane: usize,
+    pub settings: EditorSettings,
+    pub untitled_counter: usize,
+    pub recent_files: Vec<String>,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            id: "main".into(),
+            window: WindowSession::default(),
+            layout: LayoutNode::Leaf { pane: 0 },
+            panes: vec![PaneSession::default()],
+            active_pane: 0,
+            settings: EditorSettings::default(),
+            untitled_counter: 0,
+            recent_files: Vec::new(),
+        }
+    }
+}
+
+impl WindowState {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Repair a state loaded from disk (see [`Session::sanitize`]).
+    pub fn sanitize(mut self) -> Self {
+        sanitize_window(&mut self.panes, &mut self.layout, &mut self.active_pane);
+        if self.id.is_empty() {
+            self.id = "main".into();
+        }
+        self
+    }
+
+    /// Extract this window's state from a full session snapshot.
+    pub fn from_session(id: &str, s: &Session) -> Self {
+        Self {
+            id: id.into(),
+            window: s.window.clone(),
+            layout: s.layout.clone(),
+            panes: s.panes.clone(),
+            active_pane: s.active_pane,
+            settings: s.settings.clone(),
+            untitled_counter: s.untitled_counter,
+            recent_files: s.recent_files.clone(),
+        }
+    }
+
+    /// Rebuild a full session whose top-level fields are this window.
+    pub fn to_session(&self) -> Session {
+        Session {
+            version: SESSION_VERSION,
+            window: self.window.clone(),
+            layout: self.layout.clone(),
+            panes: self.panes.clone(),
+            active_pane: self.active_pane,
+            settings: self.settings.clone(),
+            untitled_counter: self.untitled_counter,
+            recent_files: self.recent_files.clone(),
+        }
     }
 }
 
@@ -379,6 +463,37 @@ mod tests {
         assert_eq!(s.panes.len(), 1);
         assert_eq!(s.active_pane, 0);
         assert_eq!(s.layout, LayoutNode::Leaf { pane: 0 });
+    }
+
+    #[test]
+    fn window_state_roundtrips_through_session() {
+        let mut s = Session::default();
+        s.split(0, SplitDir::Column);
+        s.window.width = 900;
+        s.untitled_counter = 7;
+        s.recent_files = vec!["/tmp/a.txt".into()];
+        let w = WindowState::from_session("win-1", &s);
+        assert_eq!(w.id, "win-1");
+        assert_eq!(w.panes.len(), 2);
+        let back = w.to_session();
+        assert_eq!(back.window.width, 900);
+        assert_eq!(back.active_pane, 1);
+        assert_eq!(back.untitled_counter, 7);
+        assert_eq!(back.recent_files, vec!["/tmp/a.txt".to_string()]);
+        assert_eq!(back.layout.leaves(), vec![0, 1]);
+    }
+
+    #[test]
+    fn window_state_sanitize_repairs() {
+        let mut w = WindowState::new("");
+        w.panes.clear();
+        w.active_pane = 5;
+        w.layout = LayoutNode::Leaf { pane: 9 };
+        let w = w.sanitize();
+        assert_eq!(w.id, "main");
+        assert_eq!(w.panes.len(), 1);
+        assert_eq!(w.active_pane, 0);
+        assert_eq!(w.layout, LayoutNode::Leaf { pane: 0 });
     }
 
     #[test]

@@ -189,6 +189,10 @@ pub struct App {
     pub active_pane: usize,
     /// Folder tree sidebar (Sublime-style "open folder").
     pub sidebar: Option<app::Sidebar>,
+    /// Last drawn sidebar rect (for edge hit-testing/cursor).
+    pub sidebar_rect: Option<crate::ui::Rect>,
+    /// Right-edge drag in progress (resizes `sidebar.width`).
+    pub sidebar_dragging: bool,
     pub settings: waypad_core::EditorSettings,
     pub untitled_counter: usize,
     pub splitters: Vec<SplitterHit>,
@@ -254,6 +258,21 @@ pub struct App {
     pub session_lock: Option<File>,
     /// False when another instance owns the state (or --no-session).
     pub persist_enabled: bool,
+    /// Slot id when this process shows an extra window restored from
+    /// `windows/<id>.json` (`--window <id>`); `None` for the primary
+    /// window (which persists to `session.json`) and for ephemeral
+    /// per-instance windows.
+    pub window_id: Option<String>,
+    /// Slot file adopted as this (primary) window because
+    /// `session.json` was missing; removed once the adopted state is
+    /// safely saved as the primary session.
+    pub adopted_slot: Option<String>,
+    /// True once Exit (Ctrl+Q / menu / SIGTERM from a sibling) asked
+    /// every window to save and close.
+    pub quit_all: bool,
+    /// Extra-window slot ids a launching primary must spawn as
+    /// `--window <id>` child processes (drained by `main`).
+    pub pending_window_spawns: Vec<String>,
     /// Scrollbar drag: (pane, tab, grab offset inside the thumb).
     pub sb_drag: Option<(usize, usize, bool, f64)>,
     /// Right-click menu over the editor.
@@ -274,6 +293,15 @@ pub struct App {
 }
 
 // ---------------------------------------------------------------- timers
+
+/// Set by the SIGTERM/SIGINT handler (installed in `main`): the main
+/// loop notices within one tick and runs the normal exit-all path
+/// (save state, close), instead of dying mid-write.
+static QUIT_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn handle_quit_signal(_sig: i32) {
+    QUIT_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 impl App {
     /// Milliseconds until the next timed action (blink, repeat,
@@ -301,6 +329,11 @@ impl App {
 
     /// Run due timer work: caret blink toggle, key repeat, autosave.
     pub fn tick(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        // A sibling's Exit (or `kill`, a desktop shutdown) lands here
+        // as SIGTERM: save and close just like a local Ctrl+Q.
+        if QUIT_SIGNAL.swap(false, std::sync::atomic::Ordering::SeqCst) && !self.quit_all {
+            self.request_quit();
+        }
         if self.activated
             && self.ui.focus.is_none()
             && self.dialog.is_none()
@@ -918,6 +951,8 @@ impl App {
             CursorShape::Text
         } else if in_link {
             CursorShape::Pointer
+        } else if self.sidebar_edge_at(x, y) {
+            CursorShape::EwResize
         } else if self.splitter_at(x, y).is_some() {
             let dir = self.splitter_at(x, y).unwrap().dir;
             match dir {
@@ -1221,8 +1256,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     ) {
         match event {
             xdg_toplevel::Event::Close => {
+                // Compositor close button: this window only (its
+                // state is still saved by `shutdown`).
                 if state.dialog.is_none() {
-                    state.request_quit();
+                    state.request_close_window();
                 }
             }
             xdg_toplevel::Event::Configure {
@@ -1830,11 +1867,24 @@ fn repeatable(sym: u32, ctrl: bool, utf8: &str) -> bool {
 }
 
 fn main() {
+    // Exit-all arrives as SIGTERM (from a sibling window's Exit, or
+    // the session ending): translate it into the normal save+quit
+    // path instead of dying instantly. Exec'd children reset caught
+    // signals, so spawned windows install their own (below).
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_quit_signal as usize);
+        libc::signal(libc::SIGINT, handle_quit_signal as usize);
+    }
     let mut files: Vec<PathBuf> = Vec::new();
     let mut no_session = false;
-    for arg in std::env::args().skip(1) {
+    // Internal: this process shows extra window slot `<id>` (spawned
+    // by the primary window on New Window / on multi-window restore).
+    let mut window_id: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-session" => no_session = true,
+            "--window" => window_id = args.next(),
             "--version" | "-V" => {
                 println!("Waypad {}", env!("CARGO_PKG_VERSION"));
                 return;
@@ -1843,6 +1893,9 @@ fn main() {
                 println!("Waypad {}", env!("CARGO_PKG_VERSION"));
                 println!("usage: waypad [--no-session] [--version] [files...]");
                 return;
+            }
+            s if s.starts_with("--window=") => {
+                window_id = Some(s["--window=".len()..].to_string());
             }
             _ => {
                 let p = PathBuf::from(arg);
@@ -1873,7 +1926,30 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut app = App::new(store, !no_session, !no_session, &files);
+    let mut app = match &window_id {
+        Some(id) => App::new_for_window(store, id, !no_session, &files),
+        None => App::new(store, !no_session, !no_session, &files),
+    };
+    if app.persist_enabled {
+        // Register this process so sibling windows can signal it on
+        // Exit, and a relauncher can see it is already running.
+        let _ = app.store.write_window_pid(
+            app.window_id.as_deref().unwrap_or("main"),
+            std::process::id(),
+        );
+    }
+    // Relaunching with several windows saved: spawn one process per
+    // extra window that is not already running.
+    if !app.pending_window_spawns.is_empty() {
+        if let Ok(exe) = std::env::current_exe() {
+            for id in app.pending_window_spawns.drain(..) {
+                let _ = std::process::Command::new(exe.clone())
+                    .arg("--window")
+                    .arg(&id)
+                    .spawn();
+            }
+        }
+    }
     app.conn_stored = Some(conn.clone());
     app.qh_stored = Some(qh.clone());
 

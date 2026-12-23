@@ -15,7 +15,7 @@ use waypad_core::buffer::char_len;
 use waypad_core::session::{WindowSession, SESSION_VERSION};
 use waypad_core::{
     DocId, Document, DocumentStore, EditorSettings, LayoutNode, LineEnding, PaneSession, Pos,
-    Session, SplitDir, Store, TabSession,
+    Session, SplitDir, Store, TabSession, WindowState,
 };
 
 use crate::editor::{self, EditEffect, EditorStyle};
@@ -534,16 +534,93 @@ impl App {
         // clobber the other.
         let base = store.clone();
         let lock = store.acquire_lock();
-        let (store, persist_enabled, session) = if !persist {
-            (store, false, None)
+        let (store, persist_enabled, session, adopted_slot, pending_window_spawns) = if !persist {
+            (store, false, None, None, Vec::new())
         } else if lock.is_some() {
-            let session = if restore { store.load_session() } else { None };
-            (store, true, session)
+            let mut session = if restore { store.load_session() } else { None };
+            let mut adopted_slot = None;
+            let mut pending_window_spawns = Vec::new();
+            if restore {
+                // Extra windows live in slot files. Ones with a live
+                // pid are already on screen; the launcher spawns a
+                // process for each remaining one (see `main`).
+                let mut dead: Vec<WindowState> = store
+                    .load_window_states()
+                    .into_iter()
+                    .filter(|w| !store.window_alive(&w.id))
+                    .collect();
+                if session.is_none() && !dead.is_empty() {
+                    // No primary session saved: adopt the first
+                    // saved window as the primary one.
+                    let first = dead.remove(0);
+                    adopted_slot = Some(first.id.clone());
+                    session = Some(first.to_session());
+                }
+                pending_window_spawns = dead.iter().map(|w| w.id.clone()).collect();
+            }
+            (store, true, session, adopted_slot, pending_window_spawns)
         } else {
             eprintln!("waypad: another instance owns the session; using a per-instance session");
             let session = if restore { base.load_session() } else { None };
-            (base.instance(std::process::id()), true, session)
+            (
+                base.instance(std::process::id()),
+                true,
+                session,
+                None,
+                Vec::new(),
+            )
         };
+        Self::build(
+            store,
+            persist_enabled,
+            lock,
+            session,
+            None,
+            adopted_slot,
+            pending_window_spawns,
+            files,
+        )
+    }
+
+    /// A window restored from its slot file (`--window <id>`): an
+    /// extra window process in a multi-window launch. It shares the
+    /// base store (and backup dir) with the primary window but
+    /// persists only its own slot file, and never takes the session
+    /// flock, orphan recovery, or the compositor session id.
+    pub fn new_for_window(store: Store, window_id: &str, persist: bool, files: &[PathBuf]) -> Self {
+        let state = store
+            .load_window_state(window_id)
+            .unwrap_or_else(|| WindowState::new(window_id));
+        let session = state.to_session();
+        let mut app = Self::build(
+            store,
+            persist,
+            None,
+            Some(session),
+            Some(window_id.to_string()),
+            None,
+            Vec::new(),
+            files,
+        );
+        if persist {
+            // Make the slot durable right away: a window that is
+            // never edited must still restore on the next launch.
+            app.save_window_slot();
+        }
+        app
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        store: Store,
+        persist_enabled: bool,
+        lock: Option<std::fs::File>,
+        session: Option<Session>,
+        window_id: Option<String>,
+        adopted_slot: Option<String>,
+        pending_window_spawns: Vec<String>,
+        files: &[PathBuf],
+    ) -> Self {
         let mut panes: Vec<Pane> = Vec::new();
         let mut layout = LayoutNode::Leaf { pane: 0 };
         let mut settings = EditorSettings::default();
@@ -631,6 +708,8 @@ impl App {
             layout,
             active_pane,
             sidebar,
+            sidebar_rect: None,
+            sidebar_dragging: false,
             settings,
             untitled_counter,
             splitters: Vec::new(),
@@ -670,6 +749,10 @@ impl App {
             tab_drag: None,
             session_lock: lock,
             persist_enabled,
+            window_id,
+            adopted_slot,
+            quit_all: false,
+            pending_window_spawns,
             sb_drag: None,
             ctx_menu: None,
             recent_files,
@@ -701,8 +784,12 @@ impl App {
             }
         }
         // Only the lock owner may reclaim leftovers (base or dead
-        // instances); a second instance never touches them.
+        // instances); a second instance never touches them. Backups
+        // referenced by extra-window slot files are live state, not
+        // orphans.
         if app.session_lock.is_some() {
+            let mut referenced = referenced;
+            referenced.extend(slot_referenced_backups(&app.store));
             app.recover_orphans(referenced);
         }
         // Every pane needs at least one tab to be usable.
@@ -1425,9 +1512,93 @@ impl App {
 
     // ---- quit ----
 
+    /// Exit (File > Exit, Ctrl+Q): save this window and close *every*
+    /// waypad window. Siblings are found through their pid files and
+    /// told via SIGTERM, which their main loop turns into the same
+    /// save-and-close path; on the next launch all windows (primary
+    /// `session.json` plus every `windows/<id>.json` slot) restore.
     pub fn request_quit(&mut self) {
+        if !self.quit_all {
+            self.quit_all = true;
+            self.signal_sibling_windows();
+        }
         self.quitting = true;
         self.running = false;
+    }
+
+    /// Close Window (Ctrl+Shift+W, titlebar ×, compositor close):
+    /// close only this window. Its state is still saved by
+    /// `shutdown`, like every other exit path.
+    pub fn request_close_window(&mut self) {
+        self.quitting = true;
+        self.running = false;
+    }
+
+    /// Pid-registry id of this window: its slot id, or "main" for the
+    /// primary window.
+    fn effective_window_id(&self) -> &str {
+        self.window_id.as_deref().unwrap_or("main")
+    }
+
+    /// Open a new empty window (Sublime-style): register its slot
+    /// file, then spawn a process to show it (`--window <id>`). The
+    /// slot makes the window restorable on the next launch and
+    /// findable for Exit-all. Ephemeral per-instance windows (a
+    /// second CLI launch while another owns the session) keep the
+    /// old plain-spawn behavior: their store is a scratch namespace
+    /// the child would not find the slot in.
+    fn spawn_new_window(&mut self) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let can_slot =
+            self.persist_enabled && (self.session_lock.is_some() || self.window_id.is_some());
+        if can_slot {
+            let id = format!("win-{}", fresh_id());
+            let state = WindowState {
+                id: id.clone(),
+                window: WindowSession {
+                    width: self.normal_size.0,
+                    height: self.normal_size.1,
+                    maximized: false,
+                    session_id: None,
+                },
+                layout: LayoutNode::Leaf { pane: 0 },
+                panes: vec![PaneSession::default()],
+                active_pane: 0,
+                settings: self.settings.clone(),
+                untitled_counter: self.untitled_counter,
+                recent_files: self.recent_files.clone(),
+            }
+            .sanitize();
+            if self.store.save_window_state(&state).is_ok() {
+                let _ = std::process::Command::new(exe)
+                    .arg("--window")
+                    .arg(&id)
+                    .spawn();
+                return;
+            }
+        }
+        let _ = std::process::Command::new(exe).spawn();
+    }
+
+    fn signal_sibling_windows(&self) {
+        let own = self.effective_window_id();
+        let me = std::process::id();
+        for (id, pid) in self.store.window_pids() {
+            // Never signal ourselves (also guards stale pid files
+            // that happen to name this process, e.g. in tests).
+            if id == own || pid == me {
+                continue;
+            }
+            if Store::process_alive(pid) {
+                // SIGTERM: the sibling's handler turns it into a
+                // graceful save-and-exit (see `main`).
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGTERM);
+                }
+            }
+        }
     }
 
     /// Menu opened by Alt+<letter> (unique first letters).
@@ -1533,6 +1704,14 @@ impl App {
     }
 
     // ---- pointer ----
+
+    /// On the sidebar's right-edge resize band?
+    pub fn sidebar_edge_at(&self, x: f64, y: f64) -> bool {
+        match (self.sidebar_rect, &self.sidebar) {
+            (Some(sr), Some(sb)) if sb.visible => sidebar_edge_rect(sr).contains(x, y),
+            _ => false,
+        }
+    }
 
     pub fn splitter_at(&self, x: f64, y: f64) -> Option<SplitterHit> {
         self.splitters
@@ -2037,15 +2216,18 @@ impl App {
                 self.new_tab_in(p)
             }
             // Each window is its own process (one toplevel per
-            // process); "New Window" starts a second instance which
-            // restores a snapshot of the session, "Close Window"
-            // closes this one (its state is saved on exit).
+            // process); "New Window" registers a fresh empty slot
+            // and spawns a process to show it. "Close Window"
+            // closes only this window (state saved on exit).
             Action::NewWindow => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
+                // Tests that navigate menus must not spawn real
+                // instances (they would restore sessions and open
+                // windows).
+                if !cfg!(test) {
+                    self.spawn_new_window();
                 }
             }
-            Action::CloseWindow => self.request_quit(),
+            Action::CloseWindow => self.request_close_window(),
             Action::Open => self.open_files_dialog(),
             Action::OpenFolder => self.open_folder_dialog(),
             Action::ToggleSidebar => match self.sidebar.as_mut() {
@@ -2723,8 +2905,21 @@ impl App {
         }
     }
 
-    /// Write pending backups + the session file (debounced from the
-    /// event loop; also called on structural changes and exit).
+    /// This window's state as a slot file (extra windows only).
+    pub fn window_state_snapshot(&self) -> WindowState {
+        WindowState::from_session(self.effective_window_id(), &self.session_snapshot())
+    }
+
+    fn save_window_slot(&mut self) {
+        if !self.persist_enabled {
+            return;
+        }
+        let state = self.window_state_snapshot();
+        let _ = self.store.save_window_state(&state);
+    }
+
+    /// Write pending backups + the session/slot file (debounced from
+    /// the event loop; also called on structural changes and exit).
     pub fn autosave(&mut self) {
         if !self.persist_enabled {
             self.backup_due = false;
@@ -2737,28 +2932,60 @@ impl App {
         }
         let mut keep = HashSet::new();
         sync_tab_backups(&mut self.panes, &self.docs, &self.store, true, &mut keep);
-        let snapshot = self.session_snapshot();
-        let _ = self.store.save_session(&snapshot);
+        if self.window_id.is_some() {
+            self.save_window_slot();
+        } else {
+            let snapshot = self.session_snapshot();
+            let _ = self.store.save_session(&snapshot);
+        }
         self.backup_due = false;
         self.session_dirty = false;
         self.last_autosave = Instant::now();
     }
 
     /// Final persistence on exit: every dirty buffer is backed up,
-    /// the session is written, then unreferenced backups are removed.
+    /// the session/slot is written, then unreferenced backups are
+    /// removed (primary window only: slot windows share the backup
+    /// dir, so their files are never cleaned by a sibling).
     pub fn shutdown(&mut self) {
         if !self.persist_enabled {
+            return;
+        }
+        if self.window_id.is_some() {
+            let mut keep: HashSet<String> = HashSet::new();
+            sync_tab_backups(&mut self.panes, &self.docs, &self.store, false, &mut keep);
+            self.save_window_slot();
+            self.store.clear_window_pid(self.effective_window_id());
             return;
         }
         let mut keep: HashSet<String> = HashSet::new();
         sync_tab_backups(&mut self.panes, &self.docs, &self.store, false, &mut keep);
         let snapshot = self.session_snapshot();
         let _ = self.store.save_session(&snapshot);
-        self.store.cleanup_backups(&keep);
-        if self.session_lock.is_none() {
-            // Second instance: its namespace is scratch. Keep it when
-            // modified buffers are pending so the owner can recover
-            // them on its next start.
+        if self.session_lock.is_some() {
+            // The adopted primary state now lives in session.json.
+            if let Some(id) = self.adopted_slot.clone() {
+                self.store.remove_window_state(&id);
+            }
+            if self.quit_all {
+                // Siblings are saving their slots right now: let
+                // them land before deciding which backups are dead.
+                wait_for_sibling_pids(&self.store);
+            }
+            self.store.clear_window_pid("main");
+            if any_slot_alive(&self.store) {
+                // Siblings still running may write backups whose
+                // slot reference has not landed yet; leave cleanup
+                // to a later exit with no live siblings.
+                return;
+            }
+            keep.extend(slot_referenced_backups(&self.store));
+            self.store.cleanup_backups(&keep);
+        } else {
+            self.store.cleanup_backups(&keep);
+            // Second (ephemeral) instance: its namespace is scratch.
+            // Keep it when modified buffers are pending so the owner
+            // can recover them on its next start.
             let any_dirty = self
                 .panes
                 .iter()
@@ -2862,6 +3089,7 @@ impl App {
                 );
                 sidebar_rect = Some(sr);
             }
+            self.sidebar_rect = sidebar_rect;
 
             // ---- layout ----
             let mut rects = vec![Rect::default(); self.panes.len()];
@@ -2902,6 +3130,27 @@ impl App {
                     Rect::new(sr.right() - 1.0, sr.y, 1.0, sr.h),
                     ui.st.palette.border,
                 );
+                // Resize edge (handled before the rows so a press on
+                // the band resize-claims instead of row-clicking).
+                let edge = sidebar_edge_rect(sr);
+                if ui.hovered(edge) || self.sidebar_dragging {
+                    ui.fill(edge, ui.st.palette.button_hover);
+                    ui.fill(
+                        Rect::new(sr.right() - 1.0, sr.y, 2.0, sr.h),
+                        ui.st.palette.border_strong,
+                    );
+                }
+                if let Some((px, py)) = ui.st.press {
+                    if edge.contains(px, py) && !ui.st.press_claimed && !ui.st.blocked(px, py) {
+                        ui.st.press_claimed = true;
+                        self.sidebar_dragging = true;
+                    }
+                }
+                if self.sidebar_dragging && self.left_down {
+                    // Keep the editor at least ~200px wide.
+                    let max_w = (w - 200.0).max(140.0);
+                    sb.width = (ui.st.pointer.0 - sr.x).clamp(120.0, max_w);
+                }
                 ui.text(
                     sr.x + 10.0,
                     ui.line_top(Rect::new(sr.x, sr.y, sr.w, 24.0), 12.0),
@@ -3079,6 +3328,7 @@ impl App {
             let tab_hint = hint;
             if ui.st.release.is_some() {
                 self.tab_drag = None;
+                self.sidebar_dragging = false;
             }
             if ui.st.release.is_some() {
                 self.selecting = None;
@@ -3721,6 +3971,46 @@ pub const LARGE_BACKUP_INTERVAL: std::time::Duration = std::time::Duration::from
 /// unthrottled on exit), drop backups of clean tabs and collect the
 /// live backup names. Takes the fields explicitly: the accessors
 /// cannot be used where the document and the store are both needed.
+/// Backup files referenced by extra-window slot files. Backup names
+/// are derived from the buffer id, so a dirty tab's backup is
+/// referenced even before its slot's next save lands.
+fn slot_referenced_backups(store: &Store) -> HashSet<String> {
+    let mut keep = HashSet::new();
+    for state in store.load_window_states() {
+        for pane in &state.panes {
+            for tab in &pane.tabs {
+                if let Some(b) = &tab.backup {
+                    keep.insert(b.clone());
+                }
+                if tab.dirty {
+                    keep.insert(Store::backup_name(&tab.id));
+                }
+            }
+        }
+    }
+    keep
+}
+
+/// Any slot window (other than the primary's own "main" registration)
+/// with a still-running process?
+fn any_slot_alive(store: &Store) -> bool {
+    store
+        .window_pids()
+        .iter()
+        .any(|(id, pid)| id != "main" && Store::process_alive(*pid))
+}
+
+/// Brief wait (≤2 s) for sibling window processes to finish their
+/// own save-and-exit after an Exit-all broadcast.
+fn wait_for_sibling_pids(store: &Store) {
+    for _ in 0..200 {
+        if !any_slot_alive(store) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn sync_tab_backups(
     panes: &mut [Pane],
     docs: &DocumentStore,
@@ -4637,7 +4927,7 @@ impl App {
                         }
                     }
                     "csd-max" => self.toggle_maximized(),
-                    _ => self.request_quit(),
+                    _ => self.request_close_window(),
                 }
             }
         }
@@ -5136,6 +5426,12 @@ fn draw_ctx_menu(
 /// Screen rect of a context menu clamped to the window. Shared with
 /// the pre-draw press block so the menu wins clicks over the editor
 /// drawn beneath it.
+/// The sidebar's resize band: 6px tall full-height strip centered
+/// on its right border.
+fn sidebar_edge_rect(sr: Rect) -> Rect {
+    Rect::new(sr.right() - 3.0, sr.y, 6.0, sr.h)
+}
+
 fn ctx_menu_rect(m: &CtxMenu, w: f64, h: f64) -> Rect {
     let item_h = 24.0;
     let width = 220.0;
@@ -7922,6 +8218,45 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_edge_drag_resizes_width() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-sbresize-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let store = temp_store("sbresize");
+        let mut app = App::new(store, false, true, &[]);
+        app.sidebar = Some(Sidebar::new(dir.clone()));
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 900.0, 600.0);
+        let sr = app.sidebar_rect.expect("sidebar drawn");
+        let mid_y = sr.y + 100.0;
+        assert!(app.sidebar_edge_at(sr.right(), mid_y), "edge hit test");
+        assert!(!app.sidebar_edge_at(sr.right() - 30.0, mid_y));
+        // Press on the band, drag right: width follows the pointer.
+        app.left_down = true;
+        app.ui.on_press(sr.right(), mid_y);
+        app.draw_frame(&ctx, 900.0, 600.0);
+        assert!(app.sidebar_dragging, "press on the edge starts a drag");
+        app.ui.on_move(300.0, mid_y);
+        app.draw_frame(&ctx, 900.0, 600.0);
+        assert_eq!(app.sidebar.as_ref().unwrap().width, 300.0);
+        // Clamped at the minimum.
+        app.ui.on_move(50.0, mid_y);
+        app.draw_frame(&ctx, 900.0, 600.0);
+        assert_eq!(app.sidebar.as_ref().unwrap().width, 120.0);
+        // Release ends the drag.
+        app.left_down = false;
+        app.ui.on_release(50.0, mid_y);
+        app.draw_frame(&ctx, 900.0, 600.0);
+        assert!(!app.sidebar_dragging, "release ends the drag");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn open_menu_shields_sidebar_rows() {
         // Regression: the sidebar was drawn before the menu bar
         // pre-blocked its dropdown, so clicking a menu item also
@@ -8370,6 +8705,64 @@ mod tests {
         app.close_targets(None);
         assert_eq!(app.panes.len(), 1);
         assert_eq!(app.panes[0].tabs.len(), 1);
+    }
+
+    #[test]
+    fn slot_window_roundtrips_and_primary_spawns_it() {
+        let store = temp_store("slotwindow");
+        // Primary window exists (session.json on disk).
+        {
+            let mut primary = App::new(store.clone(), true, true, &[]);
+            primary.shutdown();
+        }
+        // An extra window's slot with one untitled tab.
+        let mut state = WindowState::new("win-test1");
+        state.panes[0].tabs.push(TabSession {
+            id: "buf-slot1".into(),
+            title: "slot".into(),
+            ..TabSession::default()
+        });
+        store.save_window_state(&state).unwrap();
+        // The slot process restores it, edits, and exits cleanly.
+        {
+            let mut app = App::new_for_window(store.clone(), "win-test1", true, &[]);
+            assert_eq!(app.window_id.as_deref(), Some("win-test1"));
+            assert_eq!(app.panes[0].tabs.len(), 1);
+            app.active_doc_mut().unwrap().insert("hello slot");
+            app.shutdown();
+        }
+        // Its slot file carries the edit (text via the shared backup).
+        let saved = store.load_window_state("win-test1").unwrap();
+        assert!(saved.panes[0].tabs[0].dirty);
+        assert!(saved.panes[0].tabs[0].backup.is_some());
+        // Next launch: the primary restores its own window and queues
+        // the (not-running) slot for spawning, without folding the
+        // slot's tabs into its own panes.
+        let primary = App::new(store.clone(), true, true, &[]);
+        assert_eq!(primary.pending_window_spawns, vec!["win-test1".to_string()]);
+        assert_eq!(primary.active_doc().unwrap().text(), "");
+        drop(primary);
+        // And the slot window itself restores the edited text.
+        let app2 = App::new_for_window(store, "win-test1", true, &[]);
+        assert_eq!(app2.active_doc().unwrap().text(), "hello slot");
+    }
+
+    #[test]
+    fn exit_all_signals_siblings_close_window_does_not() {
+        let store = temp_store("quital");
+        let mut app = App::new(store.clone(), false, true, &[]);
+        store.write_window_pid("main", std::process::id()).unwrap();
+        store.write_window_pid("win-dead", 999_999_999).unwrap();
+        // Exit: broadcast to siblings (own pid and dead pids are
+        // skipped; this test process surviving proves the skip).
+        app.request_quit();
+        assert!(app.quit_all);
+        assert!(!app.running);
+        // Close Window: only this window, no broadcast.
+        let mut app2 = App::new(store, false, true, &[]);
+        app2.request_close_window();
+        assert!(!app2.quit_all, "close window must not exit all");
+        assert!(!app2.running);
     }
 
     #[test]

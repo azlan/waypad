@@ -12,7 +12,9 @@ open buffer - including unsaved changes - survives a restart.
   scroll positions, the pane layout, the window size - and, where the
   compositor supports it (KWin), the window position - are restored on
   the next launch. Edits are continuously backed up, so even a crash or
-  a forced kill keeps your text.
+  a forced kill keeps your text. Extra windows (File > New Window)
+  restore too: Exit (Ctrl+Q) saves and closes every window, and the
+  next launch brings them all back.
 - **Tabs and multiple panes**: split right/down, drag the splitter,
   drag tabs to reorder, move or mirror a tab into the other view,
   reopen closed tabs (Ctrl+Shift+T), close others/all from the tab
@@ -101,9 +103,11 @@ State lives in `~/.config/waypad/` (session) and
   keys (Shift+wheel scrolls sideways where the compositor sends it).
 - Non-UTF-8 files are limited to UTF-16 and ISO-8859-1; anything else is
   decoded lossily.
-- A second concurrent instance gets its own session namespace; a
-  crashed instance's buffers are recovered by the main instance on its
-  next start.
+- Launching `waypad` again while it is already running opens an
+  ephemeral window with its own session namespace; use File > New
+  Window for a window that is saved and restored. A crashed
+  instance's buffers are recovered by the main instance on its next
+  start.
 - On compositors without server-side decorations (GNOME) Waypad draws
   its own titlebar; elsewhere the system titlebar is used.
 - Window *position* is restored where the compositor supports
