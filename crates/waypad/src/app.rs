@@ -7793,6 +7793,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn open_folder_perf() {
+        let store = temp_store("ofperf");
+        let mut app = App::new(store, false, true, &[]);
+        let dir = std::env::temp_dir().join("waypad-ofperf");
+        std::fs::create_dir_all(dir.join("big")).unwrap();
+        for i in 0..3000 {
+            std::fs::write(dir.join("big").join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 2200, 1520).unwrap();
+        let t = std::time::Instant::now();
+        app.complete_file_choice(dir.clone(), FileMode::OpenFolder, None, false);
+        let accept = t.elapsed();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 1100.0, 760.0);
+        }
+        let frame = t.elapsed() - accept;
+        // Expand the 3000-entry dir: the slowest realistic case.
+        let sb = app.sidebar.as_mut().unwrap();
+        let t2 = std::time::Instant::now();
+        sb.toggle(&dir.join("big"));
+        let expand = t2.elapsed();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 1100.0, 760.0);
+        }
+        let frame2 = t2.elapsed() - expand;
+        eprintln!("accept {accept:?} frame {frame:?} expand3000 {expand:?} frame-after {frame2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tab_reorder_index() {
         let lefts = [10.0, 110.0, 210.0];
         let widths = [100.0, 100.0, 100.0];
