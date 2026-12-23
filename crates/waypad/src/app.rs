@@ -56,6 +56,8 @@ pub struct Tab {
     pub width: crate::editor::WidthCache,
     /// Large-file mode (expensive per-frame work disabled).
     pub large: bool,
+    /// When the backup file was last (re)written.
+    pub last_backup: Option<Instant>,
 }
 
 impl Tab {
@@ -72,6 +74,7 @@ impl Tab {
             lang: None,
             width: crate::editor::WidthCache::new(),
             large: false,
+            last_backup: None,
         }
     }
 }
@@ -529,6 +532,7 @@ impl App {
                 lang: None,
                 width: crate::editor::WidthCache::new(),
                 large: false,
+                last_backup: None,
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -1804,10 +1808,14 @@ impl App {
         for pane in self.panes.iter_mut() {
             for tab in pane.tabs.iter_mut() {
                 if tab.doc.dirty {
-                    if tab.backup.is_none() || tab.backup_rev != tab.doc.revision {
+                    let since = tab.last_backup.map(|t| t.elapsed());
+                    if (tab.backup.is_none() || tab.backup_rev != tab.doc.revision)
+                        && backup_allowed(tab.large, since)
+                    {
                         if let Ok(name) = self.store.write_backup(&tab.doc.id, &tab.doc.text()) {
                             tab.backup = Some(name);
                             tab.backup_rev = tab.doc.revision;
+                            tab.last_backup = Some(Instant::now());
                         }
                     }
                 } else if let Some(b) = tab.backup.take() {
@@ -2348,6 +2356,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         lang: crate::syntax::Lang::from_key(&ts.language),
         width: crate::editor::WidthCache::new(),
         large: false,
+        last_backup: None,
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2484,6 +2493,18 @@ fn layout_walk(
 }
 
 // ---------------------------------------------------------------- pane drawing
+
+/// Backup cadence: small buffers are rewritten as soon as they
+/// change; large ones at most every [`LARGE_BACKUP_INTERVAL`] so
+/// typing in a 100 MB buffer does not rewrite it 4x per second.
+pub const LARGE_BACKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn backup_allowed(large: bool, since_last: Option<std::time::Duration>) -> bool {
+    match since_last {
+        None => true,
+        Some(d) => !large || d >= LARGE_BACKUP_INTERVAL,
+    }
+}
 
 /// Index a tab would be dropped on for pointer x, given the left
 /// edges and widths of the tabs (`None` if the slices differ).
@@ -4186,6 +4207,19 @@ mod tests {
         app.menu_key(KEY_Escape);
         assert_eq!(app.ui.open_menu, None);
         assert_eq!(app.ui.menu_sel, None);
+    }
+
+    #[test]
+    fn backup_throttling() {
+        use std::time::Duration;
+        assert!(backup_allowed(false, None));
+        assert!(backup_allowed(true, None));
+        // Small buffers: always.
+        assert!(backup_allowed(false, Some(Duration::from_millis(10))));
+        // Large buffers: at most every 5 s.
+        assert!(!backup_allowed(true, Some(Duration::from_millis(10))));
+        assert!(!backup_allowed(true, Some(Duration::from_secs(4))));
+        assert!(backup_allowed(true, Some(Duration::from_secs(5))));
     }
 
     #[test]
