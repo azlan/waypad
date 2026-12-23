@@ -956,16 +956,23 @@ impl App {
 
     /// Re-read a tab from disk and drop its now-obsolete backup.
     fn reload_tab(&mut self, pi: usize, ti: usize) {
+        // The document comes through the accessor; the tab's view
+        // state is touched separately.
+        let res = match self.tab_doc_mut(pi, ti) {
+            Some(doc) => Some(doc.reload()),
+            None => None,
+        };
         let mut backup = None;
         let mut err = None;
-        if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
-            match tab.doc.reload() {
-                Ok(()) => {
+        match res {
+            Some(Ok(())) => {
+                if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
                     backup = tab.backup.take();
                     tab.bookmarks.clear();
                 }
-                Err(e) => err = Some(e),
             }
+            Some(Err(e)) => err = Some(e),
+            None => {}
         }
         if let Some(b) = backup {
             let _ = self.store.remove_backup(&b);
