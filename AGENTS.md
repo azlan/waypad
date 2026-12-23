@@ -103,7 +103,13 @@ Model:
   window and discards its slot (or `session.json` for the primary,
   including an adopted slot - see `discard_window_state`), unless
   it is the only running window (`only_running_window`), when it
-  saves like Exit. Slot
+  saves like Exit. With siblings running and unsaved changes in
+  the window, Close Window first asks (Save & Close / Discard &
+  Close / Cancel): discarding is permanent because the discarded
+  state is not restored later. Save writes file-backed tabs and
+  walks untitled ones through Save-As pickers
+  (`pending_close_window_save` resumes the close on completion;
+  cancelling the picker aborts it). Slot
   windows never take the session flock, orphan
   recovery, or shared-backup cleanup (the primary's cleanup keeps
   slot-referenced backups and is skipped while any slot process is

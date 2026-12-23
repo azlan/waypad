@@ -275,6 +275,9 @@ pub struct App {
     /// saved state (session/slot + its backups) is discarded on
     /// shutdown so the next launch does not restore it.
     pub close_discards_state: bool,
+    /// A "Save & Close Window" is walking untitled dirty tabs
+    /// through Save-As pickers; each completion resumes the close.
+    pub pending_close_window_save: bool,
     /// Extra-window slot ids a launching primary must spawn as
     /// `--window <id>` child processes (drained by `main`).
     pub pending_window_spawns: Vec<String>,

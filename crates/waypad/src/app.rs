@@ -185,6 +185,11 @@ pub enum Dialog {
         count: usize,
         keep: Option<(usize, usize)>,
     },
+    /// Closing one of several windows would discard its unsaved
+    /// changes (they are not restored later): ask first.
+    ConfirmCloseWindow {
+        count: usize,
+    },
     /// Reload from disk would discard unsaved changes.
     ConfirmReload {
         pane: usize,
@@ -390,6 +395,8 @@ enum DialogAction {
     GoTo(String),
     SaveClose(usize, usize),
     DiscardClose(usize, usize),
+    SaveCloseWindow,
+    DiscardCloseWindow,
     DiscardBulk(Option<(usize, usize)>),
     Reload(usize, usize),
     ConvertEndings(usize, usize, LineEnding),
@@ -800,6 +807,7 @@ impl App {
             adopted_slot,
             quit_all: false,
             close_discards_state: false,
+            pending_close_window_save: false,
             pending_window_spawns,
             sb_drag: None,
             ctx_menu: None,
@@ -1297,6 +1305,11 @@ impl App {
         target: Option<(usize, usize)>,
         close_after: bool,
     ) {
+        // Choosing a file consumes the picker (the draw handler
+        // normally takes it first; direct calls clear it here).
+        if matches!(self.dialog, Some(Dialog::FilePicker { .. })) {
+            self.dialog = None;
+        }
         match mode {
             FileMode::Open => self.open_path(&path),
             FileMode::OpenFolder => {
@@ -1325,6 +1338,11 @@ impl App {
                     }
                 }
             }
+        }
+        // A Save-As picker from "Save & Close Window" completion:
+        // resume the close walk (next untitled tab, or close).
+        if self.pending_close_window_save && self.dialog.is_none() {
+            self.save_all_and_close_window();
         }
     }
 
@@ -1660,10 +1678,91 @@ impl App {
     /// saved state is discarded so the next launch does not restore
     /// it; if it is the only running window, closing it any way
     /// saves everything like Exit (see `only_running_window`).
+    /// With siblings running and unsaved changes present, closing
+    /// would silently discard them (discarded state is not
+    /// restored later), so ask first: save, discard, or cancel.
     pub fn request_close_window(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let dirty = self.dirty_doc_count();
+        if dirty > 0 && !self.only_running_window() {
+            self.dialog = Some(Dialog::ConfirmCloseWindow { count: dirty });
+            return;
+        }
+        self.discard_close_window();
+    }
+
+    /// Distinct documents with unsaved changes (mirrored tabs share
+    /// one). Read-only previews cannot be edited, never dirty.
+    fn dirty_doc_count(&self) -> usize {
+        let mut seen: HashSet<DocId> = HashSet::new();
+        let mut n = 0;
+        for pane in &self.panes {
+            for tab in &pane.tabs {
+                let doc = tab.doc(&self.docs);
+                if doc.dirty && !doc.readonly && seen.insert(tab.doc_id) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Close this window discarding its saved state (the
+    /// close-without-restore path in `shutdown`).
+    fn discard_close_window(&mut self) {
+        self.pending_close_window_save = false;
         self.close_discards_state = true;
         self.quitting = true;
         self.running = false;
+    }
+
+    /// "Save & Close Window": save every dirty file-backed tab;
+    /// untitled dirty tabs walk through Save-As pickers one by one
+    /// (`pending_close_window_save` resumes on each completion).
+    /// When nothing is dirty any more, close (discarding the now
+    /// clean saved state, so the window is not restored).
+    fn save_all_and_close_window(&mut self) {
+        if matches!(self.dialog, Some(Dialog::ConfirmCloseWindow { .. })) {
+            self.dialog = None;
+        }
+        let mut seen: HashSet<DocId> = HashSet::new();
+        let mut targets: Vec<(usize, usize)> = Vec::new();
+        for (pi, pane) in self.panes.iter().enumerate() {
+            for (ti, tab) in pane.tabs.iter().enumerate() {
+                let doc = tab.doc(&self.docs);
+                if doc.dirty && !doc.readonly && doc.path.is_some() && seen.insert(tab.doc_id) {
+                    targets.push((pi, ti));
+                }
+            }
+        }
+        for (p, t) in targets {
+            self.save_tab(p, t);
+        }
+        if self.dialog.is_some() {
+            // A save failed (error dialog): stay open; dismissing
+            // the error clears any pending close.
+            return;
+        }
+        let untitled = self.panes.iter().enumerate().find_map(|(pi, pane)| {
+            pane.tabs
+                .iter()
+                .enumerate()
+                .find(|(_, tab)| {
+                    let d = tab.doc(&self.docs);
+                    d.dirty && !d.readonly && d.path.is_none()
+                })
+                .map(|(ti, _)| (pi, ti))
+        });
+        if let Some((p, t)) = untitled {
+            self.pending_close_window_save = true;
+            self.save_tab(p, t); // opens the Save-As picker
+            return;
+        }
+        if self.dirty_doc_count() == 0 {
+            self.discard_close_window();
+        }
     }
 
     /// Is this the only waypad window currently running (no live
@@ -3648,6 +3747,7 @@ impl App {
             DialogAction::None => dialog_taken,
             DialogAction::Close => {
                 self.ui.focus = None;
+                self.pending_close_window_save = false;
                 None
             }
             DialogAction::GoTo(text) => {
@@ -3677,6 +3777,17 @@ impl App {
             DialogAction::DiscardBulk(keep) => {
                 self.ui.focus = None;
                 self.close_targets(keep);
+                None
+            }
+            DialogAction::SaveCloseWindow => {
+                self.ui.focus = None;
+                self.save_all_and_close_window();
+                // May have opened a Save-As picker or an error.
+                self.dialog.take()
+            }
+            DialogAction::DiscardCloseWindow => {
+                self.ui.focus = None;
+                self.discard_close_window();
                 None
             }
             DialogAction::Reload(p, t) => {
@@ -6098,6 +6209,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
         Dialog::Message { title, .. } => (170.0, title.clone()),
         Dialog::ConfirmClose { title, .. } => (160.0, format!("Save changes to \"{title}\"?")),
         Dialog::ConfirmDiscard { .. } => (160.0, "Discard unsaved changes?".into()),
+        Dialog::ConfirmCloseWindow { .. } => (180.0, "Unsaved changes".into()),
         Dialog::ConfirmReload { title, .. } => (160.0, format!("Reload \"{title}\"?")),
         Dialog::MixedEndings { .. } => (170.0, "Mixed line endings detected".into()),
         // Handled above; never reached.
@@ -6301,6 +6413,56 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
                 true,
             ) {
                 action = DialogAction::Reload(*pane, *tab);
+            }
+            if ui.button(
+                "dlg_cancel",
+                Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
+                "Cancel",
+                true,
+            ) {
+                close = true;
+            }
+        }
+        Dialog::ConfirmCloseWindow { count } => {
+            ui.text(
+                r.x + 20.0,
+                r.y + 18.0,
+                &format!("{count} tab(s) have unsaved changes."),
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text,
+            );
+            ui.text(
+                r.x + 20.0,
+                r.y + 40.0,
+                "Closing this window will discard them \u{2014}",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text_dim,
+            );
+            ui.text(
+                r.x + 20.0,
+                r.y + 60.0,
+                "they won't be restored on the next launch.",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text_dim,
+            );
+            if ui.button(
+                "dlg_save_close_window",
+                Rect::new(r.right() - 390.0, r.bottom() - 42.0, 140.0, 26.0),
+                "Save & Close",
+                true,
+            ) {
+                action = DialogAction::SaveCloseWindow;
+            }
+            if ui.button(
+                "dlg_discard_close_window",
+                Rect::new(r.right() - 240.0, r.bottom() - 42.0, 140.0, 26.0),
+                "Discard & Close",
+                true,
+            ) {
+                action = DialogAction::DiscardCloseWindow;
             }
             if ui.button(
                 "dlg_cancel",
@@ -9483,6 +9645,12 @@ mod tests {
         {
             let mut app = App::new_for_window(store.clone(), "win-test1", true, &[]);
             app.request_close_window();
+            // Dirty buffer + sibling running: closing asks first.
+            assert!(
+                matches!(app.dialog, Some(Dialog::ConfirmCloseWindow { count: 1 })),
+                "close with unsaved changes prompts"
+            );
+            app.discard_close_window();
             app.shutdown();
         }
         assert!(
@@ -9516,6 +9684,11 @@ mod tests {
         {
             let mut app = App::new(store.clone(), true, true, &[]);
             app.request_close_window();
+            assert!(
+                matches!(app.dialog, Some(Dialog::ConfirmCloseWindow { count: 1 })),
+                "close with unsaved changes prompts"
+            );
+            app.discard_close_window();
             app.shutdown();
         }
         assert!(store.load_session().is_none(), "session discarded");
@@ -9676,6 +9849,79 @@ mod tests {
         app2.request_close_window();
         assert!(!app2.quit_all, "close window must not exit all");
         assert!(!app2.running);
+    }
+
+    #[test]
+    fn close_window_with_sibling_prompts_and_save_closes() {
+        // File-backed dirty tab + sibling running: close asks
+        // first; Save writes the file and closes the window.
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-closewin-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        std::fs::write(&path, "orig\n").unwrap();
+        let store = temp_store("closewinprompt");
+        store
+            .write_window_pid("win-other", std::process::id())
+            .unwrap();
+        let mut app = App::new(store.clone(), true, true, &[]);
+        app.open_path(&path);
+        app.active_doc_mut().unwrap().insert("edited\n");
+        app.request_close_window();
+        assert!(
+            matches!(app.dialog, Some(Dialog::ConfirmCloseWindow { count: 1 })),
+            "prompt before discarding unsaved changes"
+        );
+        assert!(app.running, "window stays open until answered");
+        // Cancel keeps the window open.
+        app.dialog = None;
+        assert!(app.running);
+        app.request_close_window();
+        app.save_all_and_close_window();
+        assert!(!app.running, "Save & Close closes the window");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited\norig\n");
+        app.shutdown();
+        assert!(store.load_session().is_none(), "closed window not restored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_window_save_walks_untitled_through_save_as() {
+        // Untitled dirty tab: Save & Close opens Save-As first and
+        // resumes the close when the file is chosen.
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-closewin2-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = temp_store("closewinuntitled");
+        store
+            .write_window_pid("win-other", std::process::id())
+            .unwrap();
+        let mut app = App::new(store.clone(), true, true, &[]);
+        app.active_doc_mut().unwrap().insert("scratch text");
+        app.request_close_window();
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmCloseWindow { .. })
+        ));
+        app.save_all_and_close_window();
+        assert!(app.running, "still open: untitled tab needs a name");
+        assert!(
+            matches!(app.dialog, Some(Dialog::FilePicker { .. })),
+            "Save-As picker opened for the untitled tab"
+        );
+        let target = dir.join("saved.txt");
+        app.complete_file_choice(target.clone(), FileMode::SaveAs, Some((0, 0)), false);
+        assert!(!app.running, "close resumes after Save-As completes");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "scratch text");
+        app.shutdown();
+        assert!(store.load_session().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
