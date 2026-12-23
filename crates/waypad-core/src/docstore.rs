@@ -1,11 +1,9 @@
 //! Central document store: the ownership model for shared-document
 //! views (one buffer shown/edited from several panes).
 //!
-//! Tabs will hold a `DocId` instead of owning a `Document`; two views
-//! of the same document acquire the same id, and the document is
-//! dropped when the last view releases it. The model is implemented
-//! and tested here first so the UI migration can proceed incrementally
-//! with the suite green.
+//! Tabs hold a `DocId` instead of owning a `Document`; two views of
+//! the same document acquire the same id, and the document is dropped
+//! when the last view releases it.
 
 use std::path::Path;
 

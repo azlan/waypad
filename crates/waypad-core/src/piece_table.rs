@@ -3,8 +3,8 @@
 //! The original bytes are never copied or mutated (a memory-mapped
 //! large file plugs in as a [`ByteSource`]); edits append to a small
 //! in-memory buffer and are represented as pieces pointing into
-//! either buffer. This is the storage model that will let a
-//! multi-gigabyte document be edited without loading it into RAM.
+//! either buffer, so a multi-gigabyte document is edited without
+//! loading it into RAM.
 
 use std::sync::Arc;
 
@@ -120,10 +120,6 @@ impl PieceTable {
             Buf::Original => self.original.slice(p.start + s, p.start + e),
             Buf::Add => std::borrow::Cow::Borrowed(&self.add[p.start + s..p.start + e]),
         }
-    }
-
-    fn piece_bytes(&self, p: &Piece) -> std::borrow::Cow<'_, [u8]> {
-        self.piece_slice(p, 0, p.len)
     }
 
     pub fn bytes(&self) -> Vec<u8> {
@@ -361,7 +357,7 @@ impl PieceTable {
         }
         self.split_at(at);
         self.split_at(at + len);
-        let mut i = self.piece_at(at);
+        let i = self.piece_at(at);
         let mut rem = len;
         while rem > 0 && i < self.pieces.len() {
             let plen = self.pieces[i].len;
@@ -623,26 +619,27 @@ impl PieceLines {
         let mut blocks: Vec<(usize, usize)> = self.blocks[..=b].to_vec();
         let edit_end_new = at + inserted.len();
         let mut scanner = LineScanner::new(table, self.blocks[b].1);
-        let mut pos = self.blocks[b].1;
         let mut line = self.blocks[b].0;
         let mut since = 0usize;
-        let mut ci = 0usize;
         while let Some(nl) = scanner.next_newline() {
-            pos = nl + 1;
+            let pos = nl + 1;
             line += 1;
             since += 1;
-            if ci < cand.len() && pos == cand[ci].1 && pos >= edit_end_new {
-                debug_assert_eq!(line, cand[ci].0, "resync line mismatch");
-                blocks.extend_from_slice(&cand[ci..]);
-                ci = cand.len();
-                break;
+            // Resync on the first surviving old block start once the
+            // scan is past the edited region: the rest of the index is
+            // then adopted verbatim (shifted).
+            if let Some(&(cl, cb)) = cand.first() {
+                if pos == cb && pos >= edit_end_new {
+                    debug_assert_eq!(line, cl, "resync line mismatch");
+                    blocks.extend_from_slice(&cand);
+                    break;
+                }
             }
             if since >= BLOCK_LINES {
                 blocks.push((line, pos));
                 since = 0;
             }
         }
-        let _ = ci;
         self.blocks = blocks;
         self.lines = (self.lines as i64 + delta_lines) as usize;
         self.len = table.len();

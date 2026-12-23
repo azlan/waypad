@@ -175,8 +175,8 @@ status bar (Ln, Col | Sel | lines | encoding | line ending | "Modified")
 ```
 
 - Editor view draws: line-number gutter, current-line highlight,
-  selection, text (tabs expanded to a 4-col stop), blinking caret,
-  scrollbars optional. Scrolling is pixel-based, clamped. The caret
+  selection, text (tabs expanded to the configured `tab_width`
+  stops, default 4), blinking caret, scrollbars optional. Scrolling is pixel-based, clamped. The caret
   blinks only while the window is activated; a blink restores a
   snapshotted caret band in the spare SHM buffer and presents it
   with band-only damage (first blink after a full frame copies the

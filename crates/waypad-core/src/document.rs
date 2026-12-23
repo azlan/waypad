@@ -299,6 +299,10 @@ struct UndoStep {
     caret_before: Pos,
     anchor_before: Option<Pos>,
     caret_after: Pos,
+    /// Dirty flag on either side of the step, so undoing back to the
+    /// last saved state clears the "Modified" marker again.
+    dirty_before: bool,
+    dirty_after: bool,
     /// Secondary cursors before/after the edit: undo and redo restore
     /// the multi-cursor set instead of collapsing to one cursor.
     extras_before: Vec<crate::multicursor::Cursor>,
@@ -604,6 +608,9 @@ impl Document {
         };
         self.save_to(&path)?;
         self.dirty = false;
+        // A save is a boundary: later typing must not merge into a
+        // step from before it (undo would then cross the saved state).
+        self.mergeable = false;
         self.rebase_mapped();
         Ok(())
     }
@@ -1161,6 +1168,7 @@ impl Document {
         edits: Vec<Edit>,
     ) {
         let extras_before = std::mem::take(&mut self.undo_extras);
+        let dirty_before = self.dirty;
         self.dirty = true;
         self.revision += 1;
         self.goal_col = None;
@@ -1191,6 +1199,7 @@ impl Document {
                         }
                         step.caret_after = self.caret;
                         step.extras_after = self.extra_cursors.clone();
+                        step.dirty_after = self.dirty;
                         self.mergeable = true;
                         return;
                     }
@@ -1202,6 +1211,8 @@ impl Document {
             caret_before,
             anchor_before,
             caret_after: self.caret,
+            dirty_before,
+            dirty_after: self.dirty,
             extras_before,
             extras_after: self.extra_cursors.clone(),
         });
@@ -1253,7 +1264,7 @@ impl Document {
         self.extra_cursors = step.extras_before.clone();
         self.goal_col = None;
         self.mergeable = false;
-        self.dirty = true;
+        self.dirty = step.dirty_before;
         self.revision += 1;
         self.last_edit = None;
         self.redo.push(step);
@@ -1274,7 +1285,7 @@ impl Document {
         self.extra_cursors = step.extras_after.clone();
         self.goal_col = None;
         self.mergeable = false;
-        self.dirty = true;
+        self.dirty = step.dirty_after;
         self.revision += 1;
         self.last_edit = None;
         self.undo.push(step);
@@ -2155,6 +2166,30 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_back_to_the_saved_state_is_clean() {
+        let dir = std::env::temp_dir().join(format!("waypad-undodirty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.txt");
+        let mut d = doc("base");
+        d.path = Some(path);
+        d.save().unwrap();
+        d.insert("X");
+        assert!(d.dirty);
+        d.save().unwrap();
+        assert!(!d.dirty);
+        d.insert("Y");
+        assert!(d.dirty);
+        d.undo();
+        assert!(!d.dirty, "undo back to the saved text clears Modified");
+        d.redo();
+        assert!(d.dirty, "redo re-applies the change");
+        d.undo();
+        d.undo();
+        assert!(!d.dirty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

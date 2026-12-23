@@ -754,6 +754,24 @@ pub fn lex_line(lang: Lang, line: &str, st: &mut LexState) -> Vec<(usize, usize,
             }
         }
         let c = chars[i];
+        // Char literal / lifetime: a single quote that is not a
+        // configured string quote. `'a'`, `'\n'` and `'"'` are
+        // literals (so the `"` inside must not open a string); a Rust
+        // lifetime like `'a` is plain text.
+        if c == '\'' && !sp.quotes.contains(&'\'') {
+            let close = if chars.get(i + 1) == Some(&'\\') {
+                i + 3
+            } else {
+                i + 2
+            };
+            if chars.get(close) == Some(&'\'') {
+                out.push((i, close + 1, TokenKind::Str));
+                i = close + 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         // Strings (with Python triple-quote support).
         if sp.quotes.contains(&c) {
             if sp.triple_quotes && i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
@@ -1139,6 +1157,34 @@ mod tests {
         let out = lex_line(Lang::Rust, "def\";", &mut st);
         assert_eq!(out[0].2, TokenKind::Str);
         assert!(st.string.is_none());
+    }
+
+    #[test]
+    fn char_literals_do_not_open_strings() {
+        // The quote inside '"' is part of a char literal, not a string
+        // start, and a lifetime is not a quote at all.
+        let mut st = LexState::default();
+        let spans = lex_line(Lang::Rust, "let q = '\"'; let s = \"x\";", &mut st);
+        assert!(st.string.is_none(), "string state left open: {spans:?}");
+        assert!(
+            spans
+                .iter()
+                .any(|(s, e, k)| *k == TokenKind::Str && *s == 8 && *e == 11),
+            "char literal span: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(s, _, k)| *k == TokenKind::Str && *s == 21),
+            "the real string still lexes: {spans:?}"
+        );
+        let spans = lex_line(Lang::Rust, "fn f<'a>(x: &'a str) {}", &mut st);
+        assert!(st.string.is_none(), "lifetime opened a string: {spans:?}");
+        // An escaped char literal.
+        let spans = lex_line(Lang::Rust, "let n = '\\n';", &mut st);
+        assert!(spans
+            .iter()
+            .any(|(_, _, k)| *k == TokenKind::Str));
     }
 
     #[test]

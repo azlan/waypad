@@ -1,8 +1,9 @@
 //! Application model and drawing for waypad.
 //!
 //! Runtime model: a list of [`Pane`]s laid out by a
-//! [`LayoutNode`] tree. Each pane owns its tabs; each tab owns a
-//! [`Document`] plus view state (scroll). The session snapshot in
+//! [`LayoutNode`] tree. Each pane owns its tabs; each tab holds a
+//! `DocId` into the shared [`DocumentStore`] (two views can show one
+//! document) plus view state (scroll). The session snapshot in
 //! `waypad-core` mirrors this 1:1 for persistence.
 
 use std::collections::{HashMap, HashSet};
@@ -634,7 +635,8 @@ impl App {
     /// extra window process in a multi-window launch. It shares the
     /// base store (and backup dir) with the primary window but
     /// persists only its own slot file, and never takes the session
-    /// flock, orphan recovery, or the compositor session id.
+    /// flock or runs orphan recovery. Its compositor session id comes
+    /// from (and is saved back to) its own slot.
     pub fn new_for_window(store: Store, window_id: &str, persist: bool, files: &[PathBuf]) -> Self {
         let state = store
             .load_window_state(window_id)
@@ -785,7 +787,6 @@ impl App {
             buf_valid: [false, false],
             caret_snap: None,
             repeat: None,
-            file_counter: 0,
             normal_size,
             shift_down: false,
             ctrl_down: false,
@@ -989,11 +990,8 @@ impl App {
         };
         let _ = pane;
         self.untitled_counter += 1;
-        let n = self.untitled_counter;
-        self.file_counter += 1;
         let id = fresh_id();
         // Sublime names new buffers just "untitled" (no counter).
-        let _ = n;
         let title = "untitled".to_string();
         let doc = Document::new_untitled(id, title);
         let rev = doc.revision;

@@ -13,7 +13,6 @@ mod ui;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -241,7 +240,6 @@ pub struct App {
     /// instead of redrawing the window.
     caret_snap: Option<(crate::ui::Rect, Vec<u8>)>,
     pub repeat: Option<KeyRepeat>,
-    pub file_counter: usize,
     // editor/app state shared with app.rs
     pub normal_size: (u32, u32),
     pub shift_down: bool,

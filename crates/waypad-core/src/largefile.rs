@@ -157,7 +157,7 @@ impl TranscodeDecoder {
                 return; // CRLF: the CR already emitted the LF
             }
         }
-        let mut emit_char = |c: char, emit: &mut dyn FnMut(&[u8])| {
+        let emit_char = |c: char, emit: &mut dyn FnMut(&[u8])| {
             let mut tmp = [0u8; 4];
             emit(c.encode_utf8(&mut tmp).as_bytes());
         };

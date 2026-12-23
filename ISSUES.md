@@ -43,12 +43,12 @@ are fixed; each fix keeps the suite green.
   silently restores as clean from disk. Fix: when the session says
   dirty but the backup could not be used, keep the tab dirty (and
   report it) instead of pretending it is clean.
-- [ ] **M3. Journal backup cap is a silent hole** -
+- [x] **M3. Journal backup cap is a silent hole** -
   `app.rs:4355-4376`: a mapped document with >256 MiB of edits and
   >512 MiB total gets no backup at all, while AGENTS.md/README
   promise journal backups unconditionally. Fix: document the cap and
   surface it (status), or keep journaling past the cap.
-- [ ] **M4. Crashed second instance loses state** - `persist.rs:182-213`
+- [x] **M4. Crashed second instance loses state** - `persist.rs:182-213`
   (`recover_dead_instances`): its `session.json` is never read,
   journal backups are skipped, and the namespace is deleted even
   when reads failed. Fix: restore the instance session over its
@@ -99,10 +99,10 @@ are fixed; each fix keeps the suite green.
 - [x] **M16. Gutter is overpainted when horizontally scrolled** -
   `editor.rs:893`: the text clip starts at `rect.x`, so with
   `scroll_x > 0` text and caret paint over the line numbers.
-- [ ] **M17. Blocking clipboard read in the event loop** -
+- [x] **M17 (bounded). Blocking clipboard read in the event loop** -
   `main.rs:861-912`: up to ~4 s of poll loops while a slow clipboard
   owner writes; only one `conn.flush()` before polling.
-- [ ] **M18. Predictable temp image path** - `main.rs:759-769`:
+- [x] **M18. Predictable temp image path** - `main.rs:759-769`:
   `$TMPDIR/waypad-<pid>.img` opened with truncate; a pre-created
   symlink makes the editor truncate an arbitrary user-writable file.
 - [x] **M19. Restored tab whose file no longer opens** becomes an
@@ -115,29 +115,31 @@ are fixed; each fix keeps the suite green.
 
 ## Low
 
-- [ ] Editor/lexer: quote auto-pairing after word chars (`don't` ->
-  `don''`); Shift+Tab jumps the caret to column 0; wrapped view draws
-  an inert horizontal scrollbar and does not clamp `scroll_x`;
-  `visual_move` loses the goal column across short wrapped rows; char
-  literals are not lexed in Rust/C/C++/Java (`syntax.rs:614-616`), so
-  `'"'` swallows the rest of the file; unterminated quotes carry across
-  lines forever (YAML `don't`, Python `'`); HTML sets `st.string` but
-  never consumes it; overlapping token spans in `lex_html`; per-char
-  heap allocation in `starts_with`/`find_seq`; undo wipes all lexer
-  checkpoints and re-lexes from line 0 (`syntax.rs:227`);
-  `last_edit` only tracks the latest step so an earlier lower-line
-  edit can leave stale checkpoints; undo re-wraps the whole file.
-- [ ] Model/persistence: undo/redo always set `dirty`, even back at
-  the saved state; `process_alive` can be fooled by PID reuse;
-  `atomic_write_with` temp names collide for the same path from one
-  process.
-- [ ] Dead code / doc drift: `display_width`, `ViewSource`,
-  `file_counter` (incremented, never read), `untitled_counter` no
-  longer used for titles despite its doc, unused `ui.rs` widgets
-  (`combo_overlay` is never called, so combo dropdowns cannot draw);
-  "order-statistic treap" comments in `buffer.rs` describe the old
-  structure; `docstore.rs`/`piece_table.rs` module docs are still
-  future tense; `app.rs`'s "each tab owns a Document" and
-  `new_for_window`'s "never takes the compositor session id"
-  contradict the current design; AGENTS.md still says tabs expand to
-  a 4-col stop while `tab_width` is configurable.
+- [x] Auto-pairing after a word is literal (`don't` no longer becomes
+  `don''`) and a quote whose closer is next steps over it.
+- [x] Char literals are lexed in Rust/C/C++/Java, so `'"'` no longer
+  swallows the rest of the file; lifetimes stay plain.
+- [x] Undo/redo restore the dirty flag on either side of a step (a save
+  is an undo boundary): undoing back to the saved text is clean again.
+- [x] Dead code / doc drift removed: `display_width`, `ViewSource`,
+  `file_counter`, the "order-statistic treap" comments in `buffer.rs`,
+  the future-tense `docstore.rs`/`piece_table.rs` docs, `app.rs`'s
+  "each tab owns a Document", `new_for_window`'s session-id claim, and
+  AGENTS.md's 4-col tab claim.
+- [ ] Editor/lexer, remaining: wrapped view draws an inert horizontal
+  scrollbar and does not clamp `scroll_x`; `visual_move` loses the goal
+  column across short wrapped rows; `whitespace_marks` misses a tab
+  overlapping the row start; wrapped text runs under the scrollbar;
+  `ensure_visible` reveals only the primary caret horizontally;
+  `draw_mapped` paints raw `\r`/control bytes; HTML sets `st.string`
+  but never consumes it; overlapping token spans in `lex_html`;
+  per-char heap allocation in `starts_with`/`find_seq`; undo wipes all
+  lexer checkpoints and re-wraps the whole file; `last_edit` only
+  tracks the latest step so an earlier lower-line edit can leave stale
+  checkpoints.
+- [ ] Model/persistence, remaining: `process_alive` can be fooled by
+  PID reuse; `atomic_write_with` temp names collide for the same path
+  from one process.
+- [ ] `untitled_counter` is still persisted though titles are always
+  "untitled"; several vendored `ui.rs` widgets are unused
+  (`combo_overlay` is never called, so combo dropdowns cannot draw).

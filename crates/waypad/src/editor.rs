@@ -111,11 +111,6 @@ pub fn display_col(line: &str, col: usize, tab_width: usize) -> usize {
     display
 }
 
-/// Display width of a whole line (tabs expanded).
-pub fn display_width(line: &str, tab_width: usize) -> usize {
-    display_col(&line, char_len(&line), tab_width)
-}
-
 /// Indent depth of a line in tab stops (leading spaces/tabs only).
 pub fn indent_levels(line: &str, tab_width: usize) -> usize {
     let tw = tab_width.max(1);
@@ -1149,31 +1144,6 @@ pub fn draw(
     }
 }
 
-/// What a view renders from: an editable document or a mapped
-/// large file (read-only). The renderer below is the first consumer;
-/// the editable path still uses `Document` directly.
-pub enum ViewSource<'a> {
-    Document(&'a Document),
-    Mapped(&'a waypad_core::LineView),
-}
-
-impl ViewSource<'_> {
-    pub fn line_count(&self) -> usize {
-        match self {
-            ViewSource::Document(d) => d.len_lines(),
-            ViewSource::Mapped(v) => v.line_count(),
-        }
-    }
-
-    /// Line text (lossy for mapped raw bytes).
-    pub fn line(&self, i: usize) -> String {
-        match self {
-            ViewSource::Document(d) => d.buffer.line(i).to_string(),
-            ViewSource::Mapped(v) => String::from_utf8_lossy(v.file.line(i)).into_owned(),
-        }
-    }
-}
-
 /// Read-only rendering of a mapped file window: gutter, text and
 /// scrollbar, decoding only the visible lines.
 pub fn draw_mapped(
@@ -1275,6 +1245,12 @@ pub fn select_between_brackets(doc: &mut Document) -> bool {
 /// its closer with the caret between; typing a closer that is already
 /// next to the caret just steps over it. Returns true when handled.
 fn auto_pair(doc: &mut Document, c: char) -> bool {
+    // A closer already next to the caret is the one we inserted:
+    // step over it instead of inserting another.
+    if matches!(c, ')' | ']' | '}' | '"' | '\'') && doc.buffer.char_at(doc.caret) == Some(c) {
+        doc.move_caret(Movement::Right, false, 20);
+        return true;
+    }
     let closer = match c {
         '(' => Some(')'),
         '[' => Some(']'),
@@ -1284,6 +1260,17 @@ fn auto_pair(doc: &mut Document, c: char) -> bool {
         _ => None,
     };
     if let Some(close) = closer {
+        // A quote right after a word is literal text (the apostrophe
+        // in "don't"), not the start of a pair: closing it would give
+        // "don''t".
+        let after_word = (doc.caret.col > 0 || doc.caret.line > 0)
+            && doc
+                .buffer
+                .char_at(doc.buffer.prev_pos(doc.caret))
+                .is_some_and(|p| p.is_alphanumeric());
+        if (c == '\'' || c == '"') && after_word {
+            return false;
+        }
         if let Some((lo, hi)) = doc.selection_range() {
             let sel = doc.buffer.slice(lo, hi);
             doc.replace_range(lo, hi, &format!("{c}{sel}{close}"));
@@ -1293,10 +1280,6 @@ fn auto_pair(doc: &mut Document, c: char) -> bool {
             doc.insert(&format!("{c}{close}"));
             doc.move_caret(Movement::Left, false, 20);
         }
-        return true;
-    }
-    if matches!(c, ')' | ']' | '}' | '"' | '\'') && doc.buffer.char_at(doc.caret) == Some(c) {
-        doc.move_caret(Movement::Right, false, 20);
         return true;
     }
     false
@@ -1837,10 +1820,9 @@ mod tests {
         let text: String = (0..500).map(|i| format!("mapped line {i}\n")).collect();
         std::fs::write(&path, text).unwrap();
         let view = waypad_core::LineView::open(&path, 30).unwrap();
-        // ViewSource sees the whole file, not just the window.
-        let src = ViewSource::Mapped(&view);
-        assert_eq!(src.line_count(), 501);
-        assert_eq!(src.line(7), "mapped line 7");
+        // The view sees the whole file, not just the window.
+        assert_eq!(view.line_count(), 501);
+        assert_eq!(String::from_utf8_lossy(view.file.line(7)), "mapped line 7");
         let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 500, 300).unwrap();
         {
             let ctx = cairo::Context::new(&surf).unwrap();
@@ -1990,6 +1972,20 @@ mod tests {
         let mut d = Document::from_text("t", "", None);
         handle_key(&mut d, 0, false, false, false, ")", 4);
         assert_eq!(d.text(), ")");
+        // A quote after a word is literal: "don't" must not become
+        // "don''t".
+        let mut d = Document::from_text("t", "don", None);
+        d.set_caret(Pos::new(0, 3), false);
+        handle_key(&mut d, 0, false, false, false, "'", 4);
+        assert_eq!(d.text(), "don'");
+        handle_key(&mut d, 0, false, false, false, "t", 4);
+        assert_eq!(d.text(), "don't");
+        // Typing a quote whose closer is already next steps over it.
+        let mut d = Document::from_text("t", "''", None);
+        d.set_caret(Pos::new(0, 1), false);
+        handle_key(&mut d, 0, false, false, false, "'", 4);
+        assert_eq!(d.text(), "''");
+        assert_eq!(d.caret, Pos::new(0, 2));
     }
 
     #[test]

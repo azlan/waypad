@@ -339,7 +339,7 @@ fn counts_from_table(table: &PieceTable) -> Vec<u32> {
 pub struct TextBuffer {
     table: PieceTable,
     lines: PieceLines,
-    /// Char count per line (`+1`) in an order-statistic treap,
+    /// Char count per line (`+1`), block-indexed with Fenwick trees,
     /// maintained incrementally so line_len/offset/pos_at never
     /// materialize text and line insert/remove stay O(log n).
     counts: LineCounts,
@@ -452,8 +452,9 @@ impl TextBuffer {
     }
 
     pub fn line_count(&self) -> usize {
-        // The treap and the byte line index are updated together; the
-        // treap is the authority for the count used by positions.
+        // The count index and the byte line index are updated
+        // together; the count index is the authority for the count
+        // used by positions.
         self.counts.len()
     }
 
@@ -1028,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn line_counts_treap_matches_vec_model() {
+    fn line_counts_index_matches_vec_model() {
         let mut t = LineCounts::new();
         let mut model: Vec<u32> = Vec::new();
         let mut seed: u64 = 99;
