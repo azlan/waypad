@@ -4830,25 +4830,33 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     if doc.dirty {
         parts.push("Modified".to_string());
     }
-    let text = parts.join("  |  ");
-    ui.text(
-        10.0,
-        ui.line_top(r, 12.0),
-        &text,
-        FontKind::Sans,
-        12.0,
-        ui.st.palette.text_dim,
-    );
+    let mut text = parts.join("  |  ");
+    let y = ui.line_top(r, 12.0);
+    // The brand is right-aligned, so at narrow widths it would draw
+    // over the status parts. Info wins: drop the brand first, and
+    // ellipsize the parts only when even that does not fit.
     let brand = "Waypad";
     let bw = ui.measure(brand, FontKind::Sans, 12.0);
-    ui.text(
-        r.right() - bw - 10.0,
-        ui.line_top(r, 12.0),
-        brand,
-        FontKind::Sans,
-        12.0,
-        ui.st.palette.text_dim,
-    );
+    let tw = ui.measure(&text, FontKind::Sans, 12.0);
+    let show_brand = 10.0 + tw + bw + 16.0 <= r.w;
+    if !show_brand && 10.0 + tw > r.w - 6.0 {
+        let avail = (r.w - 16.0).max(20.0);
+        while text.len() > 1 && ui.measure(&text, FontKind::Sans, 12.0) > avail {
+            text.pop();
+        }
+        text.push('…');
+    }
+    ui.text(10.0, y, &text, FontKind::Sans, 12.0, ui.st.palette.text_dim);
+    if show_brand {
+        ui.text(
+            r.right() - bw - 10.0,
+            y,
+            brand,
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+    }
 }
 
 // ---------------------------------------------------------------- menus
@@ -7095,6 +7103,173 @@ mod tests {
         app.close_tab_now(0, 0);
         assert_eq!(app.docs.refs(id), 1, "slot reused by the fresh tab");
         assert_eq!(app.active_doc().unwrap().text(), "");
+    }
+
+    /// Seeded random-input fuzz with a visual check after every step:
+    /// the frame must actually paint (many distinct colors, not a blank
+    /// or single-color surface). Every 10th frame is saved to
+    /// /tmp/waypad-visual/ for eyeballing. Any panic fails the test.
+    #[test]
+    fn randomized_visual_fuzz() {
+        use waypad_core::Movement;
+        use xkbcommon::xkb::keysyms::{
+            KEY_BackSpace, KEY_Delete, KEY_Down, KEY_Escape, KEY_Left, KEY_Return, KEY_Right,
+            KEY_Up,
+        };
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let outdir = std::env::temp_dir().join("waypad-visual");
+        let _ = std::fs::remove_dir_all(&outdir);
+        std::fs::create_dir_all(&outdir).unwrap();
+        let sizes: [(f64, f64); 5] = [
+            (900.0, 650.0),
+            (800.0, 600.0),
+            (320.0, 200.0),
+            (60.0, 40.0),
+            (480.0, 300.0),
+        ];
+        let moves = [
+            Movement::Left,
+            Movement::Right,
+            Movement::Up,
+            Movement::Down,
+            Movement::WordLeft,
+            Movement::WordRight,
+            Movement::Home,
+            Movement::End,
+        ];
+        let mut min_colors = usize::MAX;
+        for seed in 1..=2u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(7));
+            let store = temp_store(&format!("vfuzz{seed}"));
+            let mut app = App::new(store, false, true, &[]);
+            app.active_doc_mut()
+                .unwrap()
+                .insert("alpha beta\ngamma delta\nepsilon zeta");
+            let (mut w, mut h) = sizes[rng.below(sizes.len() as u64) as usize];
+            let mut saved_narrow = false;
+            for step in 0..30 {
+                match rng.below(9) {
+                    0 => app
+                        .active_doc_mut()
+                        .unwrap()
+                        .insert(["x", "\n", "word "][rng.below(3) as usize]),
+                    1 => {
+                        app.active_doc_mut().unwrap().move_caret(
+                            moves[rng.below(moves.len() as u64) as usize],
+                            rng.below(2) == 0,
+                            3,
+                        );
+                    }
+                    2 => {
+                        let (x, y) = (
+                            rng.below(w.max(1.0) as u64) as f64,
+                            rng.below(h.max(1.0) as u64) as f64,
+                        );
+                        app.left_down = true;
+                        app.on_pointer_press(x, y, rng.below(4) == 0);
+                        app.ui.on_press(x, y);
+                    }
+                    3 => {
+                        let (x, y) = (
+                            rng.below(w.max(1.0) as u64) as f64,
+                            rng.below(h.max(1.0) as u64) as f64,
+                        );
+                        app.ui.on_release(x, y);
+                        app.left_down = false;
+                    }
+                    4 => {
+                        use crate::ui::KeyEv;
+                        let (sym, utf8) = match rng.below(6) {
+                            0 => (0x61, "a"),
+                            1 => (KEY_BackSpace, ""),
+                            2 => (KEY_Delete, ""),
+                            3 => (KEY_Return, ""),
+                            4 => (KEY_Escape, ""),
+                            _ => (KEY_Down, ""),
+                        };
+                        app.ui.push_key(KeyEv {
+                            sym,
+                            ctrl: false,
+                            shift: false,
+                            utf8: utf8.to_string(),
+                        });
+                    }
+                    5 => {
+                        let a = match rng.below(8) {
+                            0 => Action::NextOccurrence,
+                            1 => Action::Undo,
+                            2 => Action::Redo,
+                            3 => Action::SplitRow,
+                            4 => Action::ClosePane,
+                            5 => Action::Find,
+                            6 => Action::ToggleTheme,
+                            _ => Action::About,
+                        };
+                        app.exec_action(a);
+                    }
+                    6 => {
+                        let s = sizes[rng.below(sizes.len() as u64) as usize];
+                        w = s.0;
+                        h = s.1;
+                    }
+                    7 => {
+                        app.find.open = rng.below(2) == 0;
+                        app.find.query =
+                            ["a", "zzz", "line", ""][rng.below(4) as usize].to_string();
+                    }
+                    _ => {
+                        let (x, y) = (
+                            rng.below(w.max(1.0) as u64) as f64,
+                            rng.below(h.max(1.0) as u64) as f64,
+                        );
+                        app.ui.on_move(x, y);
+                        app.ui.on_wheel(rng.below(3) as i64 - 1);
+                    }
+                }
+                // A surface exactly the frame size: no stale pixels
+                // from earlier frames leak into the analysis/saves.
+                let mut surf =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+                {
+                    let ctx = cairo::Context::new(&surf).unwrap();
+                    app.draw_frame(&ctx, w, h);
+                }
+                surf.flush();
+                let distinct = {
+                    let data = surf.data().unwrap();
+                    data.chunks_exact(4)
+                        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                };
+                min_colors = min_colors.min(distinct);
+                assert!(
+                    distinct >= 8,
+                    "seed {seed} step {step}: frame looks blank ({distinct} distinct colors)"
+                );
+                if step % 10 == 0 || (w < 400.0 && !saved_narrow) {
+                    saved_narrow = saved_narrow || w < 400.0;
+                    let name = outdir.join(format!("s{seed}-{step:02}.png"));
+                    let mut f = std::fs::File::create(&name).unwrap();
+                    surf.write_to_png(&mut f).unwrap();
+                }
+            }
+        }
+        eprintln!("visual fuzz: min distinct colors per frame = {min_colors}");
     }
 
     #[test]
