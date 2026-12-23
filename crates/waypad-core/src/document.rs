@@ -335,6 +335,10 @@ pub struct Document {
     pub revision: u64,
     /// Edits are blocked (large-file preview).
     pub readonly: bool,
+    /// Buffer content lives in a memory-mapped source (the file
+    /// itself): saves to the same path must go via temp+rename,
+    /// never truncate under the live mapping.
+    pub mapped: bool,
     /// Set when the file on disk had mixed line endings at load.
     pub mixed_endings: Option<LineEndingInfo>,
     /// Preferred column kept by vertical movement.
@@ -369,6 +373,7 @@ impl Document {
             untitled_title: title.into(),
             revision: 0,
             readonly: false,
+            mapped: false,
             mixed_endings: None,
             goal_col: None,
             undo: Vec::new(),
@@ -439,6 +444,51 @@ impl Document {
         Ok(doc)
     }
 
+    /// Open a (possibly multi-gigabyte) file through a memory
+    /// mapped source: bytes are never copied into RAM and edits
+    /// append to the piece table, so huge files are editable with
+    /// index+counts memory only. Restricted to plain UTF-8 with
+    /// LF endings (detected on a bounded prefix): anything else
+    /// (UTF-16/Latin-1/BOM/CRLF) errors so callers can fall back
+    /// to `open`/`open_preview` — the buffer model is LF-based,
+    /// and a mapped source cannot be normalized in place.
+    pub fn open_mapped(id: impl Into<String>, path: &Path) -> io::Result<Self> {
+        let map = crate::largefile::MappedFile::open(path)?;
+        let prefix_len = map.len().min(64 * 1024);
+        let prefix = &map[..prefix_len];
+        // Trim a possibly cut UTF-8 sequence at the prefix end so
+        // detection sees valid text.
+        let valid_len = match std::str::from_utf8(prefix) {
+            Ok(_) => prefix_len,
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => prefix_len,
+        };
+        let (encoding, bom) = Encoding::detect(&prefix[..valid_len]);
+        if encoding != Encoding::Utf8 || bom {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapped open supports plain UTF-8 only",
+            ));
+        }
+        if prefix.contains(&b'\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapped open supports LF line endings only",
+            ));
+        }
+        let text_prefix = String::from_utf8_lossy(&prefix[..valid_len]).into_owned();
+        let info = LineEndingInfo::analyze(&text_prefix);
+        let mut doc = Self::new_untitled(id, "new");
+        doc.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
+        doc.path = Some(path.to_path_buf());
+        doc.line_ending = LineEnding::Lf;
+        doc.encoding = Encoding::Utf8;
+        doc.bom = false;
+        doc.mapped = true;
+        doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
+        Ok(doc)
+    }
+
     pub fn title(&self) -> String {
         match &self.path {
             Some(p) => p
@@ -485,11 +535,22 @@ impl Document {
     /// without changing this document's path or dirty flag - "Save a
     /// Copy".
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        match self.encoding {
+        // A mapped document streams from its own file: truncating
+        // that file first would fault the still-live mapping
+        // (SIGBUS). Write a sibling temp file and rename instead.
+        let via_temp = self.mapped && self.same_file(path);
+        let target: PathBuf = if via_temp {
+            let mut t = path.as_os_str().to_os_string();
+            t.push(".waypad-tmp");
+            PathBuf::from(t)
+        } else {
+            path.to_path_buf()
+        };
+        let result = match self.encoding {
             Encoding::Utf8 => {
                 // Stream piece by piece: a multi-GB document is never
                 // materialized for a plain save.
-                let file = std::fs::File::create(path)?;
+                let file = std::fs::File::create(&target)?;
                 let mut w = std::io::BufWriter::new(file);
                 use std::io::Write as _;
                 if self.bom {
@@ -501,17 +562,28 @@ impl Document {
                     LineEnding::Cr => b"\r",
                 };
                 self.buffer.write_with_newline(&mut w, nl)?;
-                w.flush()?;
+                w.flush()
             }
             _ => {
                 // Rare encodings (UTF-16/Latin-1): one materialization.
                 let bytes = self
                     .encoding
                     .encode(&self.text_with_line_ending(), self.bom);
-                std::fs::write(path, bytes)?;
+                std::fs::write(&target, bytes)
             }
+        };
+        if result.is_ok() && via_temp {
+            std::fs::rename(&target, path)?;
         }
-        Ok(())
+        result
+    }
+
+    /// Whether `path` resolves to the same file as this document's.
+    fn same_file(&self, path: &Path) -> bool {
+        let (Some(cur), Ok(target)) = (self.path.as_ref(), path.canonicalize()) else {
+            return false;
+        };
+        cur.canonicalize().map(|c| c == target).unwrap_or(false)
     }
 
     /// Stream the buffer text (LF-normalized UTF-8) to a writer -
@@ -1711,6 +1783,103 @@ mod tests {
         doc.set_caret(Pos::new(1, 0), false);
         assert_eq!(doc.caret, Pos::new(1, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_mapped_edits_and_saves_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("waypad-mapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut doc = Document::open_mapped("m", &path).unwrap();
+        assert!(!doc.readonly);
+        assert_eq!(doc.text(), "one\ntwo\nthree\n");
+        doc.set_caret(Pos::new(1, 1), false);
+        doc.insert("X");
+        assert_eq!(doc.text(), "one\ntXwo\nthree\n");
+        // The mapped original is untouched until save.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+        doc.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\ntXwo\nthree\n"
+        );
+        assert!(!doc.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_mapped_rejects_non_plain_utf8() {
+        let dir = std::env::temp_dir().join(format!("waypad-mapped-rej-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crlf = dir.join("crlf.txt");
+        std::fs::write(&crlf, b"one\r\ntwo\r\n").unwrap();
+        assert!(
+            Document::open_mapped("m", &crlf).is_err(),
+            "CRLF falls back"
+        );
+        let bom = dir.join("bom.txt");
+        std::fs::write(&bom, b"\xEF\xBB\xBFhello\n").unwrap();
+        assert!(
+            Document::open_mapped("m", &bom).is_err(),
+            "UTF-8 BOM falls back"
+        );
+        let u16 = dir.join("u16.txt");
+        std::fs::write(&u16, b"\xFF\xFEh\x00i\x00\n\x00").unwrap();
+        assert!(
+            Document::open_mapped("m", &u16).is_err(),
+            "UTF-16 falls back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Multi-GB editable mapped open on tmpfs (reuses the 1 GiB
+    /// file from the largefile perf test, generating it if absent).
+    #[test]
+    #[ignore]
+    fn open_mapped_big_file_on_tmpfs() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("waypad-big1g.txt");
+        let want = 1u64 << 30;
+        let have = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if have < want {
+            let mut f = std::fs::File::create(&path).unwrap();
+            let mut w = std::io::BufWriter::new(&mut f);
+            let mut n = 0u64;
+            let mut i = 0u64;
+            while n < want {
+                let line = format!("line {i} {}\n", "x".repeat(60));
+                w.write_all(line.as_bytes()).unwrap();
+                n += line.len() as u64;
+                i += 1;
+            }
+            w.flush().unwrap();
+        }
+        let t = std::time::Instant::now();
+        let mut doc = Document::open_mapped("big", &path).unwrap();
+        let open_dt = t.elapsed();
+        let lines = doc.len_lines();
+        assert!(lines > 14_000_000, "lines {lines}");
+        assert_eq!(
+            doc.buffer.line(5_000_000),
+            "line 5000000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        );
+        doc.set_caret(Pos::new(5_000_000, 2), false);
+        doc.insert("MARK");
+        assert!(doc.buffer.line(5_000_000).contains("liMARKne 5000000"));
+        let out = std::env::temp_dir().join("waypad-big1g-out.txt");
+        let t = std::time::Instant::now();
+        doc.save_to(&out).unwrap();
+        let save_dt = t.elapsed();
+        let doc2 = Document::open_mapped("big2", &out).unwrap();
+        assert_eq!(doc2.len_lines(), lines);
+        assert!(doc2.buffer.line(5_000_000).contains("liMARKne 5000000"));
+        assert_eq!(
+            doc2.buffer.line(0),
+            "line 0 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        );
+        eprintln!("open_mapped 1 GiB: open {open_dt:?}, stream-save {save_dt:?}, {lines} lines");
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

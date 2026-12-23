@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::piece_table::{PieceLines, PieceTable};
+use crate::piece_table::{ByteSource, PieceLines, PieceTable};
 
 /// A position in the buffer: 0-based line and 0-based char column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -282,6 +282,50 @@ impl LineCounts {
     }
 }
 
+/// Number of UTF-8 leading bytes in `bytes` (chars, for valid
+/// UTF-8): every byte that is not a continuation (`10xxxxxx`).
+/// SWAR: per byte, `masked` holds the top two bits; a continuation
+/// byte is where `masked ^ 0x80..` has a zero byte.
+fn count_leading(bytes: &[u8]) -> u32 {
+    let mut cont = 0usize;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        let y = (w & 0xC0C0_C0C0_C0C0_C0C0) ^ 0x8080_8080_8080_8080;
+        let eq = y.wrapping_sub(0x0101_0101_0101_0101) & !y & 0x8080_8080_8080_8080;
+        cont += eq.count_ones() as usize;
+    }
+    cont += chunks
+        .remainder()
+        .iter()
+        .filter(|b| **b & 0xC0 == 0x80)
+        .count();
+    (bytes.len() - cont) as u32
+}
+
+/// Per-line char counts (`+1` each) over a whole table, in one
+/// sequential windowed pass.
+fn counts_from_table(table: &PieceTable) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur: u32 = 0;
+    let mut pos = 0usize;
+    while pos < table.len() {
+        let end = (pos + 65_536).min(table.len());
+        let win = table.range_bytes(pos, end);
+        let mut start = 0usize;
+        while let Some(nl) = crate::largefile::next_newline(&win, start) {
+            cur += count_leading(&win[start..nl]);
+            out.push(cur + 1);
+            cur = 0;
+            start = nl + 1;
+        }
+        cur += count_leading(&win[start..]);
+        pos = end;
+    }
+    out.push(cur + 1);
+    out
+}
+
 pub struct TextBuffer {
     table: PieceTable,
     lines: PieceLines,
@@ -315,6 +359,30 @@ impl TextBuffer {
             lines,
             counts,
         }
+    }
+
+    /// Buffer over an existing byte source without copying it
+    /// (a memory-mapped file): the piece table keeps the source
+    /// immutable and applies edits in its add buffer, so a
+    /// multi-gigabyte file costs index + counts, not RAM. Char
+    /// counts use leading-byte counting, which matches valid
+    /// UTF-8 exactly; for invalid bytes it is an approximation
+    /// (the buffer is lossy there anyway).
+    pub fn from_source(source: Arc<dyn ByteSource>) -> Self {
+        let table = PieceTable::new(source);
+        let lines = table.lines();
+        let counts = LineCounts::from_values(counts_from_table(&table).into_iter());
+        debug_assert_eq!(counts.len(), lines.line_count());
+        Self {
+            table,
+            lines,
+            counts,
+        }
+    }
+
+    /// Current byte length of the buffer content.
+    pub fn byte_len(&self) -> usize {
+        self.table.len()
     }
 
     /// Char count of a line range excluding its trailing newline.
@@ -809,6 +877,52 @@ mod tests {
                 assert_eq!(b.offset(b.pos_at(off)), off, "offset {off}");
             }
         }
+    }
+
+    #[test]
+    fn count_leading_matches_naive() {
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u8
+        };
+        for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 1000] {
+            let bytes: Vec<u8> = (0..len).map(|_| rnd()).collect();
+            let want = bytes.iter().filter(|b| **b & 0xC0 != 0x80).count() as u32;
+            assert_eq!(count_leading(&bytes), want, "len {len}");
+        }
+        let all: Vec<u8> = (0..=255u8).collect();
+        let want = all.iter().filter(|b| **b & 0xC0 != 0x80).count() as u32;
+        assert_eq!(count_leading(&all), want);
+    }
+
+    #[test]
+    fn from_source_matches_from_text() {
+        let text = "héllo\nwörld\n日本語テキスト\nlast";
+        let mut a = TextBuffer::from_text(text);
+        let mut b = TextBuffer::from_source(Arc::new(text.as_bytes().to_vec()));
+        assert_eq!(b.line_count(), a.line_count());
+        assert_eq!(b.char_count(), a.char_count());
+        assert_eq!(b.byte_len(), text.len());
+        for i in 0..a.line_count() {
+            assert_eq!(b.line(i), a.line(i), "line {i}");
+            assert_eq!(b.line_len(i), a.line_len(i), "len {i}");
+        }
+        for off in 0..=a.char_count() {
+            assert_eq!(b.pos_at(off), a.pos_at(off), "pos_at {off}");
+            assert_eq!(b.offset(b.pos_at(off)), off, "offset {off}");
+        }
+        let p1 = a.insert(Pos::new(1, 2), "X\nY");
+        let p2 = b.insert(Pos::new(1, 2), "X\nY");
+        assert_eq!(p1, p2);
+        assert_eq!(b.to_text(), a.to_text());
+        a.delete(a.pos_at(3), a.pos_at(9));
+        b.delete(b.pos_at(3), b.pos_at(9));
+        assert_eq!(b.to_text(), a.to_text());
+        assert_eq!(b.char_count(), a.char_count());
+        // Invalid bytes: still splits lines by \n without panicking.
+        let bad = TextBuffer::from_source(Arc::new(vec![0xFF, 0xFE, b'a', 0, b'\n', 0xC3]));
+        assert_eq!(bad.line_count(), 2);
     }
 
     #[test]

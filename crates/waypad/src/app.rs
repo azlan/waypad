@@ -29,6 +29,9 @@ pub const TITLE_H: f64 = 32.0;
 /// Above this size a tab runs in "large file" mode: no syntax
 /// highlighting, bracket matching, word wrap or match collection.
 pub const LARGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Above this size a file is memory-mapped instead of loaded
+/// (editable, no copy in RAM); backups are skipped at this size.
+pub const HUGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const STATUS_H: f64 = 24.0;
 pub const SPLIT_GAP: f64 = 8.0;
 
@@ -715,18 +718,14 @@ impl App {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path) {
-        // Whole-file loading above this size would eat all RAM:
-        // open a bounded read-only preview instead (see README).
-        const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+        // Above HUGE_FILE_BYTES the file is mapped rather than
+        // loaded (editable, constant-ish RAM); only files the
+        // mapped path rejects (UTF-16/BOM/CRLF) fall back to the
+        // bounded read-only preview (see README).
         const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
         let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let preview = file_len > MAX_FILE_BYTES;
+        let huge = file_len > HUGE_FILE_BYTES;
         let large = file_len > LARGE_FILE_BYTES;
-        let preview_info = if preview {
-            waypad_core::probe_file(path).ok()
-        } else {
-            None
-        };
         // Focus an existing tab for the same file instead of a duplicate.
         let canon = std::fs::canonicalize(path).ok();
         for (pi, pane) in self.panes.iter().enumerate() {
@@ -745,8 +744,9 @@ impl App {
             }
         }
         let id = fresh_id();
-        let opened = if preview {
-            Document::open_preview(id, path, PREVIEW_BYTES)
+        let opened = if huge {
+            Document::open_mapped(id.clone(), path)
+                .or_else(|_| Document::open_preview(id, path, PREVIEW_BYTES))
         } else {
             Document::open(id, path)
         };
@@ -781,6 +781,7 @@ impl App {
                 self.session_dirty = true;
                 self.note_recent(path);
                 if read_only {
+                    let preview_info = waypad_core::probe_file(path).ok();
                     self.status_msg = Some(match preview_info {
                         Some(p) => format!(
                             "Large file: read-only preview - {} lines, {} MB",
@@ -3332,12 +3333,18 @@ fn sync_tab_backups(
                 let since = tab.last_backup.map(|t| t.elapsed());
                 let due = !throttle || backup_allowed(tab.large, since);
                 if due && (tab.backup.is_none() || tab.backup_rev != tab.doc(&docs).revision) {
-                    if let Ok(name) = store
-                        .write_backup_with(&tab.doc(&docs).id, |f| tab.doc(&docs).write_text_to(f))
-                    {
-                        tab.backup = Some(name);
-                        tab.backup_rev = tab.doc(&docs).revision;
-                        tab.last_backup = Some(Instant::now());
+                    // Huge mapped documents skip backups: rewriting
+                    // gigabytes on every autosave settle would burn
+                    // disk; a restart reopens the file from disk
+                    // instead (in-session edits remain saveable).
+                    if tab.doc(&docs).buffer.byte_len() as u64 <= HUGE_FILE_BYTES {
+                        if let Ok(name) = store.write_backup_with(&tab.doc(&docs).id, |f| {
+                            tab.doc(&docs).write_text_to(f)
+                        }) {
+                            tab.backup = Some(name);
+                            tab.backup_rev = tab.doc(&docs).revision;
+                            tab.last_backup = Some(Instant::now());
+                        }
                     }
                 }
                 if let Some(b) = &tab.backup {
@@ -6897,6 +6904,47 @@ mod tests {
             app.autosave();
             let _snapshot = app.session_snapshot();
         }
+    }
+
+    #[test]
+    fn huge_file_opens_mapped_and_editable() {
+        // Sparse 600 MB file (real text prefix + zero tail) on
+        // tmpfs via temp_dir, so the test writes no real data.
+        let dir = std::env::temp_dir().join(format!("waypad-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.txt");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all("hello world this is text\n".repeat(30_000).as_bytes())
+                .unwrap();
+            f.set_len(600 * 1024 * 1024).unwrap();
+        }
+        let store = temp_store("huge");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&path);
+        let (readonly, mapped, preview_none, large) = {
+            let tab = &app.panes[0].tabs[app.panes[0].active];
+            let doc = tab.doc(&app.docs);
+            (doc.readonly, doc.mapped, tab.preview.is_none(), tab.large)
+        };
+        assert!(!readonly, "huge LF file is editable via mmap, not preview");
+        assert!(mapped);
+        assert!(preview_none);
+        assert!(large);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.set_caret(Pos::new(0, 0), false);
+            doc.insert("X");
+        }
+        assert_eq!(
+            app.active_doc()
+                .unwrap()
+                .buffer
+                .slice(Pos::new(0, 0), Pos::new(0, 6)),
+            "Xhello"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
