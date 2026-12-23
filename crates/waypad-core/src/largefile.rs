@@ -94,71 +94,133 @@ impl crate::piece_table::ByteSource for MappedFile {
     }
 }
 
-/// Streaming UTF-16 decoder state (shared by the index build
-/// scan and on-demand decode windows): pairs surrogates, emits
-/// U+FFFD for lone ones (matching `Encoding::decode`), and
-/// normalizes every line ending (CRLF or lone CR) to `\n`.
-struct Utf16Decoder {
+/// How a mapped file is transcoded to its presented UTF-8 form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscodeKind {
+    /// Bytes pass through; only line endings are normalized.
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    /// Each byte is the char U+0000..U+00FF.
+    Latin1,
+}
+
+impl TranscodeKind {
+    fn unit_bytes(self) -> usize {
+        match self {
+            TranscodeKind::Utf16Le | TranscodeKind::Utf16Be => 2,
+            _ => 1,
+        }
+    }
+
+    fn bom_bytes(self, bom: bool) -> usize {
+        if !bom {
+            0
+        } else {
+            match self {
+                TranscodeKind::Utf8 => 3,
+                _ => 2,
+            }
+        }
+    }
+}
+
+/// Streaming transcoding decoder state (shared by the index
+/// build scan and on-demand decode windows): pairs UTF-16
+/// surrogates, emits U+FFFD for lone ones (matching
+/// `Encoding::decode`), expands Latin-1 bytes to chars, passes
+/// UTF-8 bytes through, and normalizes every line ending (CRLF
+/// or lone CR) to `\n`.
+struct TranscodeDecoder {
+    kind: TranscodeKind,
     high: Option<u16>,
     cr: bool,
 }
 
-impl Utf16Decoder {
-    fn new() -> Self {
+impl TranscodeDecoder {
+    fn new(kind: TranscodeKind) -> Self {
         Self {
+            kind,
             high: None,
             cr: false,
         }
     }
 
-    fn with_state(high: Option<u16>, cr: bool) -> Self {
-        Self { high, cr }
+    fn with_state(kind: TranscodeKind, high: Option<u16>, cr: bool) -> Self {
+        Self { kind, high, cr }
     }
 
-    fn push(&mut self, u: u16, emit: &mut impl FnMut(char)) {
+    fn push(&mut self, input: u32, emit: &mut impl FnMut(&[u8])) {
         if self.cr {
             self.cr = false;
-            if u == 0x0A {
+            if input == 0x0A {
                 return; // CRLF: the CR already emitted the LF
             }
         }
-        if let Some(h) = self.high.take() {
-            if (0xDC00..0xE000).contains(&u) {
-                let c = 0x1_0000 + (((h as u32 - 0xD800) << 10) | (u as u32 - 0xDC00));
-                emit(char::from_u32(c).unwrap());
-                return;
+        let mut emit_char = |c: char, emit: &mut dyn FnMut(&[u8])| {
+            let mut tmp = [0u8; 4];
+            emit(c.encode_utf8(&mut tmp).as_bytes());
+        };
+        match self.kind {
+            TranscodeKind::Utf16Le | TranscodeKind::Utf16Be => {
+                let u = input as u16;
+                if let Some(h) = self.high.take() {
+                    if (0xDC00..0xE000).contains(&u) {
+                        let c = 0x1_0000 + (((h as u32 - 0xD800) << 10) | (u as u32 - 0xDC00));
+                        emit_char(char::from_u32(c).unwrap(), emit);
+                        return;
+                    }
+                    emit_char('\u{FFFD}', emit);
+                    // Fall through: process `u` fresh.
+                }
+                match u {
+                    0xD800..=0xDBFF => self.high = Some(u),
+                    0xDC00..=0xDFFF => emit_char('\u{FFFD}', emit),
+                    0x000D => {
+                        self.cr = true;
+                        emit(b"\n");
+                    }
+                    _ => emit_char(char::from_u32(u as u32).unwrap(), emit),
+                }
             }
-            emit('\u{FFFD}');
-            // Fall through: process `u` fresh.
-        }
-        match u {
-            0xD800..=0xDBFF => self.high = Some(u),
-            0xDC00..=0xDFFF => emit('\u{FFFD}'),
-            0x000D => {
-                self.cr = true;
-                emit('\n');
+            TranscodeKind::Latin1 => {
+                if input == 0x0D {
+                    self.cr = true;
+                    emit(b"\n");
+                } else {
+                    emit_char(char::from_u32(input).unwrap(), emit);
+                }
             }
-            _ => emit(char::from_u32(u as u32).unwrap()),
+            TranscodeKind::Utf8 => {
+                if input == 0x0D {
+                    self.cr = true;
+                    emit(b"\n");
+                } else {
+                    emit(&[input as u8]);
+                }
+            }
         }
     }
 
-    fn finish(&mut self, emit: &mut impl FnMut(char)) {
+    fn finish(&mut self, emit: &mut impl FnMut(&[u8])) {
         if self.high.take().is_some() {
-            emit('\u{FFFD}');
+            let mut tmp = [0u8; 4];
+            emit('\u{FFFD}'.encode_utf8(&mut tmp).as_bytes());
         }
     }
 }
 
-/// A mapped UTF-16 file presented as decoded UTF-8 with
-/// LF-normalized line endings: the piece table can edit it
-/// without the whole file ever being decoded into RAM. A sparse
-/// checkpoint index (every 32K units: unit index, UTF-8 offset,
-/// decoder state) bounds re-decode per slice; a one-window cache
-/// serves sequential scans. Line-ending counts are over the raw
-/// file (for `Document`'s ending detection).
-pub struct Utf16Source {
+/// A mapped file presented transcoded to UTF-8 with
+/// LF-normalized line endings (see [`TranscodeKind`]): the piece
+/// table can edit it without the whole file ever being decoded
+/// into RAM. A sparse checkpoint index (every 32K input units:
+/// unit index, UTF-8 offset, decoder state) bounds re-decode per
+/// slice; a one-window cache serves sequential scans.
+/// Line-ending counts are over the raw file (for `Document`'s
+/// ending detection).
+pub struct TranscodedSource {
     map: MappedFile,
-    be: bool,
+    kind: TranscodeKind,
     start: usize,
     utf8_len: usize,
     checkpoints: Vec<(u64, u64, i32, bool)>,
@@ -170,23 +232,23 @@ pub struct Utf16Source {
 
 const CKPT_UNITS: u64 = 32_768;
 
-impl Utf16Source {
-    pub fn open(map: MappedFile, big_endian: bool, bom: bool) -> Self {
-        let start = if bom { 2 } else { 0 };
-        let units = (map.len().saturating_sub(start) / 2) as u64;
-        let unit_at = |i: u64| -> u16 {
-            let at = start + 2 * i as usize;
-            let b = [map[at], map[at + 1]];
-            if big_endian {
-                u16::from_be_bytes(b)
-            } else {
-                u16::from_le_bytes(b)
+impl TranscodedSource {
+    pub fn open(map: MappedFile, kind: TranscodeKind, bom: bool) -> Self {
+        let start = kind.bom_bytes(bom).min(map.len());
+        let unit_bytes = kind.unit_bytes();
+        let units = (map.len().saturating_sub(start) / unit_bytes) as u64;
+        let unit_at = |i: u64| -> u32 {
+            let at = start + unit_bytes * i as usize;
+            match kind {
+                TranscodeKind::Utf16Be => u16::from_be_bytes([map[at], map[at + 1]]) as u32,
+                TranscodeKind::Utf16Le => u16::from_le_bytes([map[at], map[at + 1]]) as u32,
+                _ => map[at] as u32,
             }
         };
         let mut checkpoints = Vec::new();
         let mut utf8_len: u64 = 0;
         let (mut lf, mut crlf, mut cr) = (0u64, 0u64, 0u64);
-        let mut dec = Utf16Decoder::new();
+        let mut dec = TranscodeDecoder::new(kind);
         let mut prev_cr = false;
         for i in 0..units {
             if i % CKPT_UNITS == 0 {
@@ -198,16 +260,16 @@ impl Utf16Source {
                 ));
             }
             let u = unit_at(i);
-            // Fast path: clean decoder state and an ASCII unit
+            // Fast path: clean decoder state and an ASCII input
             // (the common case, e.g. NUL padding) needs no machine.
             if !prev_cr && dec.high.is_none() && !dec.cr {
                 match u {
-                    0x000A => {
+                    0x0A => {
                         lf += 1;
                         utf8_len += 1;
                         continue;
                     }
-                    0x0000..=0x007F if u != 0x000D => {
+                    0x00..=0x7F if u != 0x0D => {
                         utf8_len += 1;
                         continue;
                     }
@@ -220,28 +282,28 @@ impl Utf16Source {
                 if u == 0x0A {
                     crlf += 1;
                     // Still feed the decoder (it skips the LF).
-                    dec.push(u, &mut |c| utf8_len += c.len_utf8() as u64);
+                    dec.push(u, &mut |b: &[u8]| utf8_len += b.len() as u64);
                     continue;
                 }
                 cr += 1;
             }
             match u {
-                0x000D => prev_cr = true,
-                0x000A => lf += 1,
+                0x0D => prev_cr = true,
+                0x0A => lf += 1,
                 _ => {}
             }
-            dec.push(u, &mut |c| utf8_len += c.len_utf8() as u64);
+            dec.push(u, &mut |b: &[u8]| utf8_len += b.len() as u64);
         }
         if prev_cr {
             cr += 1;
         }
-        dec.finish(&mut |c| utf8_len += c.len_utf8() as u64);
+        dec.finish(&mut |b: &[u8]| utf8_len += b.len() as u64);
         if checkpoints.is_empty() {
             checkpoints.push((0, 0, -1, false));
         }
         Self {
             map,
-            be: big_endian,
+            kind,
             start,
             utf8_len: utf8_len as usize,
             checkpoints,
@@ -253,16 +315,15 @@ impl Utf16Source {
     }
 
     fn total_units(&self) -> u64 {
-        (self.map.len().saturating_sub(self.start) / 2) as u64
+        (self.map.len().saturating_sub(self.start) / self.kind.unit_bytes()) as u64
     }
 
-    fn unit(&self, i: u64) -> u16 {
-        let at = self.start + 2 * i as usize;
-        let b = [self.map[at], self.map[at + 1]];
-        if self.be {
-            u16::from_be_bytes(b)
-        } else {
-            u16::from_le_bytes(b)
+    fn unit(&self, i: u64) -> u32 {
+        let at = self.start + self.kind.unit_bytes() * i as usize;
+        match self.kind {
+            TranscodeKind::Utf16Be => u16::from_be_bytes([self.map[at], self.map[at + 1]]) as u32,
+            TranscodeKind::Utf16Le => u16::from_le_bytes([self.map[at], self.map[at + 1]]) as u32,
+            _ => self.map[at] as u32,
         }
     }
 
@@ -270,30 +331,31 @@ impl Utf16Source {
     /// bytes were produced (or the input ran out).
     fn decode_from(&self, ck: usize, need: u64) -> Vec<u8> {
         let (unit0, _, high, cr) = self.checkpoints[ck];
-        let mut dec = Utf16Decoder::with_state(if high < 0 { None } else { Some(high as u16) }, cr);
+        let mut dec = TranscodeDecoder::with_state(
+            self.kind,
+            if high < 0 { None } else { Some(high as u16) },
+            cr,
+        );
         let mut out = Vec::new();
         let mut i = unit0;
         let total = self.total_units();
-        let mut tmp = [0u8; 4];
         while (out.len() as u64) < need && i < total {
             let u = self.unit(i);
             if dec.high.is_none() && !dec.cr && u < 0x80 && u != 0x0D {
                 out.push(u as u8);
             } else {
-                dec.push(u, &mut |c| {
-                    out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes())
-                });
+                dec.push(u, &mut |b: &[u8]| out.extend_from_slice(b));
             }
             i += 1;
         }
         if i >= total {
-            dec.finish(&mut |c| out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes()));
+            dec.finish(&mut |b: &[u8]| out.extend_from_slice(b));
         }
         out
     }
 }
 
-impl crate::piece_table::ByteSource for Utf16Source {
+impl crate::piece_table::ByteSource for TranscodedSource {
     fn len(&self) -> usize {
         self.utf8_len
     }

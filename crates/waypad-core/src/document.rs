@@ -456,11 +456,9 @@ impl Document {
     /// mapped source: bytes are never copied into RAM and edits
     /// append to the piece table, so huge files are editable with
     /// index+counts memory only. Plain UTF-8 with LF endings
-    /// (detected on a bounded prefix) maps directly; UTF-16
-    /// (LE/BE, BOM or not) maps through a transcoding source
-    /// that presents LF-normalized UTF-8. Anything else
-    /// (Latin-1/UTF-8 BOM/CRLF) errors so callers can fall back
-    /// to `open`/`open_preview`.
+    /// (detected on a bounded prefix) maps directly; everything
+    /// else (UTF-8 BOM/CRLF, UTF-16 LE/BE, Latin-1) maps through
+    /// a transcoding source presenting LF-normalized UTF-8.
     pub fn open_mapped(id: impl Into<String>, path: &Path) -> io::Result<Self> {
         let map = crate::largefile::MappedFile::open(path)?;
         let prefix_len = map.len().min(64 * 1024);
@@ -484,9 +482,35 @@ impl Document {
         doc.path = Some(path.to_path_buf());
         doc.mapped = true;
         match encoding {
-            Encoding::Utf16Le | Encoding::Utf16Be => {
-                let src =
-                    crate::largefile::Utf16Source::open(map, encoding == Encoding::Utf16Be, bom);
+            Encoding::Utf8 if !bom && !prefix.contains(&b'\r') => {
+                // Trim a possibly cut UTF-8 sequence at the prefix
+                // end so ending analysis sees valid text.
+                let valid_len = match std::str::from_utf8(prefix) {
+                    Ok(_) => prefix_len,
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    Err(_) => prefix_len,
+                };
+                let text_prefix = String::from_utf8_lossy(&prefix[..valid_len]).into_owned();
+                let info = LineEndingInfo::analyze(&text_prefix);
+                doc.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
+                doc.line_ending = LineEnding::Lf;
+                doc.encoding = Encoding::Utf8;
+                doc.bom = false;
+                doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
+                Ok(doc)
+            }
+            _ => {
+                // UTF-8 with BOM and/or CR endings, UTF-16, Latin-1:
+                // present LF-normalized UTF-8 via transcoding.
+                // (Mixed endings unify to the dominant style; the
+                // counts below are over the whole file.)
+                let kind = match encoding {
+                    Encoding::Utf16Le => crate::largefile::TranscodeKind::Utf16Le,
+                    Encoding::Utf16Be => crate::largefile::TranscodeKind::Utf16Be,
+                    Encoding::Latin1 => crate::largefile::TranscodeKind::Latin1,
+                    _ => crate::largefile::TranscodeKind::Utf8,
+                };
+                let src = crate::largefile::TranscodedSource::open(map, kind, bom);
                 let info = LineEndingInfo {
                     lf: src.lf as usize,
                     crlf: src.crlf as usize,
@@ -506,28 +530,28 @@ impl Document {
                 doc.buffer = TextBuffer::from_source(std::sync::Arc::new(src));
                 Ok(doc)
             }
-            Encoding::Utf8 if !bom && !prefix.contains(&b'\r') => {
-                // Trim a possibly cut UTF-8 sequence at the prefix
-                // end so ending analysis sees valid text.
-                let valid_len = match std::str::from_utf8(prefix) {
-                    Ok(_) => prefix_len,
-                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                    Err(_) => prefix_len,
-                };
-                let text_prefix = String::from_utf8_lossy(&prefix[..valid_len]).into_owned();
-                let info = LineEndingInfo::analyze(&text_prefix);
-                doc.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
-                doc.line_ending = LineEnding::Lf;
-                doc.encoding = Encoding::Utf8;
-                doc.bom = false;
-                doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
-                Ok(doc)
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "mapped open supports plain UTF-8 (LF) and UTF-16 only",
-            )),
         }
+    }
+
+    /// The byte source a mapped document presents for
+    /// `encoding`/`bom`/`line_ending`: the raw mapping for plain
+    /// UTF-8/LF, a transcoding source otherwise.
+    fn mapped_source(
+        map: crate::largefile::MappedFile,
+        encoding: Encoding,
+        bom: bool,
+        line_ending: LineEnding,
+    ) -> std::sync::Arc<dyn crate::piece_table::ByteSource> {
+        if encoding == Encoding::Utf8 && !bom && line_ending == LineEnding::Lf {
+            return std::sync::Arc::new(map);
+        }
+        let kind = match encoding {
+            Encoding::Utf16Le => crate::largefile::TranscodeKind::Utf16Le,
+            Encoding::Utf16Be => crate::largefile::TranscodeKind::Utf16Be,
+            Encoding::Latin1 => crate::largefile::TranscodeKind::Latin1,
+            Encoding::Utf8 => crate::largefile::TranscodeKind::Utf8,
+        };
+        std::sync::Arc::new(crate::largefile::TranscodedSource::open(map, kind, bom))
     }
 
     pub fn title(&self) -> String {
@@ -587,37 +611,22 @@ impl Document {
     /// After a successful save the file on disk holds exactly the
     /// buffer text, but a mapped buffer's piece table still points
     /// at the pre-save inode (kept alive by the mapping). Re-map
-    /// the new file so the table's "original" is again the disk
-    /// content — journal backups taken afterwards then replay
-    /// against the right bytes. Encodings/line-endings a mapped
-    /// source cannot represent drop back to a plain buffer (its
-    /// saves stream to a temp file first, like mapped ones, until
-    /// the next save truncates the now-detached path safely).
+    /// the new file (through the transcoding source its encoding
+    /// needs) so the table's "original" is again the disk content
+    /// — journal backups taken afterwards then replay against
+    /// the right bytes.
     fn rebase_mapped(&mut self) {
         if !self.mapped {
             return;
         }
-        let plain =
-            self.encoding == Encoding::Utf8 && !self.bom && self.line_ending == LineEnding::Lf;
-        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
-        if plain || utf16 {
-            if let Some(path) = self.path.clone() {
-                if let Ok(map) = crate::largefile::MappedFile::open(&path) {
-                    // Identical text (the save just wrote it in this
-                    // encoding/ending), so caret/undo positions stay valid.
-                    let src: std::sync::Arc<dyn crate::piece_table::ByteSource> = if utf16 {
-                        std::sync::Arc::new(crate::largefile::Utf16Source::open(
-                            map,
-                            self.encoding == Encoding::Utf16Be,
-                            self.bom,
-                        ))
-                    } else {
-                        std::sync::Arc::new(map)
-                    };
-                    self.buffer = TextBuffer::from_source(src);
-                    self.last_edit = None;
-                    return;
-                }
+        if let Some(path) = self.path.clone() {
+            if let Ok(map) = crate::largefile::MappedFile::open(&path) {
+                // Identical text (the save just wrote it in this
+                // encoding/ending), so caret/undo positions stay valid.
+                let src = Self::mapped_source(map, self.encoding, self.bom, self.line_ending);
+                self.buffer = TextBuffer::from_source(src);
+                self.last_edit = None;
+                return;
             }
         }
         self.mapped = false;
@@ -656,9 +665,9 @@ impl Document {
                 self.buffer.write_with_newline(&mut w, nl)?;
                 w.flush()
             }
-            Encoding::Utf16Le | Encoding::Utf16Be if self.mapped => {
-                // Stream line by line: a multi-GB UTF-16 document is
-                // never materialized for a save either.
+            Encoding::Utf16Le | Encoding::Utf16Be | Encoding::Latin1 if self.mapped => {
+                // Stream line by line: a multi-GB transcoded document
+                // is never materialized for a save either.
                 let file = std::fs::File::create(&target)?;
                 let mut w = std::io::BufWriter::new(file);
                 use std::io::Write as _;
@@ -2089,30 +2098,67 @@ mod tests {
     }
 
     #[test]
-    fn open_mapped_utf16_and_rejections() {
-        let dir = std::env::temp_dir().join(format!("waypad-mapped-rej-{}", std::process::id()));
+    fn open_mapped_accepts_bom_crlf_and_latin1() {
+        let dir = std::env::temp_dir().join(format!("waypad-mapped-acc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // UTF-8 CRLF (no BOM): normalized presentation, CRLF kept as the ending.
         let crlf = dir.join("crlf.txt");
         std::fs::write(&crlf, b"one\r\ntwo\r\n").unwrap();
-        assert!(
-            Document::open_mapped("m", &crlf).is_err(),
-            "plain UTF-8 CRLF still falls back"
-        );
+        let doc = Document::open_mapped("m", &crlf).unwrap();
+        assert!(doc.mapped && !doc.readonly);
+        assert_eq!(doc.encoding, Encoding::Utf8);
+        assert!(!doc.bom);
+        assert_eq!(doc.line_ending, LineEnding::Crlf);
+        assert_eq!(doc.text(), "one\ntwo\n");
+        // UTF-8 BOM + LF.
         let bom = dir.join("bom.txt");
         std::fs::write(&bom, b"\xEF\xBB\xBFhello\n").unwrap();
-        assert!(
-            Document::open_mapped("m", &bom).is_err(),
-            "UTF-8 BOM still falls back"
-        );
-        // UTF-16 (BOM, LE) opens mapped and editable, LF-normalized.
-        let u16 = dir.join("u16.txt");
-        std::fs::write(&u16, Encoding::Utf16Le.encode("hi\r\nthere\r\n", true)).unwrap();
-        let doc = Document::open_mapped("m", &u16).unwrap();
-        assert!(doc.mapped && !doc.readonly);
-        assert_eq!(doc.encoding, Encoding::Utf16Le);
-        assert!(doc.bom);
+        let doc = Document::open_mapped("m", &bom).unwrap();
+        assert!(doc.mapped && doc.bom);
+        assert_eq!(doc.text(), "hello\n");
+        // Latin-1 with CRLF: bytes >= 0x80 become chars, endings normalize.
+        let lat = dir.join("lat.txt");
+        std::fs::write(&lat, b"caf\xE9\r\nplain\r\n").unwrap();
+        let doc = Document::open_mapped("m", &lat).unwrap();
+        assert!(doc.mapped);
+        assert_eq!(doc.encoding, Encoding::Latin1);
         assert_eq!(doc.line_ending, LineEnding::Crlf);
-        assert_eq!(doc.text(), "hi\nthere\n");
+        assert_eq!(doc.text(), "caf\u{E9}\nplain\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_mapped_latin1_and_bom_crlf_save_round_trip() {
+        let dir = std::env::temp_dir().join(format!("waypad-mapped-lat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Latin-1: edit, save (bytes round-trip), journal replay.
+        let lat = dir.join("l.txt");
+        std::fs::write(&lat, b"caf\xE9\r\nsecond\r\n").unwrap();
+        let mut doc = Document::open_mapped("l", &lat).unwrap();
+        doc.set_caret(Pos::new(1, 0), false);
+        doc.insert("X");
+        doc.save().unwrap();
+        assert_eq!(std::fs::read(&lat).unwrap(), b"caf\xE9\r\nXsecond\r\n");
+        assert!(doc.mapped, "Latin-1 save rebases onto a transcoded source");
+        doc.set_caret(Pos::new(0, 0), false);
+        doc.insert(">");
+        let edited = doc.text();
+        let mut journal = Vec::new();
+        doc.write_journal_to(&mut journal).unwrap();
+        let mut restored = Document::open_mapped("l2", &lat).unwrap();
+        assert!(restored.apply_journal(&journal));
+        assert_eq!(restored.text(), edited);
+        // UTF-8 BOM + CRLF: save restores BOM and CRLF bytes.
+        let bc = dir.join("bc.txt");
+        std::fs::write(&bc, b"\xEF\xBB\xBFa\r\nb\r\n").unwrap();
+        let mut doc = Document::open_mapped("bc", &bc).unwrap();
+        assert_eq!(doc.text(), "a\nb\n");
+        doc.set_caret(Pos::new(1, 0), false);
+        doc.insert("Y");
+        doc.save().unwrap();
+        assert_eq!(std::fs::read(&bc).unwrap(), b"\xEF\xBB\xBFa\r\nYb\r\n");
+        assert!(doc.mapped);
+        assert_eq!(doc.text(), "a\nYb\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2159,6 +2205,34 @@ mod tests {
     }
 
     #[test]
+    fn transcoded_source_byte_kinds_match_decoded_bytes() {
+        use crate::piece_table::ByteSource as _;
+        let dir = std::env::temp_dir().join(format!("waypad-u16src-byte-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // UTF-8 with BOM and mixed endings: presentation normalizes all.
+        let p1 = dir.join("u8.txt");
+        std::fs::write(&p1, b"\xEF\xBB\xBFa\r\nb\rc\n").unwrap();
+        let src = crate::largefile::TranscodedSource::open(
+            crate::largefile::MappedFile::open(&p1).unwrap(),
+            crate::largefile::TranscodeKind::Utf8,
+            true,
+        );
+        assert_eq!(&*src.slice(0, src.len()), b"a\nb\nc\n");
+        assert_eq!((src.lf, src.crlf, src.cr), (1, 1, 1));
+        // Latin-1: byte -> char, CRLF collapses.
+        let p2 = dir.join("l1.txt");
+        std::fs::write(&p2, b"\xE9\xFF\r\nx").unwrap();
+        let src = crate::largefile::TranscodedSource::open(
+            crate::largefile::MappedFile::open(&p2).unwrap(),
+            crate::largefile::TranscodeKind::Latin1,
+            false,
+        );
+        assert_eq!(&*src.slice(0, src.len()), "éÿ\nx".as_bytes());
+        assert_eq!((src.lf, src.crlf, src.cr), (0, 1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn utf16_source_slices_match_decoded_bytes() {
         use crate::piece_table::ByteSource as _;
         let dir = std::env::temp_dir().join(format!("waypad-u16src-{}", std::process::id()));
@@ -2171,9 +2245,9 @@ mod tests {
         }
         std::fs::write(&path, &bytes).unwrap();
         let expected = "a\u{FFFD}b\u{FFFD}\nc\n";
-        let src = crate::largefile::Utf16Source::open(
+        let src = crate::largefile::TranscodedSource::open(
             crate::largefile::MappedFile::open(&path).unwrap(),
-            false,
+            crate::largefile::TranscodeKind::Utf16Le,
             true,
         );
         assert_eq!(src.len(), expected.len());

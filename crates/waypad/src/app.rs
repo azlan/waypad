@@ -969,10 +969,10 @@ impl App {
     /// double-click) pins it. A dirty preview is never discarded.
     pub(crate) fn open_path_as(&mut self, path: &Path, transient: bool) {
         // Above HUGE_FILE_BYTES the file is mapped rather than
-        // loaded (editable, constant-ish RAM; UTF-16 maps through
-        // a transcoding source); only files the mapped path
-        // rejects (Latin-1/UTF-8 BOM/CRLF) fall back to the
-        // bounded read-only preview (see README).
+        // loaded (editable, constant-ish RAM; non-plain-UTF-8
+        // encodings map through a transcoding source); the
+        // bounded read-only preview is only a fallback if the
+        // mapped open itself fails.
         const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
         let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let huge = file_len > HUGE_FILE_BYTES;
@@ -8144,6 +8144,88 @@ mod tests {
                 .buffer
                 .slice(Pos::new(0, 0), Pos::new(0, 6)),
             "Xhello"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Ignored for the same debug-cost reason as the UTF-16 test.
+    #[test]
+    #[ignore]
+    fn huge_crlf_bom_and_latin1_files_open_mapped_and_editable() {
+        let lock_path = std::env::temp_dir().join("waypad-bigtest.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        unsafe {
+            libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_EX);
+        }
+        let dir = std::env::temp_dir().join(format!("waypad-hugeenc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // UTF-8 BOM + CRLF, 600 MB sparse.
+        let crlf_path = dir.join("huge-crlf.txt");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&crlf_path).unwrap();
+            f.write_all(b"\xEF\xBB\xBF").unwrap();
+            f.write_all("hello world this is text\r\n".repeat(10_000).as_bytes())
+                .unwrap();
+            f.set_len(600 * 1024 * 1024).unwrap();
+        }
+        // Latin-1 ("café" per line), 600 MB sparse.
+        let lat_path = dir.join("huge-lat.txt");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&lat_path).unwrap();
+            let mut line = b"caf\xE9 line\r\n".to_vec();
+            let mut head = Vec::new();
+            for _ in 0..10_000 {
+                head.extend_from_slice(&line);
+            }
+            line.clear();
+            f.write_all(&head).unwrap();
+            f.set_len(600 * 1024 * 1024).unwrap();
+        }
+        let store = temp_store("hugeenc");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&crlf_path);
+        {
+            let tab = &app.panes[0].tabs[app.panes[0].active];
+            let doc = tab.doc(&app.docs);
+            assert!(
+                doc.mapped && !doc.readonly,
+                "huge BOM/CRLF UTF-8 is mapped-editable"
+            );
+            assert!(doc.bom);
+            assert_eq!(doc.line_ending, waypad_core::LineEnding::Crlf);
+            assert!(tab.preview.is_none());
+            assert_eq!(doc.buffer.line(0), "hello world this is text");
+        }
+        app.open_path(&lat_path);
+        {
+            let tab = &app.panes[0].tabs[app.panes[0].active];
+            let doc = tab.doc(&app.docs);
+            assert!(
+                doc.mapped && !doc.readonly,
+                "huge Latin-1 is mapped-editable"
+            );
+            assert_eq!(doc.encoding, waypad_core::Encoding::Latin1);
+            assert!(tab.preview.is_none());
+            assert_eq!(doc.buffer.line(0), "caf\u{E9} line");
+        }
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.set_caret(Pos::new(0, 0), false);
+            doc.insert("X");
+        }
+        assert_eq!(
+            app.active_doc()
+                .unwrap()
+                .buffer
+                .slice(Pos::new(0, 0), Pos::new(0, 6)),
+            "Xcaf\u{E9} "
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
