@@ -1114,6 +1114,63 @@ impl Document {
         self.mergeable = false;
     }
 
+    /// Ctrl+J: join the caret line with the next one (leading
+    /// whitespace of the next line is trimmed, a space is added
+    /// between non-empty content).
+    pub fn join_lines(&mut self) {
+        let line = self.caret.line;
+        if line + 1 >= self.buffer.line_count() {
+            return;
+        }
+        let end = self.buffer.line_end(line);
+        let next = self.buffer.line(line + 1).to_string();
+        let trimmed = next.trim_start();
+        let lead = char_len(&next) - char_len(trimmed);
+        let sep = if self.buffer.line(line).trim_end().is_empty() || trimmed.is_empty() {
+            ""
+        } else {
+            " "
+        };
+        self.replace_range(end, Pos::new(line + 1, lead), sep);
+        self.caret = Pos::new(line, end.col + char_len(sep));
+        self.mergeable = false;
+    }
+
+    /// Remove whitespace-only lines.
+    pub fn remove_empty_lines(&mut self) {
+        let saved = self.caret;
+        for line in (0..self.buffer.line_count()).rev() {
+            if self.buffer.line_count() > 1 && self.buffer.line(line).trim().is_empty() {
+                self.caret = Pos::new(line, 0);
+                self.delete_lines();
+            }
+        }
+        self.caret = self.buffer.clamp(saved);
+        self.anchor = None;
+        self.mergeable = false;
+    }
+
+    /// Remove repeated lines, keeping the first occurrence.
+    pub fn remove_duplicate_lines(&mut self) {
+        let saved = self.caret;
+        // Decide in a forward pass (keeps the first), delete from the
+        // end so line numbers stay valid.
+        let mut seen = std::collections::HashSet::new();
+        let mut doomed = Vec::new();
+        for line in 0..self.buffer.line_count() {
+            if !seen.insert(self.buffer.line(line).to_string()) {
+                doomed.push(line);
+            }
+        }
+        for line in doomed.into_iter().rev() {
+            self.caret = Pos::new(line, 0);
+            self.delete_lines();
+        }
+        self.caret = self.buffer.clamp(saved);
+        self.anchor = None;
+        self.mergeable = false;
+    }
+
     /// Sort the selected lines (or the whole document).
     pub fn sort_lines(&mut self, ascending: bool) {
         let (lo, hi) = match self.selection_range() {
@@ -1625,6 +1682,42 @@ mod tests {
         assert_eq!(d.caret.line, 2);
         d.toggle_comment("// ");
         assert_eq!(d.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn join_lines_op() {
+        let mut d = doc("a\nb\nc");
+        d.set_caret(Pos::new(0, 1), false);
+        d.join_lines();
+        assert_eq!(d.text(), "a b\nc");
+        assert_eq!(d.caret, Pos::new(0, 2));
+        // Leading whitespace of the next line is dropped.
+        d.join_lines();
+        assert_eq!(d.text(), "a b c");
+        // Joining an empty line removes it.
+        let mut d = doc("x\n\ny");
+        d.set_caret(Pos::new(0, 0), false);
+        d.join_lines();
+        assert_eq!(d.text(), "x\ny");
+        // No-op on the last line.
+        d.set_caret(Pos::new(1, 0), false);
+        d.join_lines();
+        assert_eq!(d.text(), "x\ny");
+    }
+
+    #[test]
+    fn remove_lines_ops() {
+        let mut d = doc("a\n\nb\n  \nc");
+        d.remove_empty_lines();
+        assert_eq!(d.text(), "a\nb\nc");
+        let mut d = doc("a\nb\na\nc\nb");
+        d.remove_duplicate_lines();
+        assert_eq!(d.text(), "a\nb\nc");
+        // Undo restores line by line.
+        while d.can_undo() {
+            d.undo();
+        }
+        assert_eq!(d.text(), "a\nb\na\nc\nb");
     }
 
     #[test]

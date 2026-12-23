@@ -1218,6 +1218,10 @@ pub fn handle_key(
                 doc.delete_lines();
                 EditEffect::Handled
             }
+            s if s == KEY_j => {
+                doc.join_lines();
+                EditEffect::Handled
+            }
             s if s == KEY_Up && shift => {
                 doc.move_line(true);
                 EditEffect::Handled

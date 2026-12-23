@@ -292,6 +292,9 @@ pub enum Action {
     SetLanguage(Option<crate::syntax::Lang>),
     ToggleComment,
     GotoBracket,
+    JoinLines,
+    RemoveEmptyLines,
+    RemoveDuplicateLines,
     SortAsc,
     SortDesc,
     TrimWhitespace,
@@ -1950,6 +1953,24 @@ impl App {
                 }
                 self.pending_ensure = true;
             }
+            Action::JoinLines => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.join_lines();
+                }
+                self.backup_due = true;
+            }
+            Action::RemoveEmptyLines => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.remove_empty_lines();
+                }
+                self.backup_due = true;
+            }
+            Action::RemoveDuplicateLines => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.remove_duplicate_lines();
+                }
+                self.backup_due = true;
+            }
             Action::SortAsc => {
                 if let Some(d) = self.active_doc_mut() {
                     d.sort_lines(true);
@@ -2712,6 +2733,9 @@ impl App {
                     MenuItem::action("Next Bookmark", "F2"),
                     MenuItem::action("Previous Bookmark", "Shift+F2"),
                     MenuItem::sep(),
+                    MenuItem::action("Join Lines", "Ctrl+J"),
+                    MenuItem::action("Remove Empty Lines", ""),
+                    MenuItem::action("Remove Duplicate Lines", ""),
                     MenuItem::action("Sort Lines Ascending", ""),
                     MenuItem::action("Sort Lines Descending", ""),
                     MenuItem::action("Trim Trailing Whitespace", ""),
@@ -4352,6 +4376,9 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Toggle Bookmark") => Action::ToggleBookmark,
         ("Edit", "Next Bookmark") => Action::NextBookmark,
         ("Edit", "Previous Bookmark") => Action::PrevBookmark,
+        ("Edit", "Join Lines") => Action::JoinLines,
+        ("Edit", "Remove Empty Lines") => Action::RemoveEmptyLines,
+        ("Edit", "Remove Duplicate Lines") => Action::RemoveDuplicateLines,
         ("Edit", "Sort Lines Ascending") => Action::SortAsc,
         ("Edit", "Sort Lines Descending") => Action::SortDesc,
         ("Edit", "Trim Trailing Whitespace") => Action::TrimWhitespace,
