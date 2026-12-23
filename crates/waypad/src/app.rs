@@ -7424,11 +7424,20 @@ mod tests {
 
     #[test]
     fn huge_file_opens_mapped_and_editable() {
-        // One 600 MB tmpfs file at a time: parallel copies fill /tmp
-        // and unrelated tests fail with ENOSPC (seen in the visual
-        // fuzz).
-        static HUGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = HUGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // One big tmpfs file at a time, across processes too (cargo
+        // runs the core and app test binaries concurrently): parallel
+        // copies filled /tmp and unrelated tests failed with ENOSPC
+        // or SIGBUS on tmpfs page faults.
+        let lock_path = std::env::temp_dir().join("waypad-bigtest.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        unsafe {
+            libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_EX);
+        }
         // Sparse 600 MB file (real text prefix + zero tail) on
         // tmpfs via temp_dir, so the test writes no real data.
         let dir = std::env::temp_dir().join(format!("waypad-huge-{}", std::process::id()));
