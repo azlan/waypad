@@ -217,7 +217,7 @@ impl LexCache {
         while self.states.len() <= line {
             let i = self.states.len() - 1;
             let mut st = self.states[i].clone();
-            lex_line(self.lang, buffer.line(i), &mut st);
+            lex_line(self.lang, &buffer.line(i), &mut st);
             self.states.push(st);
         }
     }

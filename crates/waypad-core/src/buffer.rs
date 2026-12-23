@@ -1,10 +1,21 @@
-//! Line-based text buffer.
+//! Line-based text buffer over a piece table.
 //!
-//! The buffer stores text as a vector of lines (no `\n` inside a
-//! line, always at least one line). Columns are counted in **chars**,
-//! never bytes, so caret math is independent of UTF-8 encoding.
+//! Storage is a [`PieceTable`] (original bytes immutable, edits in a
+//! small append buffer), so the document never holds a second full
+//! copy of its text. A [`PieceLines`] index is rebuilt after edits to
+//! serve line ranges. Columns are counted in **chars**, never bytes.
+//!
+//! `line()` returns `Cow<str>`: a piece table cannot hand out a
+//! borrowed line without materializing it, so lines are copied on
+//! demand (a future incremental index can make this cheaper).
+//!
 //! A text ending in a newline is represented by a trailing empty
-//! line: `"a\nb\n"` is `["a", "b", ""]`.
+//! line: `"a\nb\n"` has 3 lines.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use crate::piece_table::{PieceLines, PieceTable};
 
 /// A position in the buffer: 0-based line and 0-based char column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,70 +43,92 @@ pub fn char_len(s: &str) -> usize {
     s.chars().count()
 }
 
-#[derive(Clone, Debug, Default)]
+/// End position after inserting `text` at `start`.
+fn advance(start: Pos, text: &str) -> Pos {
+    let parts: Vec<&str> = text.split('\n').collect();
+    if parts.len() == 1 {
+        Pos::new(start.line, start.col + char_len(parts[0]))
+    } else {
+        Pos::new(
+            start.line + parts.len() - 1,
+            char_len(parts[parts.len() - 1]),
+        )
+    }
+}
+
 pub struct TextBuffer {
-    lines: Vec<String>,
+    table: PieceTable,
+    lines: PieceLines,
+}
+
+impl Default for TextBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TextBuffer {
     pub fn new() -> Self {
-        Self {
-            lines: vec![String::new()],
-        }
+        Self::from_text("")
     }
 
     pub fn from_text(text: &str) -> Self {
-        let mut lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        Self { lines }
+        let table = PieceTable::new(Arc::new(text.as_bytes().to_vec()));
+        let lines = table.lines();
+        Self { table, lines }
+    }
+
+    fn refresh(&mut self) {
+        self.lines = self.table.lines();
     }
 
     pub fn to_text(&self) -> String {
-        self.lines.join("\n")
+        self.table.text()
     }
 
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        self.lines.line_count()
     }
 
-    pub fn line(&self, line: usize) -> &str {
-        self.lines.get(line).map(|s| s.as_str()).unwrap_or("")
+    pub fn line(&self, line: usize) -> Cow<'_, str> {
+        if line >= self.line_count() {
+            return Cow::Borrowed("");
+        }
+        Cow::Owned(self.lines.line_str(&self.table, line))
     }
 
     /// Length of a line in chars.
     pub fn line_len(&self, line: usize) -> usize {
-        char_len(self.line(line))
+        char_len(&self.line(line))
     }
 
     /// Total number of chars, newlines included.
     pub fn char_count(&self) -> usize {
-        let text_chars: usize = self.lines.iter().map(|l| char_len(l)).sum();
-        text_chars + self.lines.len().saturating_sub(1)
+        let n: usize = (0..self.line_count()).map(|l| self.line_len(l) + 1).sum();
+        n.saturating_sub(1)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.len() == 1 && self.lines[0].is_empty()
+        self.table.is_empty()
     }
 
     /// Clamp a position to the buffer (line and column).
     pub fn clamp(&self, p: Pos) -> Pos {
-        let line = p.line.min(self.lines.len() - 1);
+        let line = p.line.min(self.line_count() - 1);
         Pos::new(line, p.col.min(self.line_len(line)))
     }
 
     pub fn line_start(&self, line: usize) -> Pos {
-        Pos::new(line.min(self.lines.len() - 1), 0)
+        Pos::new(line.min(self.line_count() - 1), 0)
     }
 
     pub fn line_end(&self, line: usize) -> Pos {
-        let line = line.min(self.lines.len() - 1);
+        let line = line.min(self.line_count() - 1);
         Pos::new(line, self.line_len(line))
     }
 
     pub fn doc_end(&self) -> Pos {
-        self.line_end(self.lines.len() - 1)
+        self.line_end(self.line_count() - 1)
     }
 
     /// Next char position (across line ends).
@@ -103,7 +136,7 @@ impl TextBuffer {
         let p = self.clamp(p);
         if p.col < self.line_len(p.line) {
             Pos::new(p.line, p.col + 1)
-        } else if p.line + 1 < self.lines.len() {
+        } else if p.line + 1 < self.line_count() {
             Pos::new(p.line + 1, 0)
         } else {
             p
@@ -127,6 +160,13 @@ impl TextBuffer {
         self.line(p.line).chars().nth(p.col)
     }
 
+    /// Byte offset of a position in the whole document.
+    fn pos_byte(&self, p: Pos) -> usize {
+        let p = self.clamp(p);
+        let (start, _) = self.lines.byte_range(p.line);
+        start + byte_of(&self.line(p.line), p.col)
+    }
+
     /// Insert `text` (may contain newlines) at `p`; returns the
     /// position just after the inserted text.
     pub fn insert(&mut self, p: Pos, text: &str) -> Pos {
@@ -134,31 +174,10 @@ impl TextBuffer {
         if text.is_empty() {
             return p;
         }
-        let parts: Vec<&str> = text.split('\n').collect();
-        let col_byte = byte_of(&self.lines[p.line], p.col);
-        let tail = self.lines[p.line].split_off(col_byte);
-        let mut end;
-        if parts.len() == 1 {
-            let line = &mut self.lines[p.line];
-            line.push_str(parts[0]);
-            line.push_str(&tail);
-            end = Pos::new(p.line, p.col + char_len(parts[0]));
-        } else {
-            let line = &mut self.lines[p.line];
-            line.push_str(parts[0]);
-            let last = parts[parts.len() - 1];
-            let mut at = p.line + 1;
-            for mid in &parts[1..parts.len() - 1] {
-                self.lines.insert(at, mid.to_string());
-                at += 1;
-            }
-            let last_line = format!("{last}{tail}");
-            self.lines.insert(at, last_line);
-            end = Pos::new(at, char_len(last));
-        }
-        // Keep `end` valid even if the buffer changed shape.
-        end = self.clamp(end);
-        end
+        let at = self.pos_byte(p);
+        self.table.insert(at, text);
+        self.refresh();
+        self.clamp(advance(p, text))
     }
 
     /// Text between `a` and `b` (order-insensitive, clamped).
@@ -175,21 +194,8 @@ impl TextBuffer {
         if a == b {
             return String::new();
         }
-        if a.line == b.line {
-            let line = self.line(a.line);
-            let lo = byte_of(line, a.col);
-            let hi = byte_of(line, b.col);
-            return line[lo..hi].to_string();
-        }
-        let mut out = String::new();
-        out.push_str(&self.line(a.line)[byte_of(self.line(a.line), a.col)..]);
-        out.push('\n');
-        for line in a.line + 1..b.line {
-            out.push_str(self.line(line));
-            out.push('\n');
-        }
-        out.push_str(&self.line(b.line)[..byte_of(self.line(b.line), b.col)]);
-        out
+        let bytes = self.table.range_bytes(self.pos_byte(a), self.pos_byte(b));
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Delete between `a` and `b` (order-insensitive); returns the
@@ -202,19 +208,9 @@ impl TextBuffer {
             return String::new();
         }
         let removed = self.slice(a, b);
-        if a.line == b.line {
-            let line = &mut self.lines[a.line];
-            let lo = byte_of(line, a.col);
-            let hi = byte_of(line, b.col);
-            line.replace_range(lo..hi, "");
-        } else {
-            let tail_off = byte_of(&self.lines[b.line], b.col);
-            let head_off = byte_of(&self.lines[a.line], a.col);
-            let tail = self.lines[b.line].split_off(tail_off);
-            let _head = self.lines[a.line].split_off(head_off);
-            self.lines[a.line].push_str(&tail);
-            self.lines.drain(a.line + 1..=b.line);
-        }
+        let (sa, sb) = (self.pos_byte(a), self.pos_byte(b));
+        self.table.delete(sa, sb - sa);
+        self.refresh();
         removed
     }
 
@@ -231,12 +227,12 @@ impl TextBuffer {
     /// Inverse of [`TextBuffer::offset`].
     pub fn pos_at(&self, offset: usize) -> Pos {
         let mut left = offset;
-        for (i, line) in self.lines.iter().enumerate() {
-            let n = char_len(line);
+        for i in 0..self.line_count() {
+            let n = self.line_len(i);
             if left <= n {
                 return Pos::new(i, left);
             }
-            left -= n + 1; // newline
+            left -= n + 1;
         }
         self.doc_end()
     }
@@ -249,7 +245,6 @@ impl TextBuffer {
     /// Start of the word (or punctuation/space run) before `p`.
     pub fn word_left(&self, p: Pos) -> Pos {
         let mut cur = self.clamp(p);
-        // Skip whitespace first.
         while cur.col > 0 || cur.line > 0 {
             match self.char_at(self.prev_pos(cur)) {
                 Some(c) if c.is_whitespace() => cur = self.prev_pos(cur),
@@ -388,7 +383,6 @@ mod tests {
     #[test]
     fn unicode_columns() {
         let mut b = TextBuffer::from_text("héllo\nwörld");
-        // col 2 is after 'é'
         assert_eq!(b.slice(p(0, 1), p(0, 3)), "él");
         b.delete(p(0, 1), p(0, 2));
         assert_eq!(b.to_text(), "hllo\nwörld");
@@ -422,5 +416,64 @@ mod tests {
         assert_eq!(b.next_pos(p(0, 2)), p(1, 0));
         assert_eq!(b.prev_pos(p(1, 0)), p(0, 2));
         assert_eq!(b.next_pos(p(1, 1)), p(1, 1));
+    }
+
+    #[test]
+    fn line_access() {
+        let b = TextBuffer::from_text("one\ntwö\nthree");
+        assert_eq!(&*b.line(1), "twö");
+        assert_eq!(b.line_len(1), 3);
+        assert_eq!(b.line_count(), 3);
+        assert_eq!(&*b.line(99), "");
+        assert_eq!(b.char_count(), 13);
+    }
+
+    #[test]
+    fn many_edits_stay_consistent() {
+        let mut b = TextBuffer::from_text("start");
+        let mut model = "start".to_string();
+        let mut seed: u64 = 7;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for _ in 0..100 {
+            if model.is_empty() || rnd(3) != 0 {
+                let off = rnd(b.char_count() + 1);
+                let at = b.pos_at(off);
+                let txt = ["x", "\n", "ab\ncd", " é"][rnd(4)];
+                b.insert(at, txt);
+                let bp = byte_pos(&model, at);
+                model.insert_str(bp, txt);
+            } else {
+                let off = rnd(b.char_count());
+                let n = rnd(b.char_count() - off) + 1;
+                let a = b.pos_at(off);
+                let bb = b.pos_at(off + n);
+                b.delete(a, bb);
+                let s = byte_pos(&model, a);
+                let e = byte_pos(&model, bb);
+                model.replace_range(s..e, "");
+            }
+            assert_eq!(b.to_text(), model);
+        }
+    }
+
+    /// Byte offset of a char-based position in a model string.
+    fn byte_pos(s: &str, pos: Pos) -> usize {
+        let mut chars = 0;
+        for (line, text) in s.split('\n').enumerate() {
+            if line == pos.line {
+                let col = pos.col.min(text.chars().count());
+                return chars
+                    + text
+                        .char_indices()
+                        .nth(col)
+                        .map(|(b, _)| b)
+                        .unwrap_or(text.len());
+            }
+            chars += text.len() + 1; // byte offset, not chars
+        }
+        s.len()
     }
 }

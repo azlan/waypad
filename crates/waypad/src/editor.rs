@@ -108,7 +108,7 @@ pub fn display_col(line: &str, col: usize, tab_width: usize) -> usize {
 
 /// Display width of a whole line (tabs expanded).
 pub fn display_width(line: &str, tab_width: usize) -> usize {
-    display_col(line, char_len(line), tab_width)
+    display_col(&line, char_len(&line), tab_width)
 }
 
 /// Char column nearest to a display column (inverse of `display_col`).
@@ -126,7 +126,7 @@ pub fn char_col_at(line: &str, dc: usize, tab_width: usize) -> usize {
         }
         d += w;
     }
-    char_len(line)
+    char_len(&line)
 }
 
 /// Split an expanded line into visual rows of at most `cols` columns,
@@ -196,7 +196,7 @@ impl WrapCache {
         self.starts.push(0);
         let mut acc = 0usize;
         for line in 0..doc.len_lines() {
-            let expanded = expand_tabs(doc.buffer.line(line), tab_width);
+            let expanded = expand_tabs(&doc.buffer.line(line), tab_width);
             acc += wrap_ranges(&expanded, cols).len().max(1);
             self.starts.push(acc);
         }
@@ -223,8 +223,8 @@ impl WrapCache {
             return (0, 0);
         }
         let line = pos.line.min(self.starts.len() - 2);
-        let expanded = expand_tabs(doc.buffer.line(line), tab_width);
-        let dc = display_col(doc.buffer.line(line), pos.col, tab_width);
+        let expanded = expand_tabs(&doc.buffer.line(line), tab_width);
+        let dc = display_col(&doc.buffer.line(line), pos.col, tab_width);
         let ranges = wrap_ranges(&expanded, self.cols.max(1));
         let idx = ranges
             .iter()
@@ -242,7 +242,7 @@ impl WrapCache {
         if self.starts.len() <= 1 {
             return caret;
         }
-        let dc = display_col(doc.buffer.line(caret.line), caret.col, tab_width);
+        let dc = display_col(&doc.buffer.line(caret.line), caret.col, tab_width);
         let (row, row_start) = self.row_of_pos(doc, caret, tab_width);
         let goal = dc.saturating_sub(row_start);
         let target = if up {
@@ -257,11 +257,11 @@ impl WrapCache {
         };
         let (line, row_in_line) = self.line_of_row(target);
         let text = doc.buffer.line(line);
-        let expanded = expand_tabs(text, tab_width);
+        let expanded = expand_tabs(&text, tab_width);
         let ranges = wrap_ranges(&expanded, self.cols.max(1));
         let (s, e) = ranges.get(row_in_line).copied().unwrap_or((0, 0));
         let target_dc = (s + goal).min(e);
-        Pos::new(line, char_col_at(text, target_dc, tab_width))
+        Pos::new(line, char_col_at(&text, target_dc, tab_width))
     }
 
     /// Refresh after edits using the last known view width, then move.
@@ -400,7 +400,7 @@ impl WidthCache {
         }
         let mut max = 0;
         for i in 0..doc.len_lines() {
-            max = max.max(display_width(doc.buffer.line(i), tab_width));
+            max = max.max(display_width(&doc.buffer.line(i), tab_width));
         }
         self.revision = doc.revision;
         self.tab_width = tab_width;
@@ -508,8 +508,8 @@ pub fn ensure_visible(
         return;
     }
     let line = doc.buffer.line(doc.caret.line);
-    let expanded = expand_tabs(line, style.tab_width);
-    let dc = display_col(line, doc.caret.col, style.tab_width);
+    let expanded = expand_tabs(&line, style.tab_width);
+    let dc = display_col(&line, doc.caret.col, style.tab_width);
     let x = x_of_display(ui, &expanded, dc, style.font_size);
     if x < *scroll_x {
         *scroll_x = x;
@@ -539,22 +539,22 @@ pub fn pos_at_point(
         let cols = text_cols(ui, doc, rect, style);
         wrap.ensure(doc, cols, style.tab_width);
         let (l, row_in) = wrap.line_of_row(row);
-        let expanded = expand_tabs(doc.buffer.line(l), style.tab_width);
+        let expanded = expand_tabs(&doc.buffer.line(l), style.tab_width);
         let ranges = wrap_ranges(&expanded, cols);
         (l, ranges.get(row_in).copied())
     } else {
         (row.min(doc.len_lines().saturating_sub(1)), None)
     };
     let line_str = doc.buffer.line(line);
-    let expanded = expand_tabs(line_str, style.tab_width);
+    let expanded = expand_tabs(&line_str, style.tab_width);
     let target = (x - m.text_x + scroll_x).max(0.0);
     // Monotonic x per column: binary search the nearest char boundary.
-    let total = char_len(line_str);
+    let total = char_len(&line_str);
     let mut lo = 0usize;
     let mut hi = total;
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let dc = display_col(line_str, mid, style.tab_width);
+        let dc = display_col(&line_str, mid, style.tab_width);
         if x_of_display(ui, &expanded, dc, style.font_size) < target {
             lo = mid + 1;
         } else {
@@ -564,7 +564,7 @@ pub fn pos_at_point(
     let cand = lo;
     let prev = cand.saturating_sub(1);
     let xc = |c: usize| {
-        let dc = display_col(line_str, c, style.tab_width);
+        let dc = display_col(&line_str, c, style.tab_width);
         x_of_display(ui, &expanded, dc, style.font_size)
     };
     let col = if (xc(cand) - target).abs() <= (xc(prev) - target).abs() {
@@ -574,8 +574,8 @@ pub fn pos_at_point(
     };
     match row_range {
         Some((s, e)) => {
-            let dc = display_col(line_str, col, style.tab_width).clamp(s, e);
-            Pos::new(line, char_col_at(line_str, dc, style.tab_width))
+            let dc = display_col(&line_str, col, style.tab_width).clamp(s, e);
+            Pos::new(line, char_col_at(&line_str, dc, style.tab_width))
         }
         None => Pos::new(line, col),
     }
@@ -742,7 +742,7 @@ pub fn draw(
         let total = wrap.total_rows();
         for r in first_row..(first_row + count).min(total.max(1)) {
             let (line, row_in) = wrap.line_of_row(r);
-            let expanded = expand_tabs(doc.buffer.line(line), m.tab_width);
+            let expanded = expand_tabs(&doc.buffer.line(line), m.tab_width);
             let ranges = wrap_ranges(&expanded, cols);
             let (s, e) = ranges.get(row_in).copied().unwrap_or((0, 0));
             rows.push((
@@ -758,7 +758,7 @@ pub fn draw(
         let count = (rect.h / m.line_h).ceil() as usize + 1;
         let last = (first + count).min(doc.len_lines());
         for line in first..last {
-            let expanded = expand_tabs(doc.buffer.line(line), m.tab_width);
+            let expanded = expand_tabs(&doc.buffer.line(line), m.tab_width);
             rows.push((
                 line,
                 0,
@@ -774,7 +774,7 @@ pub fn draw(
     let _ = ui.ctx.clip();
     for (line_i, start, end, y, show_number) in rows {
         let line = doc.buffer.line(line_i);
-        let expanded = expand_tabs(line, m.tab_width);
+        let expanded = expand_tabs(&line, m.tab_width);
         let x_at =
             |ui: &Ui, dc: usize| m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
         if active && caret_lines.contains(&line_i) {
@@ -806,12 +806,12 @@ pub fn draw(
                 continue;
             }
             let ms = if line_i == mlo.line {
-                display_col(line, mlo.col, m.tab_width)
+                display_col(&line, mlo.col, m.tab_width)
             } else {
                 0
             };
             let me = if line_i == mhi.line {
-                display_col(line, mhi.col, m.tab_width)
+                display_col(&line, mhi.col, m.tab_width)
             } else {
                 char_len(&expanded)
             };
@@ -821,12 +821,12 @@ pub fn draw(
             let (lo, hi) = (*lo, *hi);
             if line_i >= lo.line && line_i <= hi.line {
                 let ss = if line_i == lo.line {
-                    display_col(line, lo.col, m.tab_width)
+                    display_col(&line, lo.col, m.tab_width)
                 } else {
                     0
                 };
                 let se = if line_i == hi.line {
-                    display_col(line, hi.col, m.tab_width)
+                    display_col(&line, hi.col, m.tab_width)
                 } else {
                     char_len(&expanded)
                 };
@@ -836,7 +836,7 @@ pub fn draw(
         if let Some((ba, bb)) = brackets {
             for bp in [ba, bb] {
                 if bp.line == line_i {
-                    let dc = display_col(line, bp.col, m.tab_width);
+                    let dc = display_col(&line, bp.col, m.tab_width);
                     if dc >= start && dc < end {
                         let x0 = x_at(ui, dc);
                         let x1 = x_at(ui, dc + 1);
@@ -853,9 +853,9 @@ pub fn draw(
             cache.reset_if_needed(syn_lang, doc.revision);
             cache.ensure_upto(&doc.buffer, line_i);
             let mut st = cache.start_state(line_i);
-            for (s, e, kind) in crate::syntax::lex_line(syn_lang, line, &mut st) {
-                let ds = display_col(line, s, m.tab_width).max(start);
-                let de = display_col(line, e.min(char_len(line)), m.tab_width).min(end);
+            for (s, e, kind) in crate::syntax::lex_line(syn_lang, &line, &mut st) {
+                let ds = display_col(&line, s, m.tab_width).max(start);
+                let de = display_col(&line, e.min(char_len(&line)), m.tab_width).min(end);
                 if ds >= de {
                     continue;
                 }
@@ -900,8 +900,8 @@ pub fn draw(
     if active && blink {
         for (i, cp) in doc.all_carets().iter().enumerate() {
             let line = doc.buffer.line(cp.line);
-            let expanded = expand_tabs(line, m.tab_width);
-            let dc = display_col(line, cp.col, m.tab_width);
+            let expanded = expand_tabs(&line, m.tab_width);
+            let dc = display_col(&line, cp.col, m.tab_width);
             let row = if style.word_wrap {
                 wrap.row_of_pos(doc, *cp, m.tab_width).0
             } else {
