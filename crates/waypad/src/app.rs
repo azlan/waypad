@@ -615,15 +615,24 @@ impl App {
 
     // ---- active document ----
 
+    /// Document of any tab, by pane and tab index. This is the single
+    /// access point a shared-document store (DocId) would resolve.
+    pub fn tab_doc(&self, pane: usize, tab: usize) -> Option<&Document> {
+        Some(&self.panes.get(pane)?.tabs.get(tab)?.doc)
+    }
+
+    pub fn tab_doc_mut(&mut self, pane: usize, tab: usize) -> Option<&mut Document> {
+        Some(&mut self.panes.get_mut(pane)?.tabs.get_mut(tab)?.doc)
+    }
+
     pub fn active_doc(&self) -> Option<&Document> {
-        let pane = self.panes.get(self.active_pane)?;
-        Some(&pane.tabs.get(pane.active)?.doc)
+        let tab = self.panes.get(self.active_pane)?.active;
+        self.tab_doc(self.active_pane, tab)
     }
 
     pub fn active_doc_mut(&mut self) -> Option<&mut Document> {
-        let pane = self.panes.get_mut(self.active_pane)?;
-        let i = pane.active;
-        Some(&mut pane.tabs.get_mut(i)?.doc)
+        let tab = self.panes.get(self.active_pane)?.active;
+        self.tab_doc_mut(self.active_pane, tab)
     }
 
     // ---- tab / pane operations ----
@@ -5236,6 +5245,23 @@ mod tests {
         app.find.match_case = true;
         app.exec_action(Action::ReplaceAllDocs);
         assert_eq!(app.panes[0].tabs[0].doc.text(), "X bar X");
+    }
+
+    #[test]
+    fn tab_accessors_resolve_documents() {
+        let store = temp_store("acc");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("one");
+        app.new_tab_in(0);
+        app.active_doc_mut().unwrap().insert("two");
+        assert_eq!(app.tab_doc(0, 0).unwrap().text(), "one");
+        assert_eq!(app.tab_doc(0, 1).unwrap().text(), "two");
+        assert_eq!(app.active_doc().unwrap().text(), "two");
+        // The caret of tab 0 sits at the end after typing "one".
+        app.tab_doc_mut(0, 0).unwrap().insert("!");
+        assert_eq!(app.tab_doc(0, 0).unwrap().text(), "one!");
+        assert!(app.tab_doc(9, 0).is_none());
+        assert!(app.tab_doc_mut(0, 9).is_none());
     }
 
     #[test]
