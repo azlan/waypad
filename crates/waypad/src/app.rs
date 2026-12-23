@@ -255,7 +255,10 @@ struct FrameCtx<'a> {
     press_double: bool,
     shift: bool,
     ctrl: bool,
+    alt: bool,
     left_down: bool,
+    middle_down: bool,
+    column: &'a mut Option<(Pos, Pos)>,
     blink: bool,
     active_pane: usize,
     modal: bool,
@@ -427,6 +430,9 @@ impl App {
             conn_stored: None,
             qh_stored: None,
             chord: None,
+            alt_down: false,
+            middle_down: false,
+            column_drag: None,
             session_lock: lock,
             persist_enabled,
             sb_drag: None,
@@ -1789,6 +1795,7 @@ impl App {
             let mut selecting = self.selecting;
             let mut pending = self.pending_ensure;
             let mut sb_drag = self.sb_drag;
+            let mut column_drag = self.column_drag;
             let active_pane = self.active_pane;
             let blink = self.blink_visible;
             let shift = self.shift_down;
@@ -1804,7 +1811,10 @@ impl App {
                     press_double,
                     shift,
                     ctrl: self.ctrl_down,
+                    alt: self.alt_down,
                     left_down,
+                    middle_down: self.middle_down,
+                    column: &mut column_drag,
                     blink,
                     active_pane,
                     modal,
@@ -1817,6 +1827,7 @@ impl App {
             self.selecting = selecting;
             self.pending_ensure = pending;
             self.sb_drag = sb_drag;
+            self.column_drag = column_drag;
             if ui.st.release.is_some() {
                 self.selecting = None;
             }
@@ -2595,6 +2606,24 @@ fn draw_pane(
         }
         // Click / drag selection.
         if !fcx.modal {
+            if let Some((mx, my)) = ui.st.middle_press {
+                if editor_rect.contains(mx, my) {
+                    let pos = editor::pos_at_point(
+                        ui,
+                        &tab.doc,
+                        editor_rect,
+                        tab.scroll,
+                        tab.scroll_x,
+                        style,
+                        &mut tab.wrap,
+                        mx,
+                        my,
+                    );
+                    *fcx.column = Some((pos, pos));
+                    tab.doc.set_column_selection(pos, pos);
+                    *fcx.selecting = Some((pane_idx, i));
+                }
+            }
             let mut press: Option<(f64, f64)> = None;
             if let Some((px, py)) = ui.st.press {
                 if editor_rect.contains(px, py) && !ui.st.press_claimed && !ui.st.blocked(px, py) {
@@ -2615,7 +2644,10 @@ fn draw_pane(
                     px,
                     py,
                 );
-                if fcx.ctrl {
+                if fcx.alt {
+                    *fcx.column = Some((pos, pos));
+                    tab.doc.set_column_selection(pos, pos);
+                } else if fcx.ctrl {
                     tab.doc.add_cursor(pos, None);
                 } else if fcx.press_double {
                     tab.doc.select_word_at(pos);
@@ -2634,44 +2666,71 @@ fn draw_pane(
                 );
                 ui.st.focus = None;
             }
-            // Drag: extend the selection, auto-scrolling at the edges.
-            if fcx.left_down && *fcx.selecting == Some((pane_idx, i)) {
-                let (px, py) = ui.st.pointer;
-                let m = editor::metrics(ui, &tab.doc, editor_rect, style);
-                if py < editor_rect.y {
-                    tab.scroll = (tab.scroll - m.line_h).max(0.0);
-                } else if py > editor_rect.bottom() {
-                    tab.scroll += m.line_h;
-                    editor::clamp_scroll(
+            // Drag: column selection first, then normal selection.
+            if (fcx.left_down || fcx.middle_down) && *fcx.selecting == Some((pane_idx, i)) {
+                if let Some((anchor, _)) = *fcx.column {
+                    let (px, py) = ui.st.pointer;
+                    let pos = editor::pos_at_point(
+                        ui,
+                        &tab.doc,
+                        editor_rect,
+                        tab.scroll,
+                        tab.scroll_x,
+                        style,
+                        &mut tab.wrap,
+                        px,
+                        py,
+                    );
+                    *fcx.column = Some((anchor, pos));
+                    tab.doc.set_column_selection(anchor, pos);
+                    editor::ensure_visible(
                         ui,
                         &tab.doc,
                         editor_rect,
                         &mut tab.scroll,
+                        &mut tab.scroll_x,
+                        style,
+                        &mut tab.wrap,
+                    );
+                    ui.st.focus = None;
+                } else if fcx.left_down {
+                    let (px, py) = ui.st.pointer;
+                    let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+                    if py < editor_rect.y {
+                        tab.scroll = (tab.scroll - m.line_h).max(0.0);
+                    } else if py > editor_rect.bottom() {
+                        tab.scroll += m.line_h;
+                        editor::clamp_scroll(
+                            ui,
+                            &tab.doc,
+                            editor_rect,
+                            &mut tab.scroll,
+                            style,
+                            &mut tab.wrap,
+                        );
+                    }
+                    let pos = editor::pos_at_point(
+                        ui,
+                        &tab.doc,
+                        editor_rect,
+                        tab.scroll,
+                        tab.scroll_x,
+                        style,
+                        &mut tab.wrap,
+                        px,
+                        py,
+                    );
+                    tab.doc.click_caret(pos, true);
+                    editor::ensure_visible(
+                        ui,
+                        &tab.doc,
+                        editor_rect,
+                        &mut tab.scroll,
+                        &mut tab.scroll_x,
                         style,
                         &mut tab.wrap,
                     );
                 }
-                let pos = editor::pos_at_point(
-                    ui,
-                    &tab.doc,
-                    editor_rect,
-                    tab.scroll,
-                    tab.scroll_x,
-                    style,
-                    &mut tab.wrap,
-                    px,
-                    py,
-                );
-                tab.doc.click_caret(pos, true);
-                editor::ensure_visible(
-                    ui,
-                    &tab.doc,
-                    editor_rect,
-                    &mut tab.scroll,
-                    &mut tab.scroll_x,
-                    style,
-                    &mut tab.wrap,
-                );
             }
         }
         let active = is_focused_pane && is_current && !fcx.modal;

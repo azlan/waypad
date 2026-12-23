@@ -87,6 +87,33 @@ impl Document {
         self.mergeable = false;
     }
 
+    /// Rectangular selection: one cursor per line between `anchor`
+    /// and `current`, each selecting the same column span (clamped to
+    /// short lines). Typing then edits every row - column editing.
+    pub fn set_column_selection(&mut self, anchor: Pos, current: Pos) {
+        let lo_line = anchor.line.min(current.line);
+        let hi_line = anchor.line.max(current.line);
+        let lo_col = anchor.col.min(current.col);
+        let hi_col = anchor.col.max(current.col);
+        self.extra_cursors.clear();
+        let mut first = true;
+        for line in lo_line..=hi_line {
+            let a = Pos::new(line, lo_col.min(self.buffer.line_len(line)));
+            let b = Pos::new(line, hi_col.min(self.buffer.line_len(line)));
+            if first {
+                self.anchor = Some(a);
+                self.caret = b;
+                first = false;
+            } else {
+                self.extra_cursors.push(Cursor {
+                    caret: b,
+                    anchor: Some(a),
+                });
+            }
+        }
+        self.mergeable = false;
+    }
+
     /// Paste text at every cursor, distributing clipboard lines the
     /// way Sublime does: one line per cursor when the counts match,
     /// contiguous chunks when there are more lines, cycling when
@@ -500,6 +527,30 @@ mod tests {
         assert_eq!(d.cursor_count(), 3);
         let last = d.extra_cursors.iter().map(|c| c.caret).max().unwrap();
         assert_eq!(last, p(0, 15));
+    }
+
+    #[test]
+    fn column_selection_and_edit() {
+        let mut d = Document::from_text("t", "abcdef\nxy\nabc", None);
+        d.set_column_selection(p(0, 2), p(2, 4));
+        assert_eq!(d.cursor_count(), 3);
+        // Clamped to line lengths: "xy" has 2 chars, so its range is
+        // empty (not listed) and "abc"'s end clamps to col 3.
+        assert_eq!(
+            d.all_selections(),
+            vec![(p(0, 2), p(0, 4)), (p(2, 2), p(2, 3))]
+        );
+        d.insert("Z");
+        assert_eq!(d.text(), "abZef\nxyZ\nabZ");
+    }
+
+    #[test]
+    fn column_selection_upwards_normalizes() {
+        let mut d = Document::from_text("t", "1234\n1234", None);
+        d.set_column_selection(p(1, 3), p(0, 1));
+        assert_eq!(d.cursor_count(), 2);
+        assert_eq!(d.all_selections()[0], (p(0, 1), p(0, 3)));
+        assert_eq!(d.all_selections()[1], (p(1, 1), p(1, 3)));
     }
 
     #[test]

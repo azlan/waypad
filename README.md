@@ -60,10 +60,12 @@ cursors (chunks when there are more lines, cycling when fewer), copy
 joins the selections with newlines, every multi-edit is one undo step,
 Esc collapses back to a single cursor.
 
-Not implemented yet: rectangular/column selection (middle-drag or
-Alt+drag), Ctrl+U soft-undo of individual selections, per-cursor
-independent scrolling, and other Ctrl+K chords (e.g. Ctrl+K Ctrl+U
-uppercase).
+Rectangular/column selection is available with Alt+drag or
+middle-drag: one cursor per row, typing edits every row.
+
+Not implemented yet: Ctrl+U soft-undo of individual selections,
+per-cursor independent scrolling, and other Ctrl+K chords (e.g.
+Ctrl+K Ctrl+U uppercase).
 
 ## Keyboard shortcuts
 

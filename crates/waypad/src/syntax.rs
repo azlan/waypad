@@ -730,7 +730,6 @@ pub fn lex_line(lang: Lang, line: &str, st: &mut LexState) -> Vec<(usize, usize,
         // Preprocessor directive.
         if sp.preproc_hash && c == '#' && chars[..i].iter().all(|ch| ch.is_whitespace()) {
             out.push((i, len, TokenKind::Preproc));
-            i = len;
             break;
         }
         // Number.

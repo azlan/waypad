@@ -170,6 +170,10 @@ pub struct App {
     pub qh_stored: Option<QueueHandle<App>>,
     /// First key of a pending chord (Ctrl+K ...).
     pub chord: Option<u32>,
+    pub alt_down: bool,
+    pub middle_down: bool,
+    /// Active column selection: (anchor, current).
+    pub column_drag: Option<(Pos, Pos)>,
     /// Held for the process lifetime: the session-state flock.
     pub session_lock: Option<File>,
     /// False when another instance owns the state (or --no-session).
@@ -985,6 +989,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     );
                     state.shift_down = kbd.shift_mask != 0 && m & kbd.shift_mask != 0;
                     state.ctrl_down = kbd.ctrl_mask != 0 && m & kbd.ctrl_mask != 0;
+                    state.alt_down = kbd.alt_mask != 0 && m & kbd.alt_mask != 0;
                 }
             }
             wl_keyboard::Event::Key {
@@ -1144,6 +1149,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             state.ui.on_right_press(x, y);
                         } else if button == 0x112 {
                             state.ui.on_middle_press(x, y);
+                            state.middle_down = true;
                         }
                         state.update_pointer_cursor(pointer, conn, qh, true);
                     }
@@ -1152,6 +1158,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         state.left_down = false;
                         state.dragging_split = None;
                         state.sb_drag = None;
+                        state.column_drag = None;
+                    }
+                    WEnum::Value(wl_pointer::ButtonState::Released) if button == 0x112 => {
+                        state.middle_down = false;
+                        state.column_drag = None;
                     }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {}
                     _ => {}
