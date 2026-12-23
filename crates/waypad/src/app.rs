@@ -5362,7 +5362,16 @@ fn draw_find_bar(
         13.0,
         ui.st.palette.text,
     );
-    let f = Rect::new(56.0, y, 200.0, 24.0);
+    // Fields start after the widest row label: "Replace:" at 13pt
+    // is wider than the old fixed 56px column and was overdrawn by
+    // its field.
+    let field_x =
+        8.0 + ui.measure("Replace:", FontKind::Sans, 13.0).max(ui.measure(
+            "Find:",
+            FontKind::Sans,
+            13.0,
+        )) + 8.0;
+    let f = Rect::new(field_x, y, 200.0, 24.0);
     if ui.text_field("find_q", f, &mut find.query, true) == FieldOutcome::Submitted {
         actions.push(if find.in_files {
             Action::RunFindInFiles
@@ -5441,7 +5450,7 @@ fn draw_find_bar(
             13.0,
             ui.st.palette.text,
         );
-        let f2 = Rect::new(56.0, y2, 420.0, 24.0);
+        let f2 = Rect::new(field_x, y2, 420.0, 24.0);
         ui.text_field("find_dir", f2, &mut find.dir, true);
         if ui.button(
             "find_all",
@@ -5461,7 +5470,7 @@ fn draw_find_bar(
             13.0,
             ui.st.palette.text,
         );
-        let f2 = Rect::new(56.0, y2, 240.0, 24.0);
+        let f2 = Rect::new(field_x, y2, 240.0, 24.0);
         if ui.text_field("find_r", f2, &mut find.replacement, true) == FieldOutcome::Submitted {
             actions.push(Action::ReplaceOne);
         }
@@ -6700,6 +6709,44 @@ mod tests {
         surf.write_to_png(&mut f).unwrap();
         // The find highlights must be in the cache after the draw.
         assert!(!app.find_matches.is_empty(), "expected find highlights");
+    }
+
+    /// The "Replace:" label is wider than the old fixed field
+    /// column, so the replace field overdrew its last characters.
+    /// The field must start after the measured label width.
+    #[test]
+    fn replace_label_not_clipped_by_field() {
+        let store = temp_store("findrepllabel");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("alpha beta\n");
+        app.find.open = true;
+        app.find.replace = true;
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        // The replace field is the lowest registered text rect.
+        let field = app
+            .ui
+            .text_rects
+            .iter()
+            .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
+            .expect("replace field registered")
+            .clone();
+        let label_w = {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).unwrap();
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let mut st = crate::ui::UiState::new();
+            let ui = Ui::new(&ctx, &mut st);
+            ui.measure("Replace:", FontKind::Sans, 13.0)
+        };
+        assert!(
+            field.x >= 8.0 + label_w + 4.0,
+            "replace field at {} clips label ({}px wide)",
+            field.x,
+            label_w
+        );
     }
 
     /// Find-bar checkboxes are sized from their measured labels:
