@@ -763,17 +763,43 @@ impl App {
         self.caret_snap = None;
         self.front_idx = None;
         self.buf_valid = [false, false];
-        let path = std::env::temp_dir().join(format!("waypad-{}.img", std::process::id()));
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-        else {
-            return;
+        // Anonymous in-memory file for the pool: a predictable
+        // /tmp name could be pre-created as a symlink and truncated
+        // by us (or clobbered by another instance).
+        let memfd = {
+            let name = std::ffi::CString::new("waypad-shm").unwrap();
+            let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+            if fd >= 0 {
+                Some(unsafe { File::from_raw_fd(fd) })
+            } else {
+                None
+            }
         };
-        let _ = std::fs::remove_file(&path);
+        let file = match memfd {
+            Some(f) => f,
+            None => {
+                // No memfd: a unique name created with O_EXCL, which
+                // never follows or reuses an existing entry.
+                let path = std::env::temp_dir().join(format!(
+                    "waypad-{}-{:x}.img",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                else {
+                    return;
+                };
+                let _ = std::fs::remove_file(&path);
+                file
+            }
+        };
         let one = (bw * bh * 4) as u64;
         if file.set_len(one * 2).is_err() {
             return;
@@ -889,7 +915,14 @@ impl App {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         let mut idle = 0;
+        // Bounded wait: a clipboard owner that never writes must not
+        // freeze the event loop for seconds. The request may still be
+        // queued, so flush on every idle poll.
+        let deadline = Instant::now() + Duration::from_millis(500);
         for _ in 0..400 {
+            if Instant::now() >= deadline {
+                break;
+            }
             let mut pfd = libc::pollfd {
                 fd: rd.as_fd().as_raw_fd(),
                 events: libc::POLLIN,
@@ -909,6 +942,8 @@ impl App {
                 if idle > 3 {
                     break;
                 }
+                // The receive request may still be queued.
+                let _ = conn.flush();
             }
         }
         if out.is_empty() {

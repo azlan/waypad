@@ -35,10 +35,6 @@ pub const HUGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Bytes read for the bounded read-only preview used when a huge file
 /// cannot be mapped.
 pub const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
-/// Cap on a mapped document's add buffer for journal backups:
-/// beyond this a journal would cost as much as the text backup
-/// it replaces, so backup is skipped (as before journals).
-pub const JOURNAL_MAX_ADD_BYTES: u64 = 256 * 1024 * 1024;
 pub const STATUS_H: f64 = 24.0;
 pub const SPLIT_GAP: f64 = 8.0;
 
@@ -887,9 +883,47 @@ impl App {
             } else {
                 base
             };
-            let mut doc = Document::from_text(id, &r.text, None);
+            let ts = r.tab.clone();
+            let path = ts
+                .as_ref()
+                .and_then(|t| t.path.clone())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
+            let mut doc = if r
+                .data
+                .starts_with(waypad_core::piece_table::JOURNAL_MAGIC)
+            {
+                // A journal is only meaningful replayed over the file
+                // it was taken against (checked by apply_journal).
+                let Some(p) = path.filter(|p| p.exists()) else {
+                    continue;
+                };
+                let Ok(mut d) = Document::open_mapped(id, &p) else {
+                    continue;
+                };
+                if !d.apply_journal(&r.data) {
+                    continue;
+                }
+                d
+            } else {
+                let Ok(text) = String::from_utf8(r.data.clone()) else {
+                    continue;
+                };
+                Document::from_text(id, &text, path)
+            };
+            if let Some(t) = &ts {
+                doc.line_ending = parse_le(&t.line_ending);
+                doc.encoding = waypad_core::Encoding::from_key(&t.encoding);
+                doc.bom = t.bom;
+                doc.untitled_title = if t.title.is_empty() {
+                    "recovered".to_string()
+                } else {
+                    t.title.clone()
+                };
+            } else {
+                doc.untitled_title = "recovered".to_string();
+            }
             doc.dirty = true;
-            doc.untitled_title = "recovered".to_string();
             let doc_id = self.docs.add(doc);
             let tab = Tab {
                 doc_id,
@@ -4395,17 +4429,18 @@ fn sync_tab_backups(
                 let since = tab.last_backup.map(|t| t.elapsed());
                 let due = !throttle || backup_allowed(tab.large, since);
                 if due && (tab.backup.is_none() || tab.backup_rev != tab.doc(&docs).revision) {
-                    // Mapped (huge) documents back up as a journal —
-                    // piece list + add buffer — instead of rewriting
+                    // Mapped (huge) documents back up as a journal -
+                    // piece list + add buffer - instead of rewriting
                     // gigabytes of text on every autosave settle; a
                     // restart replays it over the file as-is on disk.
+                    // Always journaled: a size cap here would leave the
+                    // edits with no backup at all, because a full-text
+                    // backup at that size is never taken either.
                     // Huge non-mapped documents still skip backups.
                     let mapped = tab.doc(&docs).mapped;
-                    let journal_ok =
-                        mapped && tab.doc(&docs).journal_add_len() as u64 <= JOURNAL_MAX_ADD_BYTES;
-                    if journal_ok || tab.doc(&docs).buffer.byte_len() as u64 <= HUGE_FILE_BYTES {
+                    if mapped || tab.doc(&docs).buffer.byte_len() as u64 <= HUGE_FILE_BYTES {
                         if let Ok(name) = store.write_backup_with(&tab.doc(&docs).id, |f| {
-                            if journal_ok {
+                            if mapped {
                                 tab.doc(&docs).write_journal_to(f)
                             } else {
                                 tab.doc(&docs).write_text_to(f)

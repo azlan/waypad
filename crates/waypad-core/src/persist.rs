@@ -101,8 +101,14 @@ pub struct BackupFile {
 #[derive(Clone, Debug)]
 pub struct Recovered {
     pub name: String,
-    pub text: String,
+    /// Backup bytes: UTF-8 document text, or a piece journal (see
+    /// `piece_table::JOURNAL_MAGIC`).
+    pub data: Vec<u8>,
     pub modified: Option<SystemTime>,
+    /// The owning session's tab record, when there is one: a
+    /// recovered buffer keeps its path, title and encoding instead of
+    /// coming back anonymous. A journal needs the path to replay.
+    pub tab: Option<crate::session::TabSession>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,8 +183,10 @@ impl Store {
     }
 
     /// Recover buffers left behind by instances that died without a
-    /// clean exit (their namespace is still on disk). Dead namespaces
-    /// are removed after reading; live ones are untouched.
+    /// clean exit (their namespace is still on disk). The instance's
+    /// own session tells what each backup was (path, title, journal),
+    /// so its tabs come back with their identity. Dead namespaces are
+    /// removed after reading; live ones are untouched.
     pub fn recover_dead_instances(&self) -> Vec<Recovered> {
         let mut out = Vec::new();
         for pid in self.instance_pids() {
@@ -186,23 +194,26 @@ impl Store {
                 continue;
             }
             let inst = self.instance(pid);
+            let mut known: std::collections::HashMap<String, crate::session::TabSession> =
+                std::collections::HashMap::new();
+            if let Some(s) = inst.load_session() {
+                for pane in &s.panes {
+                    for tab in &pane.tabs {
+                        if let Some(b) = &tab.backup {
+                            known.insert(b.clone(), tab.clone());
+                        }
+                    }
+                }
+            }
             if let Ok(list) = inst.list_backups() {
                 for f in list {
-                    // Journal backups need their original file to
-                    // replay against; an orphaned one cannot be
-                    // recovered as text (its session reference is
-                    // the restore path for journals).
-                    if let Ok(bytes) = inst.read_backup_bytes(&f.name) {
-                        if bytes.starts_with(crate::piece_table::JOURNAL_MAGIC) {
-                            continue;
-                        }
-                        if let Ok(text) = String::from_utf8(bytes) {
-                            out.push(Recovered {
-                                name: f.name,
-                                text,
-                                modified: f.modified,
-                            });
-                        }
+                    if let Ok(data) = inst.read_backup_bytes(&f.name) {
+                        out.push(Recovered {
+                            name: f.name.clone(),
+                            data,
+                            modified: f.modified,
+                            tab: known.remove(&f.name),
+                        });
                     }
                 }
             }
@@ -433,17 +444,18 @@ impl Store {
                 continue;
             }
             // Journals are skipped for the same reason as in
-            // `recover_dead_instances`: without the original file
-            // they cannot become a text tab.
+            // `recover_orphans`: without the original file they
+            // cannot become a text tab.
             if let Ok(bytes) = self.read_backup_bytes(&f.name) {
                 if bytes.starts_with(crate::piece_table::JOURNAL_MAGIC) {
                     continue;
                 }
-                if let Ok(text) = String::from_utf8(bytes) {
+                if String::from_utf8(bytes.clone()).is_ok() {
                     out.push(Recovered {
                         name: f.name,
-                        text,
+                        data: bytes,
                         modified: f.modified,
+                        tab: None,
                     });
                 }
             }
@@ -580,7 +592,7 @@ mod tests {
         let recovered = store.recover_orphans(&keep).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].name, orphan);
-        assert_eq!(recovered[0].text, "lost tab");
+        assert_eq!(recovered[0].data, b"lost tab");
         // Referenced backup untouched by recovery; cleanup removes
         // only the unreferenced one.
         assert_eq!(store.read_backup(&referenced).unwrap(), "tab a");
@@ -623,10 +635,24 @@ mod tests {
     fn dead_instance_recovery() {
         let base = Store::new(temp_paths("dead")).unwrap();
         let dead = base.instance(999_999_999);
-        dead.write_backup("x", "lost text").unwrap();
+        let name = dead.write_backup("x", "lost text").unwrap();
+        // The dead instance's own session says what that backup was.
+        let mut s = Session::default();
+        s.panes[0].tabs.push(TabSession {
+            id: "x".into(),
+            path: Some("/tmp/lost.txt".into()),
+            title: "lost.txt".into(),
+            backup: Some(name),
+            dirty: true,
+            ..TabSession::default()
+        });
+        dead.save_session(&s).unwrap();
         let rec = base.recover_dead_instances();
         assert_eq!(rec.len(), 1);
-        assert_eq!(rec[0].text, "lost text");
+        assert_eq!(rec[0].data, b"lost text");
+        let tab = rec[0].tab.as_ref().expect("identity from the dead session");
+        assert_eq!(tab.path.as_deref(), Some("/tmp/lost.txt"));
+        assert_eq!(tab.title, "lost.txt");
         // Namespace removed: nothing left to recover.
         assert!(base.recover_dead_instances().is_empty());
         // A live instance is left alone.
