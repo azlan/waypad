@@ -6545,6 +6545,267 @@ mod tests {
     }
 
     #[test]
+    fn nul_bytes_in_text_do_not_crash_draw() {
+        // Files and pastes can contain NUL characters; cairo's
+        // text calls panic on them (NUL-terminated strings), so
+        // the toolkit swaps them for U+FFFD when measuring and
+        // drawing. Regression: opening such a file aborted.
+        let store = temp_store("nultext");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("a\0b\0c\nsecond\0line\n");
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 600.0);
+            // Caret onto a NUL line, past the NUL: exercises the
+            // ensure_visible measurement path too.
+            app.active_doc_mut().unwrap().caret = Pos::new(1, 8);
+            app.draw_frame(&ctx, 800.0, 600.0);
+        }
+        // The text itself is untouched in the buffer.
+        assert_eq!(app.active_doc().unwrap().text(), "a\0b\0c\nsecond\0line\n");
+        // Non-ASCII present too, so x_of_display measures instead
+        // of using the ASCII fast path.
+        app.active_doc_mut().unwrap().insert("héllo\0wörld");
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 600.0);
+        }
+    }
+
+    /// Seeded random-input fuzz: drives pointer presses, widget
+    /// keys, actions and document edits in random order at random
+    /// window sizes (including tiny ones), asserting pane/tab and
+    /// caret-bound invariants after every step. Any panic fails
+    /// the test. Fixed seeds keep the run deterministic; the PRNG
+    /// is a tiny xorshift so the test needs no extra dependencies.
+    #[test]
+    fn randomized_input_fuzz_keeps_invariants() {
+        use waypad_core::Movement;
+        use xkbcommon::xkb::keysyms::{
+            KEY_BackSpace, KEY_Delete, KEY_Down, KEY_Escape, KEY_Return,
+        };
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let sizes: [(f64, f64); 6] = [
+            (900.0, 650.0),
+            (800.0, 600.0),
+            (320.0, 200.0),
+            (60.0, 40.0),
+            (33.0, 17.0),
+            (480.0, 300.0),
+        ];
+        for seed in 1..=8u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+            let store = temp_store(&format!("fuzz{seed}"));
+            let mut app = App::new(store, false, true, &[]);
+            app.active_doc_mut()
+                .unwrap()
+                .insert("alpha beta\ngamma delta\nepsilon");
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 650).unwrap();
+            let (mut w, mut h) = sizes[rng.below(sizes.len() as u64) as usize];
+            let moves = [
+                Movement::Left,
+                Movement::Right,
+                Movement::Up,
+                Movement::Down,
+                Movement::WordLeft,
+                Movement::WordRight,
+                Movement::Home,
+                Movement::End,
+                Movement::DocStart,
+                Movement::DocEnd,
+            ];
+            for _step in 0..400 {
+                match rng.below(11) {
+                    0 => {
+                        if let Some(doc) = app.active_doc_mut() {
+                            match rng.below(4) {
+                                0 => doc.insert("x"),
+                                1 => doc.insert("\n"),
+                                2 => {
+                                    doc.backspace();
+                                }
+                                _ => {
+                                    doc.delete_forward();
+                                }
+                            }
+                        }
+                    }
+                    1 => {
+                        if let Some(doc) = app.active_doc_mut() {
+                            let m = moves[rng.below(moves.len() as u64) as usize];
+                            doc.move_caret(m, rng.below(2) == 0, 5);
+                        }
+                    }
+                    2 => {
+                        if let Some(doc) = app.active_doc_mut() {
+                            match rng.below(4) {
+                                0 => {
+                                    doc.undo();
+                                }
+                                1 => {
+                                    doc.redo();
+                                }
+                                2 => doc.select_all(),
+                                _ => {
+                                    doc.delete_selection();
+                                }
+                            }
+                        }
+                    }
+                    3 => {
+                        let (x, y) = (
+                            rng.below(w.max(1.0) as u64) as f64,
+                            rng.below(h.max(1.0) as u64) as f64,
+                        );
+                        app.left_down = true;
+                        app.on_pointer_press(x, y, rng.below(4) == 0);
+                        app.ui.on_press(x, y);
+                    }
+                    4 => {
+                        let (x, y) = (
+                            rng.below(w.max(1.0) as u64) as f64,
+                            rng.below(h.max(1.0) as u64) as f64,
+                        );
+                        app.ui.on_release(x, y);
+                        app.left_down = false;
+                    }
+                    5 => {
+                        let k = match rng.below(6) {
+                            0 => crate::ui::KeyEv {
+                                sym: 0x61,
+                                ctrl: false,
+                                shift: false,
+                                utf8: "a".to_string(),
+                            },
+                            1 => crate::ui::KeyEv {
+                                sym: KEY_BackSpace,
+                                ctrl: false,
+                                shift: false,
+                                utf8: String::new(),
+                            },
+                            2 => crate::ui::KeyEv {
+                                sym: KEY_Delete,
+                                ctrl: false,
+                                shift: false,
+                                utf8: String::new(),
+                            },
+                            3 => crate::ui::KeyEv {
+                                sym: KEY_Return,
+                                ctrl: false,
+                                shift: false,
+                                utf8: String::new(),
+                            },
+                            4 => crate::ui::KeyEv {
+                                sym: KEY_Escape,
+                                ctrl: false,
+                                shift: false,
+                                utf8: String::new(),
+                            },
+                            _ => crate::ui::KeyEv {
+                                sym: KEY_Down,
+                                ctrl: false,
+                                shift: false,
+                                utf8: String::new(),
+                            },
+                        };
+                        app.ui.push_key(k);
+                    }
+                    6 => {
+                        let a = match rng.below(13) {
+                            0 => Action::NewTabIn(app.active_pane),
+                            1 => Action::CloseActiveTab,
+                            2 => Action::Undo,
+                            3 => Action::Redo,
+                            4 => Action::SelectAll,
+                            5 => Action::Find,
+                            6 => Action::CloseFind,
+                            7 | 8 => {
+                                if app.panes.len() < 4 {
+                                    if rng.below(2) == 0 {
+                                        Action::SplitRow
+                                    } else {
+                                        Action::SplitColumn
+                                    }
+                                } else {
+                                    Action::ClosePane
+                                }
+                            }
+                            9 => Action::ClosePane,
+                            10 => Action::NextTab,
+                            11 => Action::PrevTab,
+                            _ => Action::Open,
+                        };
+                        app.exec_action(a);
+                    }
+                    7 => {
+                        let s = sizes[rng.below(sizes.len() as u64) as usize];
+                        w = s.0;
+                        h = s.1;
+                    }
+                    8 => {
+                        app.find.open = rng.below(2) == 0;
+                        app.find.query =
+                            ["a", "zzz", "line", ""][rng.below(4) as usize].to_string();
+                    }
+                    _ => {
+                        let (x, y) = (
+                            rng.below(w.max(1.0) as u64) as f64,
+                            rng.below(h.max(1.0) as u64) as f64,
+                        );
+                        app.ui.on_move(x, y);
+                        app.ui.on_wheel(rng.below(3) as i64 - 1);
+                    }
+                }
+                {
+                    let ctx = cairo::Context::new(&surf).unwrap();
+                    app.draw_frame(&ctx, w, h);
+                }
+                assert!(app.active_pane < app.panes.len(), "active pane in range");
+                for p in &app.panes {
+                    if p.mirror.is_none() {
+                        assert!(!p.tabs.is_empty(), "non-mirror pane keeps a tab");
+                        assert!(p.active < p.tabs.len(), "pane active in range");
+                    }
+                    for t in &p.tabs {
+                        let lc = t.doc.buffer.line_count();
+                        assert!(t.doc.caret.line < lc, "caret line in range");
+                        assert!(
+                            t.doc.caret.col <= t.doc.buffer.line_len(t.doc.caret.line),
+                            "caret col in range"
+                        );
+                        if let Some(a) = t.doc.anchor {
+                            assert!(a.line < lc, "anchor line in range");
+                            assert!(
+                                a.col <= t.doc.buffer.line_len(a.line),
+                                "anchor col in range"
+                            );
+                        }
+                    }
+                }
+            }
+            app.autosave();
+            let _snapshot = app.session_snapshot();
+        }
+    }
+
+    #[test]
     fn tab_reorder_index() {
         let lefts = [10.0, 110.0, 210.0];
         let widths = [100.0, 100.0, 100.0];

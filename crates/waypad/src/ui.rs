@@ -501,10 +501,23 @@ impl<'a> Ui<'a> {
         Some(sf)
     }
 
+    /// cairo text calls take NUL-terminated strings and cairo-rs
+    /// panics on embedded NULs — but loaded files and pastes can
+    /// legitimately contain them. Swap NULs for U+FFFD at this
+    /// single choke point; `measure` and `text` both apply it, so
+    /// layout stays consistent with what is drawn.
+    fn cairo_safe(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.contains('\0') {
+            std::borrow::Cow::Owned(s.replace('\0', "\u{fffd}"))
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        }
+    }
+
     pub fn measure(&self, s: &str, kind: FontKind, size: f64) -> f64 {
         self.set_font(kind, size);
         self.ctx
-            .text_extents(s)
+            .text_extents(&Self::cairo_safe(s))
             .map(|e| e.x_advance())
             .unwrap_or(0.0)
     }
@@ -641,7 +654,7 @@ impl<'a> Ui<'a> {
             .unwrap_or(size * 1.08);
         self.ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
         self.ctx.move_to(x, y + asc);
-        let _ = self.ctx.show_text(s);
+        let _ = self.ctx.show_text(&Self::cairo_safe(s));
     }
 
     /// Top y that vertically centres the font's line box
@@ -815,7 +828,7 @@ impl<'a> Ui<'a> {
                 .unwrap_or(fs * 1.08);
             let ink_cy = self
                 .ctx
-                .text_extents(label)
+                .text_extents(&Self::cairo_safe(label))
                 .map(|e| e.y_bearing() + e.height() / 2.0)
                 .unwrap_or(0.0);
             (fs, r.y + r.h / 2.0 - asc - ink_cy)
