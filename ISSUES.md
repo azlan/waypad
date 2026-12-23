@@ -158,8 +158,10 @@ are fixed; each fix keeps the suite green.
   live window); `atomic_write_with` temp names carry a counter so two
   writes cannot collide; a drag-and-drop `wl_data_offer` is destroyed on
   leave/reject instead of leaking a server object.
-- [ ] `untitled_counter` is still persisted though titles are always
+## Notes (not bugs)
+
+- `untitled_counter` is still persisted though titles are always
   "untitled" (kept for session compatibility).
-- [ ] Vendored `ui.rs` widgets unused by waypad (`combo`, `radio`,
+- Vendored `ui.rs` widgets unused by waypad (`combo`, `radio`,
   splitters, `keys`/`take_key`, `combo_overlay`) stay for parity with
   the upstream hhd toolkit; no waypad widget relies on them.
