@@ -547,7 +547,36 @@ impl Document {
         };
         self.save_to(&path)?;
         self.dirty = false;
+        self.rebase_mapped();
         Ok(())
+    }
+
+    /// After a successful save the file on disk holds exactly the
+    /// buffer text, but a mapped buffer's piece table still points
+    /// at the pre-save inode (kept alive by the mapping). Re-map
+    /// the new file so the table's "original" is again the disk
+    /// content — journal backups taken afterwards then replay
+    /// against the right bytes. Encodings/line-endings a mapped
+    /// source cannot represent drop back to a plain buffer (its
+    /// saves stream to a temp file first, like mapped ones, until
+    /// the next save truncates the now-detached path safely).
+    fn rebase_mapped(&mut self) {
+        if !self.mapped {
+            return;
+        }
+        let plain =
+            self.encoding == Encoding::Utf8 && !self.bom && self.line_ending == LineEnding::Lf;
+        if plain {
+            if let Some(path) = self.path.clone() {
+                if let Ok(map) = crate::largefile::MappedFile::open(&path) {
+                    // Identical text, so caret/undo positions stay valid.
+                    self.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
+                    self.last_edit = None;
+                    return;
+                }
+            }
+        }
+        self.mapped = false;
     }
 
     /// Write the buffer to `path` (current encoding and line endings)
@@ -609,6 +638,36 @@ impl Document {
     /// used for backups so they never materialize the document.
     pub fn write_text_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         self.buffer.write_to(w)
+    }
+
+    /// Add-buffer size of a mapped document (what its journal
+    /// backup would write).
+    pub fn journal_add_len(&self) -> usize {
+        self.buffer.journal_add_len()
+    }
+
+    /// Stream a journal backup of this mapped document's edits
+    /// (piece list + add buffer): small no matter how large the
+    /// underlying file is.
+    pub fn write_journal_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.buffer.write_journal_to(w)
+    }
+
+    /// Replay a journal backup over this mapped document (opened
+    /// fresh from its file). False when the journal was taken
+    /// against different on-disk bytes.
+    pub fn apply_journal(&mut self, bytes: &[u8]) -> bool {
+        if !self.mapped {
+            return false;
+        }
+        let ok = self.buffer.restore_journal(bytes);
+        if ok {
+            self.undo.clear();
+            self.redo.clear();
+            self.last_edit = None;
+            self.mergeable = false;
+        }
+        ok
     }
 
     /// Re-read the file from disk, keeping the caret (clamped) and
@@ -1910,6 +1969,49 @@ mod tests {
             "one\ntXwo\nthree\n"
         );
         assert!(!doc.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mapped_journal_survives_edits_and_save_rebase() {
+        let dir =
+            std::env::temp_dir().join(format!("waypad-mapped-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut doc = Document::open_mapped("j", &path).unwrap();
+        doc.set_caret(Pos::new(1, 0), false);
+        doc.insert("X\n");
+        doc.delete_selection();
+        doc.set_caret(Pos::new(0, 3), false);
+        doc.insert("!");
+        let edited = doc.text();
+        // Journal replay over a fresh mapped open.
+        let mut journal = Vec::new();
+        doc.write_journal_to(&mut journal).unwrap();
+        let mut restored = Document::open_mapped("j2", &path).unwrap();
+        assert!(restored.apply_journal(&journal));
+        assert_eq!(restored.text(), edited);
+        // Save rebases the mapped source onto the new file: a
+        // journal of post-save edits still replays correctly.
+        doc.save().unwrap();
+        assert!(doc.mapped, "plain LF/UTF-8 save keeps the mapped mode");
+        doc.set_caret(Pos::new(0, 0), false);
+        doc.insert(">>");
+        let edited2 = doc.text();
+        let mut journal2 = Vec::new();
+        doc.write_journal_to(&mut journal2).unwrap();
+        let mut restored2 = Document::open_mapped("j3", &path).unwrap();
+        assert!(
+            restored2.apply_journal(&journal2),
+            "post-save journal replays over the saved file"
+        );
+        assert_eq!(restored2.text(), edited2);
+        // External change to the file invalidates the journal.
+        std::fs::write(&path, "externally changed\n").unwrap();
+        let mut restored3 = Document::open_mapped("j4", &path).unwrap();
+        assert!(!restored3.apply_journal(&journal2));
+        assert_eq!(restored3.text(), "externally changed\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -32,6 +32,35 @@ enum Buf {
     Add,
 }
 
+/// Magic prefix of a piece-table journal backup (see
+/// [`PieceTable::write_journal`]): a mapped document's unsaved
+/// edits backed up as piece metadata + the add buffer only, so a
+/// multi-gigabyte file never has to be rewritten wholesale.
+pub const JOURNAL_MAGIC: &[u8] = b"waypad-piece-journal-v1\n";
+
+/// Cheap fingerprint of the original source (length plus the
+/// first and last 1 MiB): a journal is replayed only when the
+/// file on disk is still the bytes it was taken against.
+fn orig_fingerprint(src: &dyn ByteSource) -> u64 {
+    const WINDOW: usize = 1 << 20;
+    let n = src.len();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in n.to_le_bytes() {
+        mix(b);
+    }
+    for &b in src.slice(0, n.min(WINDOW)) {
+        mix(b);
+    }
+    for &b in src.slice(n.saturating_sub(WINDOW), n) {
+        mix(b);
+    }
+    h
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Piece {
     buf: Buf,
@@ -124,6 +153,102 @@ impl PieceTable {
             w.write_all(&bytes[start..])?;
         }
         Ok(())
+    }
+
+    /// Bytes in the add buffer (the part a journal backup writes).
+    pub fn journal_add_len(&self) -> usize {
+        self.add.len()
+    }
+
+    /// Write a journal backup: header (original length +
+    /// fingerprint), the piece list, then the add buffer. Replay
+    /// with [`PieceTable::apply_journal`] over the same original
+    /// source; a changed original is rejected there.
+    pub fn write_journal(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(JOURNAL_MAGIC)?;
+        w.write_all(&(self.original.len() as u64).to_le_bytes())?;
+        w.write_all(&orig_fingerprint(self.original.as_ref()).to_le_bytes())?;
+        w.write_all(&(self.add.len() as u64).to_le_bytes())?;
+        w.write_all(&(self.pieces.len() as u64).to_le_bytes())?;
+        for p in &self.pieces {
+            w.write_all(&[p.buf as u8])?;
+            w.write_all(&(p.start as u64).to_le_bytes())?;
+            w.write_all(&(p.len as u64).to_le_bytes())?;
+        }
+        w.write_all(&self.add)
+    }
+
+    /// Replay a journal written by [`PieceTable::write_journal`]
+    /// over this table's original source. Returns false (leaving
+    /// the table unchanged) when the journal is corrupt or was
+    /// taken against different original bytes.
+    pub fn apply_journal(&mut self, bytes: &[u8]) -> bool {
+        fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+            bytes
+                .get(at..at + 8)
+                .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+        }
+        let Some(rest) = bytes.strip_prefix(JOURNAL_MAGIC) else {
+            return false;
+        };
+        let (Some(orig_len), Some(print), Some(add_len), Some(n_pieces)) = (
+            u64_at(rest, 0),
+            u64_at(rest, 8),
+            u64_at(rest, 16),
+            u64_at(rest, 24),
+        ) else {
+            return false;
+        };
+        if orig_len as usize != self.original.len()
+            || print != orig_fingerprint(self.original.as_ref())
+        {
+            return false;
+        }
+        let pieces_at = JOURNAL_MAGIC.len() + 32;
+        let Some(add_at) = (n_pieces as usize)
+            .checked_mul(17)
+            .and_then(|n| pieces_at.checked_add(n))
+        else {
+            return false;
+        };
+        let Some(add) = bytes.get(add_at..) else {
+            return false;
+        };
+        if add.len() as u64 != add_len {
+            return false;
+        }
+        let mut pieces = Vec::with_capacity(n_pieces.min(1 << 20) as usize);
+        let mut total: u64 = 0;
+        for i in 0..n_pieces as usize {
+            let at = pieces_at + i * 17;
+            let (Some(&tag), Some(start), Some(len)) =
+                (bytes.get(at), u64_at(bytes, at + 1), u64_at(bytes, at + 9))
+            else {
+                return false;
+            };
+            let buf = match tag {
+                0 => Buf::Original,
+                1 => Buf::Add,
+                _ => return false,
+            };
+            let bound = match buf {
+                Buf::Original => orig_len,
+                Buf::Add => add_len,
+            };
+            if start.checked_add(len).map_or(true, |end| end > bound) {
+                return false;
+            }
+            total = total.checked_add(len).unwrap_or(u64::MAX);
+            pieces.push(Piece {
+                buf,
+                start: start as usize,
+                len: len as usize,
+            });
+        }
+        self.pieces = pieces;
+        self.add = add.to_vec();
+        self.len = total.min(usize::MAX as u64) as usize;
+        true
     }
 
     pub fn text(&self) -> String {

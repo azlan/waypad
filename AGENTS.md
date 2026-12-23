@@ -73,6 +73,8 @@ Model:
 - A **modified** buffer's full text is written to its backup file
   (write temp + rename = atomic) shortly after edits settle and on
   exit/save/close transitions. Saving the file deletes the backup.
+  Exception: mapped (huge) documents back up a piece journal
+  instead (see Known gaps).
 - `session.json` is written atomically at the same moments (and on
   structural changes: open/close/split/move tab), so the backup
   names referenced by the session always exist for dirty buffers.
@@ -233,8 +235,13 @@ WAYLAND_DEBUG timestamps, and treat an exactly periodic gap (e.g.
 
 Known gaps / next: huge UTF-16/BOM/CRLF files still open as the
 read-only preview (the mapped editable path is plain UTF-8/LF
-only); huge mapped documents skip autosave backups (restart
-reopens from disk). Syntax highlighting stays a hand-written
+only). Huge mapped documents back up edits as a piece journal
+(`PieceTable::write_journal`: piece list + add buffer, replayed
+over the on-disk file after a length+fingerprint check; rebased
+onto the saved file by `Document::rebase_mapped` on save) instead
+of full-text backups — orphan recovery skips journals (they need
+their original file), and an externally changed file invalidates
+the journal. Syntax highlighting stays a hand-written
 lexer: accurate enough, and it keeps the binary small and startup
 fast. Multi-GB editing itself is done: chunked line index
 (`largefile::LineIndex`), chunked `PieceLines` with edit resync,

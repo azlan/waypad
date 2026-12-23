@@ -25,8 +25,9 @@ open buffer - including unsaved changes - survives a restart.
   highlighting, bracket matching and word wrap; files over 512 MB
   are memory-mapped and stay editable without loading into RAM
   (UTF-16/BOM/CRLF huge files open as a read-only preview instead).
-  Huge mapped files skip autosave backups — a restart reopens
-  them from disk — so inspecting a multi-GB log costs no disk.
+  Their unsaved edits back up as a small piece journal (the edit
+  pieces only, replayed over the file on restart), so inspecting
+  — and even editing — a multi-GB log costs no gigabytes of disk.
 - **Multi-cursor editing** (Sublime style): Ctrl+D adds the next
   occurrence, Ctrl+click places carets, Ctrl+Alt+Up/Down stacks them,
   Ctrl+Shift+L splits a selection into lines, Ctrl+U removes the last

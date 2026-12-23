@@ -425,6 +425,32 @@ impl TextBuffer {
         self.table.write_with_newline(w, nl)
     }
 
+    /// Add-buffer size (what a journal backup of this buffer
+    /// would write; see [`TextBuffer::write_journal_to`]).
+    pub fn journal_add_len(&self) -> usize {
+        self.table.journal_add_len()
+    }
+
+    /// Stream a journal backup (piece list + add buffer) instead
+    /// of the full text: replaying it over the same mapped source
+    /// restores the edited text (see [`TextBuffer::restore_journal`]).
+    pub fn write_journal_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.table.write_journal(w)
+    }
+
+    /// Replay a journal backup over this buffer's source,
+    /// rebuilding the line index/counts. False when the journal
+    /// does not match this buffer's original bytes.
+    pub fn restore_journal(&mut self, bytes: &[u8]) -> bool {
+        if !self.table.apply_journal(bytes) {
+            return false;
+        }
+        self.lines = self.table.lines();
+        self.counts = LineCounts::from_values(counts_from_table(&self.table).into_iter());
+        debug_assert_eq!(self.counts.len(), self.lines.line_count());
+        true
+    }
+
     pub fn line_count(&self) -> usize {
         // The treap and the byte line index are updated together; the
         // treap is the authority for the count used by positions.
@@ -933,6 +959,37 @@ mod tests {
         // Invalid bytes: still splits lines by \n without panicking.
         let bad = TextBuffer::from_source(Arc::new(vec![0xFF, 0xFE, b'a', 0, b'\n', 0xC3]));
         assert_eq!(bad.line_count(), 2);
+    }
+
+    #[test]
+    fn journal_round_trip_and_rejection() {
+        let text = "alpha\nbeta\ngamma\ndelta\n";
+        let mut b = TextBuffer::from_source(Arc::new(text.as_bytes().to_vec()));
+        b.insert(Pos::new(1, 0), "X\n");
+        b.delete(b.pos_at(5), b.pos_at(9));
+        let edited = b.to_text();
+        let mut journal = Vec::new();
+        b.write_journal_to(&mut journal).unwrap();
+        assert!(journal.starts_with(crate::piece_table::JOURNAL_MAGIC));
+        // Replay over the same source restores the edited text.
+        let mut c = TextBuffer::from_source(Arc::new(text.as_bytes().to_vec()));
+        assert!(c.restore_journal(&journal));
+        assert_eq!(c.to_text(), edited);
+        assert_eq!(c.line_count(), b.line_count());
+        // A different original (same length, changed bytes in the
+        // fingerprinted window) is rejected, buffer untouched.
+        let other = "alpha\nbeta\ngAMMA\ndelta\n";
+        let mut d = TextBuffer::from_source(Arc::new(other.as_bytes().to_vec()));
+        assert!(!d.restore_journal(&journal));
+        assert_eq!(d.to_text(), other);
+        // A different length is rejected too.
+        let mut e = TextBuffer::from_source(Arc::new(b"short\n".to_vec()));
+        assert!(!e.restore_journal(&journal));
+        // Truncated / garbage journals are rejected without panic.
+        let mut f = TextBuffer::from_source(Arc::new(text.as_bytes().to_vec()));
+        assert!(!f.restore_journal(&journal[..journal.len() / 2]));
+        assert!(!f.restore_journal(b"not a journal"));
+        assert_eq!(f.to_text(), text);
     }
 
     #[test]

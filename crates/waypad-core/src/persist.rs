@@ -188,12 +188,21 @@ impl Store {
             let inst = self.instance(pid);
             if let Ok(list) = inst.list_backups() {
                 for f in list {
-                    if let Ok(text) = inst.read_backup(&f.name) {
-                        out.push(Recovered {
-                            name: f.name,
-                            text,
-                            modified: f.modified,
-                        });
+                    // Journal backups need their original file to
+                    // replay against; an orphaned one cannot be
+                    // recovered as text (its session reference is
+                    // the restore path for journals).
+                    if let Ok(bytes) = inst.read_backup_bytes(&f.name) {
+                        if bytes.starts_with(crate::piece_table::JOURNAL_MAGIC) {
+                            continue;
+                        }
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            out.push(Recovered {
+                                name: f.name,
+                                text,
+                                modified: f.modified,
+                            });
+                        }
                     }
                 }
             }
@@ -373,6 +382,12 @@ impl Store {
         fs::read_to_string(self.backup_path(name))
     }
 
+    /// Raw backup bytes (journal backups are binary; see
+    /// `piece_table::JOURNAL_MAGIC`).
+    pub fn read_backup_bytes(&self, name: &str) -> io::Result<Vec<u8>> {
+        fs::read(self.backup_path(name))
+    }
+
     pub fn remove_backup(&self, name: &str) -> io::Result<()> {
         match fs::remove_file(self.backup_path(name)) {
             Ok(()) => Ok(()),
@@ -417,12 +432,20 @@ impl Store {
             if referenced.contains(&f.name) {
                 continue;
             }
-            if let Ok(text) = self.read_backup(&f.name) {
-                out.push(Recovered {
-                    name: f.name,
-                    text,
-                    modified: f.modified,
-                });
+            // Journals are skipped for the same reason as in
+            // `recover_dead_instances`: without the original file
+            // they cannot become a text tab.
+            if let Ok(bytes) = self.read_backup_bytes(&f.name) {
+                if bytes.starts_with(crate::piece_table::JOURNAL_MAGIC) {
+                    continue;
+                }
+                if let Ok(text) = String::from_utf8(bytes) {
+                    out.push(Recovered {
+                        name: f.name,
+                        text,
+                        modified: f.modified,
+                    });
+                }
             }
         }
         Ok(out)
@@ -563,6 +586,23 @@ mod tests {
         assert_eq!(store.read_backup(&referenced).unwrap(), "tab a");
         assert_eq!(store.cleanup_backups(&keep), 1);
         assert_eq!(store.list_backups().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn orphan_recovery_skips_journal_backups() {
+        // A journal orphan cannot become a text tab (it needs its
+        // original file); recovery must skip it, not surface the
+        // journal bytes as document text.
+        let store = Store::new(temp_paths("orphanjournal")).unwrap();
+        let mut journal = crate::piece_table::JOURNAL_MAGIC.to_vec();
+        journal.extend_from_slice(b"\x01\x02not-text");
+        let name = Store::backup_name("j");
+        atomic_write(&store.backup_path(&name), &journal).unwrap();
+        let recovered = store.recover_orphans(&HashSet::new()).unwrap();
+        assert!(
+            recovered.is_empty(),
+            "journal orphan skipped: {recovered:?}"
+        );
     }
 
     #[test]

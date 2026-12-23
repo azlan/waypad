@@ -32,6 +32,10 @@ pub const LARGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Above this size a file is memory-mapped instead of loaded
 /// (editable, no copy in RAM); backups are skipped at this size.
 pub const HUGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Cap on a mapped document's add buffer for journal backups:
+/// beyond this a journal would cost as much as the text backup
+/// it replaces, so backup is skipped (as before journals).
+pub const JOURNAL_MAX_ADD_BYTES: u64 = 256 * 1024 * 1024;
 pub const STATUS_H: f64 = 24.0;
 pub const SPLIT_GAP: f64 = 8.0;
 
@@ -3934,10 +3938,25 @@ fn restore_tab(
         .map(PathBuf::from);
     let mut doc = None;
     if let Some(b) = &ts.backup {
-        if let Ok(text) = store.read_backup(b) {
-            let mut d = Document::from_text(id.clone(), &text, path.clone());
-            d.dirty = true;
-            doc = Some(d);
+        if let Ok(bytes) = store.read_backup_bytes(b) {
+            if bytes.starts_with(waypad_core::piece_table::JOURNAL_MAGIC) {
+                // Mapped-document journal: replay the edits over
+                // the file as it is on disk now (length +
+                // fingerprint checked; a changed file falls back
+                // to opening the disk copy below).
+                if let Some(p) = &path {
+                    if let Ok(mut d) = Document::open_mapped(id.clone(), p) {
+                        if d.apply_journal(&bytes) {
+                            d.dirty = true;
+                            doc = Some(d);
+                        }
+                    }
+                }
+            } else if let Ok(text) = String::from_utf8(bytes) {
+                let mut d = Document::from_text(id.clone(), &text, path.clone());
+                d.dirty = true;
+                doc = Some(d);
+            }
         }
     }
     let mut doc = doc.unwrap_or_else(|| match &path {
@@ -4204,13 +4223,21 @@ fn sync_tab_backups(
                 let since = tab.last_backup.map(|t| t.elapsed());
                 let due = !throttle || backup_allowed(tab.large, since);
                 if due && (tab.backup.is_none() || tab.backup_rev != tab.doc(&docs).revision) {
-                    // Huge mapped documents skip backups: rewriting
-                    // gigabytes on every autosave settle would burn
-                    // disk; a restart reopens the file from disk
-                    // instead (in-session edits remain saveable).
-                    if tab.doc(&docs).buffer.byte_len() as u64 <= HUGE_FILE_BYTES {
+                    // Mapped (huge) documents back up as a journal —
+                    // piece list + add buffer — instead of rewriting
+                    // gigabytes of text on every autosave settle; a
+                    // restart replays it over the file as-is on disk.
+                    // Huge non-mapped documents still skip backups.
+                    let mapped = tab.doc(&docs).mapped;
+                    let journal_ok =
+                        mapped && tab.doc(&docs).journal_add_len() as u64 <= JOURNAL_MAX_ADD_BYTES;
+                    if journal_ok || tab.doc(&docs).buffer.byte_len() as u64 <= HUGE_FILE_BYTES {
                         if let Ok(name) = store.write_backup_with(&tab.doc(&docs).id, |f| {
-                            tab.doc(&docs).write_text_to(f)
+                            if journal_ok {
+                                tab.doc(&docs).write_journal_to(f)
+                            } else {
+                                tab.doc(&docs).write_text_to(f)
+                            }
                         }) {
                             tab.backup = Some(name);
                             tab.backup_rev = tab.doc(&docs).revision;
@@ -9070,6 +9097,43 @@ mod tests {
             .unwrap()
             .text()
         );
+    }
+
+    #[test]
+    fn mapped_journal_backup_restores_over_the_file() {
+        // A mapped document's backup is a piece journal, not text:
+        // session restore replays it over the on-disk file.
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-journalrestore-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut doc = Document::open_mapped("buf-journal1", &path).unwrap();
+        doc.set_caret(Pos::new(1, 0), false);
+        doc.insert("inserted\n");
+        let edited = doc.text();
+        let store = temp_store("journalrestore");
+        let name = store
+            .write_backup_with("buf-journal1", |f| doc.write_journal_to(f))
+            .unwrap();
+        let mut state = WindowState::new("win-journal");
+        state.panes[0].tabs.push(TabSession {
+            id: "buf-journal1".into(),
+            path: Some(path.to_string_lossy().into_owned()),
+            backup: Some(name),
+            dirty: true,
+            ..TabSession::default()
+        });
+        store.save_window_state(&state).unwrap();
+        let app = App::new_for_window(store, "win-journal", true, &[]);
+        let doc = app.active_doc().unwrap();
+        assert!(doc.mapped, "journal restore stays in mapped mode");
+        assert!(doc.dirty);
+        assert_eq!(doc.text(), edited);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
