@@ -63,8 +63,8 @@ Esc collapses back to a single cursor.
 Rectangular/column selection is available with Alt+drag or
 middle-drag: one cursor per row, typing edits every row.
 
-Not implemented yet: Ctrl+U soft-undo of individual selections,
-per-cursor independent scrolling, and other Ctrl+K chords (e.g.
+Ctrl+U removes the most recently added cursor. Not implemented yet:
+per-cursor independent scrolling and other Ctrl+K chords (e.g.
 Ctrl+K Ctrl+U uppercase).
 
 ## Keyboard shortcuts

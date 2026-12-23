@@ -188,9 +188,8 @@ impl Document {
             }
         }
         self.anchor = None;
-        extras.retain(|c| c.caret != self.caret);
-        extras.sort_by_key(|c| c.caret);
-        extras.dedup_by_key(|c| c.caret);
+        let mut seen = std::collections::HashSet::new();
+        extras.retain(|c| c.caret != self.caret && seen.insert(c.caret));
         self.extra_cursors = extras;
         self.finish_edit(caret_before, anchor_before, edits);
     }
@@ -218,6 +217,17 @@ impl Document {
         };
         self.multi_skip = Some(hi);
         true
+    }
+
+    /// Ctrl+U: drop the most recently added secondary cursor,
+    /// restoring the previous multi-selection state.
+    pub fn soft_undo_cursor(&mut self) -> bool {
+        if self.extra_cursors.pop().is_some() {
+            self.mergeable = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Escape: back to a single cursor.
@@ -395,9 +405,8 @@ impl Document {
             }
         }
         self.anchor = None;
-        extras.retain(|c| c.caret != self.caret);
-        extras.sort_by_key(|c| c.caret);
-        extras.dedup_by_key(|c| c.caret);
+        let mut seen = std::collections::HashSet::new();
+        extras.retain(|c| c.caret != self.caret && seen.insert(c.caret));
         self.extra_cursors = extras;
         self.finish_edit(caret_before, anchor_before, edits);
         true
@@ -422,7 +431,9 @@ mod tests {
         assert_eq!(d.text(), "aXaa\nbXbb\ncXcc");
         assert_eq!(d.cursor_count(), 3);
         assert_eq!(d.caret, p(0, 2));
-        assert_eq!(d.all_carets(), vec![p(0, 2), p(1, 2), p(2, 2)]);
+        let mut carets = d.all_carets();
+        carets.sort();
+        assert_eq!(carets, vec![p(0, 2), p(1, 2), p(2, 2)]);
         // One undo restores everything (and collapses extras).
         d.undo();
         assert_eq!(d.text(), "aaa\nbbb\nccc");
@@ -551,6 +562,22 @@ mod tests {
         assert_eq!(d.cursor_count(), 2);
         assert_eq!(d.all_selections()[0], (p(0, 1), p(0, 3)));
         assert_eq!(d.all_selections()[1], (p(1, 1), p(1, 3)));
+    }
+
+    #[test]
+    fn soft_undo_removes_last_cursor() {
+        let mut d = Document::from_text("t", "foo foo foo", None);
+        d.set_caret(p(0, 1), false);
+        assert!(d.add_next_occurrence());
+        assert!(d.add_next_occurrence());
+        assert_eq!(d.cursor_count(), 3);
+        let last = d.extra_cursors.last().unwrap().caret;
+        assert!(d.soft_undo_cursor());
+        assert_eq!(d.cursor_count(), 2);
+        assert!(d.extra_cursors.iter().all(|c| c.caret != last));
+        assert!(d.soft_undo_cursor());
+        assert_eq!(d.cursor_count(), 1);
+        assert!(!d.soft_undo_cursor());
     }
 
     #[test]

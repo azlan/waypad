@@ -989,6 +989,10 @@ pub fn handle_key(
                 doc.select_all();
                 EditEffect::Handled
             }
+            s if s == KEY_u => {
+                doc.soft_undo_cursor();
+                EditEffect::Handled
+            }
             s if s == KEY_c => EditEffect::Copy,
             s if s == KEY_x => EditEffect::Cut,
             s if s == KEY_v => EditEffect::Paste,
