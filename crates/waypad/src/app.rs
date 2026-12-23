@@ -264,6 +264,7 @@ pub enum Action {
     OpenRecent(usize),
     Reload,
     SaveAll,
+    SaveCopy,
     NextPane,
     PrevPane,
     ReopenClosedTab,
@@ -1707,6 +1708,26 @@ impl App {
                     self.backup_due = true;
                 }
             }
+            Action::SaveCopy => {
+                let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
+                let title = self.panes[pi].tabs[ti].doc.title();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save a Copy")
+                    .set_file_name(&title)
+                    .save_file()
+                {
+                    let res = self.panes[pi].tabs[ti].doc.save_to(&path);
+                    match res {
+                        Ok(()) => self.status_msg = Some(format!("Copied to {}", path.display())),
+                        Err(e) => {
+                            self.dialog = Some(Dialog::Message {
+                                title: "Cannot save copy".into(),
+                                text: format!("{}: {e}", path.display()),
+                            });
+                        }
+                    }
+                }
+            }
             Action::SaveAll => {
                 let mut saved = 0;
                 for pi in 0..self.panes.len() {
@@ -2501,6 +2522,7 @@ impl App {
                         MenuItem::action("Save", "Ctrl+S"),
                         MenuItem::action("Save As...", "Ctrl+Shift+S"),
                         MenuItem::action("Save All", ""),
+                        MenuItem::action("Save a Copy...", ""),
                         MenuItem::action("Reload from Disk", ""),
                         MenuItem::sep(),
                         MenuItem::action("Close Tab", "Ctrl+W"),
@@ -4079,6 +4101,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("File", "Save As...") => Action::SaveAs,
         ("File", "Reload from Disk") => Action::Reload,
         ("File", "Save All") => Action::SaveAll,
+        ("File", "Save a Copy...") => Action::SaveCopy,
         ("View", "Next Pane") => Action::NextPane,
         ("View", "Previous Pane") => Action::PrevPane,
         ("File", "Close Tab") => Action::CloseActiveTab,

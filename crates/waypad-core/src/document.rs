@@ -411,11 +411,20 @@ impl Document {
                 "buffer has no file name",
             ));
         };
+        self.save_to(&path)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Write the buffer to `path` (current encoding and line endings)
+    /// without changing this document's path or dirty flag - "Save a
+    /// Copy".
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
         match self.encoding {
             Encoding::Utf8 => {
                 // Stream piece by piece: a multi-GB document is never
                 // materialized for a plain save.
-                let file = std::fs::File::create(&path)?;
+                let file = std::fs::File::create(path)?;
                 let mut w = std::io::BufWriter::new(file);
                 use std::io::Write as _;
                 if self.bom {
@@ -434,10 +443,9 @@ impl Document {
                 let bytes = self
                     .encoding
                     .encode(&self.text_with_line_ending(), self.bom);
-                std::fs::write(&path, bytes)?;
+                std::fs::write(path, bytes)?;
             }
         }
-        self.dirty = false;
         Ok(())
     }
 
@@ -1358,6 +1366,26 @@ mod tests {
                                              // A tab without a path cannot reload.
         let mut u = doc("x");
         assert!(u.reload().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_a_copy_keeps_state() {
+        let dir = std::env::temp_dir().join(format!("waypad-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("orig.txt");
+        let copy = dir.join("copy.txt");
+        std::fs::write(&orig, "x").unwrap();
+        let mut d = Document::open("c", &orig).unwrap();
+        d.line_ending = LineEnding::Crlf;
+        d.insert("ab\ncd");
+        assert!(d.dirty);
+        d.save_to(&copy).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "ab\r\ncdx");
+        // Original untouched, path/dirty unchanged.
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "x");
+        assert_eq!(d.path.as_deref(), Some(orig.as_path()));
+        assert!(d.dirty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
