@@ -600,7 +600,12 @@ impl App {
             (store, true, session, adopted_slot, pending_window_spawns)
         } else {
             eprintln!("waypad: another instance owns the session; using a per-instance session");
-            let session = if restore { base.load_session() } else { None };
+            let mut session = if restore { base.load_session() } else { None };
+            // A second CLI instance starts without the folder
+            // sidebar (restored windows keep theirs).
+            if let Some(s) = &mut session {
+                s.sidebar = None;
+            }
             (
                 base.instance(std::process::id()),
                 true,
@@ -9182,6 +9187,33 @@ mod tests {
         app2.request_close_window();
         assert!(!app2.quit_all, "close window must not exit all");
         assert!(!app2.running);
+    }
+
+    #[test]
+    fn second_instance_does_not_open_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-folder2nd-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = temp_store("folder2nd");
+        let mut session = Session::default();
+        session.sidebar = Some(SidebarState {
+            root: dir.to_string_lossy().into_owned(),
+            expanded: vec![dir.to_string_lossy().into_owned()],
+            ..SidebarState::default()
+        });
+        store.save_session(&session).unwrap();
+        // Owner (first instance) restores the folder...
+        let app1 = App::new(store.clone(), true, true, &[]);
+        assert!(app1.session_lock.is_some());
+        assert_eq!(app1.sidebar.as_ref().unwrap().root, dir);
+        // ...but a second concurrent instance starts with no folder.
+        let app2 = App::new(store, true, true, &[]);
+        assert!(app2.session_lock.is_none(), "ephemeral second instance");
+        assert!(app2.sidebar.is_none(), "2nd instance opens no folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
