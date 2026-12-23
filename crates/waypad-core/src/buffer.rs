@@ -80,6 +80,22 @@ impl Fenwick {
         Self { tree }
     }
 
+    /// Rebuild in place from `(char_count + 1)` values, reusing the
+    /// allocation (the rebuild runs on every line-count change).
+    fn rebuild_from(&mut self, values: impl ExactSizeIterator<Item = u64>) {
+        self.tree.clear();
+        self.tree.push(0);
+        self.tree.extend(values);
+        let n = self.tree.len() - 1;
+        for k in 1..=n {
+            let parent = k + (k & k.wrapping_neg());
+            if parent <= n {
+                let v = self.tree[k];
+                self.tree[parent] += v;
+            }
+        }
+    }
+
     fn add(&mut self, index: usize, delta: i64) {
         let mut i = index + 1;
         while i < self.tree.len() {
@@ -159,7 +175,8 @@ impl TextBuffer {
 
     /// Rebuild the prefix structure after the line count changed.
     fn rebuild_fen(&mut self) {
-        self.fen = Fenwick::build(&self.char_counts.iter().map(|c| c + 1).collect::<Vec<_>>());
+        self.fen
+            .rebuild_from(self.char_counts.iter().map(|c| (c + 1) as u64));
     }
 
     /// Value currently stored for a line in the Fenwick tree.

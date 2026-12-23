@@ -182,6 +182,11 @@ pub struct UiState {
     /// Custom font-file face (canon font_path); Mono kinds use it
     /// when set instead of the toy family name.
     pub font_face: Option<cairo::FontFace>,
+    /// Cached scaled fonts per (kind, size bits). Recreating the scaled
+    /// font on every text call invalidates Cairo's gstate cache and
+    /// forces glyph re-shaping; reusing one object keeps the glyph
+    /// cache warm.
+    font_cache: std::cell::RefCell<HashMap<(u8, u64), cairo::ScaledFont>>,
     /// Text copied with Ctrl+C/X in a field (drained by the app).
     pub clipboard_out: Option<String>,
     /// Field id requesting a paste (Ctrl+V in a field).
@@ -374,6 +379,14 @@ impl<'a> Ui<'a> {
     // ---- drawing primitives ----
 
     fn set_font(&self, kind: FontKind, size: f64) {
+        let sz = match kind {
+            FontKind::Mono | FontKind::MonoBold if self.st.font_size > 0.0 => self.st.font_size,
+            _ => size,
+        };
+        if let Some(sf) = self.scaled_font(kind, sz) {
+            self.ctx.set_scaled_font(&sf);
+            return;
+        }
         match kind {
             FontKind::Sans => {
                 self.ctx.set_font_size(size);
@@ -435,6 +448,49 @@ impl<'a> Ui<'a> {
                 }
             }
         }
+    }
+
+    /// Scaled font for a (kind, size), built once and reused.
+    fn scaled_font(&self, kind: FontKind, size: f64) -> Option<cairo::ScaledFont> {
+        let key = (kind as u8, size.to_bits());
+        if let Some(sf) = self.st.font_cache.borrow().get(&key) {
+            return Some(sf.clone());
+        }
+        let face = match kind {
+            FontKind::Sans => cairo::FontFace::toy_create(
+                "Sans",
+                cairo::FontSlant::Normal,
+                cairo::FontWeight::Normal,
+            ),
+            FontKind::SansBold => cairo::FontFace::toy_create(
+                "Sans",
+                cairo::FontSlant::Normal,
+                cairo::FontWeight::Bold,
+            ),
+            FontKind::Mono | FontKind::MonoBold => {
+                if let Some(face) = &self.st.font_face {
+                    Ok(face.clone())
+                } else {
+                    let fam: &str = if self.st.font_family.is_empty() {
+                        "Monospace"
+                    } else {
+                        &self.st.font_family
+                    };
+                    let weight = if kind == FontKind::MonoBold {
+                        cairo::FontWeight::Bold
+                    } else {
+                        cairo::FontWeight::Normal
+                    };
+                    cairo::FontFace::toy_create(fam, cairo::FontSlant::Normal, weight)
+                }
+            }
+        }
+        .ok()?;
+        let m = cairo::Matrix::new(size, 0.0, 0.0, size, 0.0, 0.0);
+        let opts = cairo::FontOptions::new().ok()?;
+        let sf = cairo::ScaledFont::new(&face, &m, &cairo::Matrix::identity(), &opts).ok()?;
+        self.st.font_cache.borrow_mut().insert(key, sf.clone());
+        Some(sf)
     }
 
     pub fn measure(&self, s: &str, kind: FontKind, size: f64) -> f64 {

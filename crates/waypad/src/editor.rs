@@ -384,10 +384,18 @@ impl WrapCache {
 }
 
 /// Width in pixels of the first `dcol` display columns of `expanded`.
-fn x_of_display(ui: &Ui, expanded: &str, dcol: usize, font_size: f64) -> f64 {
+/// `char_w` is the monospace advance from `Metrics`: for ASCII prefixes
+/// the position is exactly `columns * advance`, which skips a
+/// `text_extents` (glyph shaping) call on the hottest drawing path.
+fn x_of_display(ui: &Ui, expanded: &str, dcol: usize, font_size: f64, char_w: f64) -> f64 {
     let n = dcol.min(char_len(expanded));
     let b = byte_of(expanded, n);
-    ui.measure(&expanded[..b], FontKind::Mono, font_size)
+    let prefix = &expanded[..b];
+    if prefix.is_ascii() {
+        n as f64 * char_w
+    } else {
+        ui.measure(prefix, FontKind::Mono, font_size)
+    }
 }
 
 fn bracket_open(c: char) -> Option<char> {
@@ -609,7 +617,7 @@ pub fn ensure_visible(
     let line = doc.buffer.line(doc.caret.line);
     let expanded = expand_tabs(&line, style.tab_width);
     let dc = display_col(&line, doc.caret.col, style.tab_width);
-    let x = x_of_display(ui, &expanded, dc, style.font_size);
+    let x = x_of_display(ui, &expanded, dc, style.font_size, m.char_w);
     if x < *scroll_x {
         *scroll_x = x;
     }
@@ -654,7 +662,7 @@ pub fn pos_at_point(
     while lo < hi {
         let mid = (lo + hi) / 2;
         let dc = display_col(&line_str, mid, style.tab_width);
-        if x_of_display(ui, &expanded, dc, style.font_size) < target {
+        if x_of_display(ui, &expanded, dc, style.font_size, m.char_w) < target {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -664,7 +672,7 @@ pub fn pos_at_point(
     let prev = cand.saturating_sub(1);
     let xc = |c: usize| {
         let dc = display_col(&line_str, c, style.tab_width);
-        x_of_display(ui, &expanded, dc, style.font_size)
+        x_of_display(ui, &expanded, dc, style.font_size, m.char_w)
     };
     let col = if (xc(cand) - target).abs() <= (xc(prev) - target).abs() {
         cand
@@ -877,8 +885,9 @@ pub fn draw(
         visible_max = visible_max.max(end);
         let line = doc.buffer.line(line_i);
         let expanded = expand_tabs(&line, m.tab_width);
-        let x_at =
-            |ui: &Ui, dc: usize| m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
+        let x_at = |ui: &Ui, dc: usize| {
+            m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w)
+        };
         if active && caret_lines.contains(&line_i) {
             ui.fill_rgba(
                 Rect::new(m.text_x, y, m.text_w, m.line_h),
@@ -1059,7 +1068,7 @@ pub fn draw(
             } else {
                 cp.line
             };
-            let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
+            let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w);
             let y = rect.y + row as f64 * m.line_h - scroll;
             let wide = if i == 0 { 2.0 } else { 1.5 };
             ui.fill(Rect::new(x, y + 1.0, wide, m.line_h - 2.0), pal.text);
