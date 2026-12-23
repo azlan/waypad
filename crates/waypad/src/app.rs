@@ -257,6 +257,7 @@ pub enum Action {
     ZoomOut,
     ResetZoom,
     ToggleWordWrap,
+    ToggleIndentGuides,
     About,
     ActivateTab(usize, usize),
     ReorderTab(usize, usize, usize),
@@ -1635,6 +1636,10 @@ impl App {
                 self.session_dirty = true;
                 self.pending_ensure = true;
             }
+            Action::ToggleIndentGuides => {
+                self.settings.show_indent_guides = !self.settings.show_indent_guides;
+                self.session_dirty = true;
+            }
             Action::ToggleTheme => {
                 self.settings.dark_theme = !self.settings.dark_theme;
                 self.session_dirty = true;
@@ -2109,6 +2114,7 @@ impl App {
             tab_width: self.settings.tab_width,
             show_line_numbers: self.settings.show_line_numbers,
             word_wrap: self.settings.word_wrap,
+            show_indent_guides: self.settings.show_indent_guides,
         };
         let mut ui_state = std::mem::take(&mut self.ui);
         ui_state.palette = if self.settings.dark_theme {
@@ -2510,6 +2516,7 @@ impl App {
                     MenuItem::sep(),
                     MenuItem::check_sc("Line Numbers", "", self.settings.show_line_numbers),
                     MenuItem::check_sc("Word Wrap", "", self.settings.word_wrap),
+                    MenuItem::check_sc("Indent Guides", "", self.settings.show_indent_guides),
                     MenuItem::check_sc("Dark Theme", "", self.settings.dark_theme),
                     MenuItem::sub("Language", {
                         let cur = self
@@ -4029,6 +4036,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("View", "Close Pane (merge)") => Action::ClosePane,
         ("View", "Line Numbers") => Action::ToggleLineNumbers,
         ("View", "Word Wrap") => Action::ToggleWordWrap,
+        ("View", "Indent Guides") => Action::ToggleIndentGuides,
         ("View", "Dark Theme") => Action::ToggleTheme,
         ("View", "Zoom In") => Action::ZoomIn,
         ("View", "Zoom Out") => Action::ZoomOut,

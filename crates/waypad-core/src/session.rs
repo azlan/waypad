@@ -122,6 +122,7 @@ pub struct EditorSettings {
     pub tab_width: usize,
     pub show_line_numbers: bool,
     pub word_wrap: bool,
+    pub show_indent_guides: bool,
 }
 
 impl Default for EditorSettings {
@@ -132,6 +133,7 @@ impl Default for EditorSettings {
             tab_width: 4,
             show_line_numbers: true,
             word_wrap: false,
+            show_indent_guides: true,
         }
     }
 }

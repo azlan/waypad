@@ -14,6 +14,7 @@ pub struct EditorStyle {
     pub tab_width: usize,
     pub show_line_numbers: bool,
     pub word_wrap: bool,
+    pub show_indent_guides: bool,
 }
 
 impl Default for EditorStyle {
@@ -23,6 +24,7 @@ impl Default for EditorStyle {
             tab_width: 4,
             show_line_numbers: true,
             word_wrap: false,
+            show_indent_guides: true,
         }
     }
 }
@@ -109,6 +111,20 @@ pub fn display_col(line: &str, col: usize, tab_width: usize) -> usize {
 /// Display width of a whole line (tabs expanded).
 pub fn display_width(line: &str, tab_width: usize) -> usize {
     display_col(&line, char_len(&line), tab_width)
+}
+
+/// Indent depth of a line in tab stops (leading spaces/tabs only).
+pub fn indent_levels(line: &str, tab_width: usize) -> usize {
+    let tw = tab_width.max(1);
+    let mut d = 0usize;
+    for c in line.chars() {
+        match c {
+            ' ' => d += 1,
+            '\t' => d += tw - (d % tw),
+            _ => break,
+        }
+    }
+    d / tw
 }
 
 /// Char column nearest to a display column (inverse of `display_col`).
@@ -885,6 +901,16 @@ pub fn draw(
                 }
             }
         }
+        if style.show_indent_guides {
+            let levels = indent_levels(&line, m.tab_width);
+            for lv in 1..=levels {
+                let dc = lv * m.tab_width;
+                if dc >= start && dc < end {
+                    let gx = x_at(ui, dc);
+                    ui.fill_rgba(Rect::new(gx, y, 1.0, m.line_h), rgba(pal.text_dim, 0.22));
+                }
+            }
+        }
         let text_y = y + (m.line_h - m.text_h) / 2.0;
         if let Some(cache) = syn_cache.as_mut() {
             cache.prepare(syn_lang, doc.revision, doc.last_edit);
@@ -1355,6 +1381,18 @@ pub fn handle_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indent_depth() {
+        assert_eq!(indent_levels("", 4), 0);
+        assert_eq!(indent_levels("x", 4), 0);
+        assert_eq!(indent_levels("    x", 4), 1);
+        assert_eq!(indent_levels("        x", 4), 2);
+        assert_eq!(indent_levels("      x", 4), 1); // partial indent
+        assert_eq!(indent_levels("\tx", 4), 1);
+        assert_eq!(indent_levels("\t\tx", 4), 2);
+        assert_eq!(indent_levels("  \tx", 4), 1); // tab stops to 4
+    }
 
     #[test]
     fn tab_expansion() {
