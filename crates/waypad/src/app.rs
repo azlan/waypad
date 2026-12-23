@@ -3067,6 +3067,14 @@ impl App {
         };
         ctx.set_source_rgb(pal.text.0, pal.text.1, pal.text.2);
         for r in &self.ui.caret_rects {
+            // The overlay is painted after everything else, so it
+            // would draw over dropdown menus/context menus/dialogs
+            // that the in-frame caret was correctly hidden under.
+            // Skip carets covered by a blocking overlay registered
+            // this frame (`block_press` rects).
+            if self.ui.blocked(r.x + r.w / 2.0, r.y + r.h / 2.0) {
+                continue;
+            }
             // Matches the editor: a 1px bar inset by 1px vertically.
             ctx.rectangle(r.x, r.y + 1.0, 1.0, r.h - 2.0);
         }
@@ -6624,6 +6632,59 @@ mod tests {
         surf.write_to_png(&mut f).unwrap();
         // The find highlights must be in the cache after the draw.
         assert!(!app.find_matches.is_empty(), "expected find highlights");
+    }
+
+    /// The caret overlay is painted after the whole frame, so it
+    /// must not draw carets that an open dropdown menu covers (the
+    /// in-frame caret is correctly hidden under the menu; the
+    /// overlay used to blink through it).
+    #[test]
+    fn caret_overlay_hidden_under_open_menu() {
+        let store = temp_store("caretooverlaymenu");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("alpha\nbeta\ngamma\n");
+        app.active_doc_mut()
+            .unwrap()
+            .set_caret(Pos::new(0, 0), false);
+        let (w, h) = (520.0, 300.0);
+        let warm = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+        {
+            let ctx = cairo::Context::new(&warm).unwrap();
+            app.draw_frame(&ctx, w, h);
+        }
+        // Overlay alone on a blank surface: caret pixel present.
+        let caret_alpha = |app: &App| -> u8 {
+            let r = app.ui.caret_rects[0];
+            let mut surf =
+                cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+            {
+                let ctx = cairo::Context::new(&surf).unwrap();
+                app.paint_caret_overlay(&ctx);
+            }
+            surf.flush();
+            let data = surf.data().unwrap();
+            let idx = ((r.y as i32 + 2) * w as i32 + r.x as i32) as usize * 4;
+            data[idx + 3]
+        };
+        app.blink_visible = false;
+        {
+            let ctx = cairo::Context::new(&warm).unwrap();
+            app.draw_frame(&ctx, w, h);
+        }
+        assert_ne!(caret_alpha(&app), 0, "overlay paints the caret");
+        // With the File menu open, its dropdown covers the caret on
+        // line 0: the overlay must skip it.
+        app.ui.open_menu = Some("File".into());
+        app.blink_visible = false;
+        {
+            let ctx = cairo::Context::new(&warm).unwrap();
+            app.draw_frame(&ctx, w, h);
+        }
+        assert_eq!(
+            caret_alpha(&app),
+            0,
+            "overlay must not paint over the open menu"
+        );
     }
 
     /// The caret overlay (used when a blink patches only the caret
