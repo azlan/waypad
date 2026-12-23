@@ -1558,6 +1558,52 @@ impl App {
                 return;
             }
         }
+        // Ctrl+K chord: D skip occurrence, U/L case, K kill to line
+        // end, BackSpace kill to line start.
+        if let Some(first) = self.chord.take() {
+            if first == KEY_k && ctrl {
+                match sym {
+                    s if s == KEY_d => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.skip_next_occurrence();
+                        }
+                        self.pending_ensure = true;
+                        return;
+                    }
+                    s if s == KEY_o => {
+                        self.open_folder_dialog();
+                        return;
+                    }
+                    s if s == KEY_b => {
+                        self.exec_action(Action::ToggleSidebar);
+                        return;
+                    }
+                    s if s == KEY_u => {
+                        self.exec_action(Action::UpperCase);
+                        return;
+                    }
+                    s if s == KEY_l => {
+                        self.exec_action(Action::LowerCase);
+                        return;
+                    }
+                    s if s == KEY_k => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.delete_to_line_end();
+                        }
+                        self.backup_due = true;
+                        return;
+                    }
+                    s if s == KEY_BackSpace => {
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.delete_to_line_start();
+                        }
+                        self.backup_due = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if ctrl {
             match sym {
                 s if s == KEY_n => {
@@ -1628,52 +1674,6 @@ impl App {
                     return;
                 }
                 _ => {}
-            }
-        }
-        // Ctrl+K chord: D skip occurrence, U/L case, K kill to line
-        // end, BackSpace kill to line start.
-        if let Some(first) = self.chord.take() {
-            if first == KEY_k && ctrl {
-                match sym {
-                    s if s == KEY_d => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.skip_next_occurrence();
-                        }
-                        self.pending_ensure = true;
-                        return;
-                    }
-                    s if s == KEY_o => {
-                        self.open_folder_dialog();
-                        return;
-                    }
-                    s if s == KEY_b => {
-                        self.exec_action(Action::ToggleSidebar);
-                        return;
-                    }
-                    s if s == KEY_u => {
-                        self.exec_action(Action::UpperCase);
-                        return;
-                    }
-                    s if s == KEY_l => {
-                        self.exec_action(Action::LowerCase);
-                        return;
-                    }
-                    s if s == KEY_k => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.delete_to_line_end();
-                        }
-                        self.backup_due = true;
-                        return;
-                    }
-                    s if s == KEY_BackSpace => {
-                        if let Some(doc) = self.active_doc_mut() {
-                            doc.delete_to_line_start();
-                        }
-                        self.backup_due = true;
-                        return;
-                    }
-                    _ => {}
-                }
             }
         }
         if ctrl && sym == KEY_k {
