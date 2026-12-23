@@ -9,6 +9,7 @@
 
 pub mod buffer;
 pub mod document;
+pub mod findfiles;
 pub mod largefile;
 pub mod multicursor;
 pub mod persist;
@@ -19,6 +20,7 @@ pub mod session;
 
 pub use buffer::{Pos, TextBuffer};
 pub use document::{CaseMode, Document, EditSpan, Encoding, LineEnding, Movement};
+pub use findfiles::{find_in_files, Hit, SearchOptions};
 pub use largefile::{LargeFile, LineIndex, LineView, MappedFile};
 pub use multicursor::Cursor;
 pub use persist::{Paths, Store};

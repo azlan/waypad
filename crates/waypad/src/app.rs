@@ -132,6 +132,11 @@ pub struct FindState {
     pub replacement: String,
     pub match_case: bool,
     pub whole_word: bool,
+    /// Find in Files mode (directory search with a results pane).
+    pub in_files: bool,
+    pub dir: String,
+    pub hits: Vec<waypad_core::Hit>,
+    pub hits_scroll: f64,
 }
 
 pub enum Dialog {
@@ -229,6 +234,8 @@ pub enum Action {
     FindPrev,
     ReplaceOne,
     ReplaceAll,
+    RunFindInFiles,
+    OpenHit(usize),
     CloseFind,
     Goto,
     SplitRow,
@@ -1421,6 +1428,18 @@ impl App {
         if let Some(sel) = self.active_doc().and_then(|d| d.selected_text()) {
             self.find.query = sel;
         }
+        if self.find.dir.is_empty() {
+            self.find.dir = self
+                .active_doc()
+                .and_then(|d| d.path.as_ref())
+                .and_then(|p| p.parent())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                });
+        }
         let id = if replace { "find_r" } else { "find_q" };
         let len = if replace {
             self.find.replacement.len()
@@ -1520,6 +1539,44 @@ impl App {
             }
             Action::Find => self.open_find(false),
             Action::Replace => self.open_find(true),
+            Action::RunFindInFiles => {
+                let query = self.find.query.clone();
+                if !query.is_empty() {
+                    let dir = if self.find.dir.is_empty() {
+                        self.active_doc()
+                            .and_then(|d| d.path.as_ref())
+                            .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+                    } else {
+                        PathBuf::from(&self.find.dir)
+                    };
+                    let opts = waypad_core::SearchOptions {
+                        match_case: self.find.match_case,
+                        ..Default::default()
+                    };
+                    self.find.hits = waypad_core::find_in_files(&dir, &query, &opts);
+                    self.find.hits_scroll = 0.0;
+                    self.find.dir = dir.display().to_string();
+                    self.status_msg = Some(format!(
+                        "{} hit(s) in {}",
+                        self.find.hits.len(),
+                        dir.display()
+                    ));
+                }
+            }
+            Action::OpenHit(i) => {
+                if let Some(hit) = self.find.hits.get(i).cloned() {
+                    self.open_path(&hit.path);
+                    let qlen = self.find.query.chars().count();
+                    if let Some(doc) = self.active_doc_mut() {
+                        let lo = doc.buffer.clamp(Pos::new(hit.line, hit.col));
+                        let hi = doc.buffer.clamp(Pos::new(hit.line, hit.col + qlen));
+                        doc.anchor = Some(lo);
+                        doc.caret = hi;
+                    }
+                    self.pending_ensure = true;
+                }
+            }
             Action::FindNext => self.find_next(false),
             Action::FindPrev => self.find_next(true),
             Action::ReplaceOne => self.replace_one(),
@@ -2027,7 +2084,7 @@ impl App {
             };
 
             let find_h = if self.find.open {
-                if self.find.replace {
+                if self.find.replace || self.find.in_files {
                     66.0
                 } else {
                     36.0
@@ -2035,11 +2092,16 @@ impl App {
             } else {
                 0.0
             };
+            let results_h = if self.find.open && self.find.in_files && !self.find.hits.is_empty() {
+                160.0
+            } else {
+                0.0
+            };
             let content = Rect::new(
                 0.0,
                 title_h + MENU_H + TOOLBAR_H,
                 w,
-                (h - title_h - MENU_H - TOOLBAR_H - STATUS_H - find_h).max(0.0),
+                (h - title_h - MENU_H - TOOLBAR_H - STATUS_H - find_h - results_h).max(0.0),
             );
 
             // ---- layout ----
@@ -2158,9 +2220,15 @@ impl App {
             }
             self.splitters = splitters;
 
-            // ---- find bar ----
+            // ---- find bar + results ----
+            if results_h > 0.0 {
+                let rr = Rect::new(0.0, content.bottom(), w, results_h);
+                let mut find = std::mem::take(&mut self.find);
+                draw_find_results(&mut ui, &mut find, rr, &mut actions);
+                self.find = find;
+            }
             if self.find.open {
-                let fr = Rect::new(0.0, content.bottom(), w, find_h);
+                let fr = Rect::new(0.0, content.bottom() + results_h, w, find_h);
                 let count = self.find_matches.len();
                 let mut find = std::mem::take(&mut self.find);
                 draw_find_bar(&mut ui, &mut find, fr, &mut actions, count);
@@ -3547,6 +3615,46 @@ fn draw_tool_icon(ui: &Ui, icon: ToolIcon, r: Rect, rgb: crate::ui::Rgb) {
 
 // ---------------------------------------------------------------- find bar
 
+/// Hit list of Find in Files: one clickable row per match.
+fn draw_find_results(ui: &mut Ui, find: &mut FindState, r: Rect, actions: &mut Vec<Action>) {
+    ui.fill(r, ui.st.palette.panel);
+    ui.hline(r.x, r.right(), r.y + 0.5, ui.st.palette.border);
+    let row_h = 18.0;
+    if r.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
+        find.hits_scroll -= ui.st.wheel as f64 * row_h * 3.0;
+        ui.st.wheel = 0;
+    }
+    let max = (find.hits.len() as f64 * row_h - r.h).max(0.0);
+    find.hits_scroll = find.hits_scroll.clamp(0.0, max);
+    let first = (find.hits_scroll / row_h).floor() as usize;
+    let count = (r.h / row_h).floor() as usize + 1;
+    for i in first..(first + count).min(find.hits.len()) {
+        let hit = &find.hits[i];
+        let rr = Rect::new(r.x, r.y + (i - first) as f64 * row_h, r.w, row_h);
+        if ui.hovered(rr) {
+            ui.fill(rr, ui.st.palette.button_hover);
+        }
+        let label = format!(
+            "{}:{}: {}",
+            short_path(&hit.path.to_string_lossy(), 36),
+            hit.line + 1,
+            hit.text.trim()
+        );
+        let shown = elide(ui, &label, FontKind::Sans, 12.0, r.w - 16.0);
+        ui.text(
+            8.0,
+            ui.line_top(rr, 12.0),
+            &shown,
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text,
+        );
+        if ui.clickable(&format!("hit-{i}"), rr) {
+            actions.push(Action::OpenHit(i));
+        }
+    }
+}
+
 fn draw_find_bar(
     ui: &mut Ui,
     find: &mut FindState,
@@ -3565,25 +3673,36 @@ fn draw_find_bar(
         13.0,
         ui.st.palette.text,
     );
-    let f = Rect::new(56.0, y, 240.0, 24.0);
+    let f = Rect::new(56.0, y, 200.0, 24.0);
     if ui.text_field("find_q", f, &mut find.query, true) == FieldOutcome::Submitted {
-        actions.push(Action::FindNext);
+        actions.push(if find.in_files {
+            Action::RunFindInFiles
+        } else {
+            Action::FindNext
+        });
     }
     let mut x = f.right() + 8.0;
     ui.checkbox(
         "find_case",
-        Rect::new(x, y, 100.0, 24.0),
+        Rect::new(x, y, 90.0, 24.0),
         "Match case",
         &mut find.match_case,
     );
-    x += 104.0;
+    x += 92.0;
     ui.checkbox(
         "find_word",
-        Rect::new(x, y, 100.0, 24.0),
+        Rect::new(x, y, 90.0, 24.0),
         "Whole word",
         &mut find.whole_word,
     );
-    x += 104.0;
+    x += 92.0;
+    ui.checkbox(
+        "find_in_files",
+        Rect::new(x, y, 74.0, 24.0),
+        "In files",
+        &mut find.in_files,
+    );
+    x += 78.0;
     if ui.button("find_prev", Rect::new(x, y, 72.0, 24.0), "Previous", true) {
         actions.push(Action::FindPrev);
     }
@@ -3617,7 +3736,27 @@ fn draw_find_bar(
     ) {
         actions.push(Action::CloseFind);
     }
-    if find.replace {
+    if find.in_files {
+        let y2 = y + 30.0;
+        ui.text(
+            8.0,
+            ui.line_top(Rect::new(0.0, y2, 60.0, 24.0), 13.0),
+            "Dir:",
+            FontKind::Sans,
+            13.0,
+            ui.st.palette.text,
+        );
+        let f2 = Rect::new(56.0, y2, 420.0, 24.0);
+        ui.text_field("find_dir", f2, &mut find.dir, true);
+        if ui.button(
+            "find_all",
+            Rect::new(f2.right() + 8.0, y2, 90.0, 24.0),
+            "Find All",
+            true,
+        ) {
+            actions.push(Action::RunFindInFiles);
+        }
+    } else if find.replace {
         let y2 = y + 30.0;
         ui.text(
             8.0,
@@ -4393,6 +4532,27 @@ mod tests {
         assert!(!backup_allowed(true, Some(Duration::from_millis(10))));
         assert!(!backup_allowed(true, Some(Duration::from_secs(4))));
         assert!(backup_allowed(true, Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn open_hit_jumps_to_line() {
+        let dir = std::env::temp_dir().join(format!("waypad-hit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "aaa\nbbb target\n").unwrap();
+        let store = temp_store("hit");
+        let mut app = App::new(store, false, true, &[]);
+        app.find.query = "target".into();
+        app.find.hits = waypad_core::find_in_files(&dir, "target", &Default::default());
+        assert_eq!(app.find.hits.len(), 1);
+        app.exec_action(Action::OpenHit(0));
+        let doc = app.active_doc().unwrap();
+        // The match is selected: anchor at its start, caret at its end.
+        assert_eq!(doc.caret.line, 1);
+        assert_eq!(doc.anchor, Some(Pos::new(1, 4)));
+        assert_eq!(doc.caret, Pos::new(1, 10));
+        assert_eq!(doc.selected_text().unwrap(), "target");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

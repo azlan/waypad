@@ -37,7 +37,9 @@ like familiar editors and Sublime Text.
   into lines; typing/deleting/pasting applies at every caret as a
   single undo step, Esc collapses back to one.
 - Line endings preserved (LF / CRLF / CR) and UTF-8 BOM handling.
-- Find / replace with match case and whole word, wrap-around.
+- Find / replace with match case and whole word, wrap-around, and
+  **Find in Files**: recursive directory search with a clickable
+  results pane that jumps to each hit.
 - Go to line, zoom, light/dark theme, line-number toggle.
 - Session state is a plain JSON file you can inspect:
   `~/.config/waypad/session.json`; backups live in
