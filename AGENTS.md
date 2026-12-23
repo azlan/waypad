@@ -81,7 +81,9 @@ Model:
   window individually (Close Window, titlebar ×, compositor close)
   instead discards that window's saved state - session/slot file
   and its backups - so it is not restored next launch; other
-  windows are unaffected. A crash/kill runs no shutdown, so its
+  windows are unaffected. Exception: if it is the only running
+  window (no live sibling pid), closing it any way saves like
+  Exit. A crash/kill runs no shutdown, so its
   backups still recover. A clean tab has no backup and is simply
   re-opened from disk.
 - Multiple windows: one process per window. The primary window
@@ -94,7 +96,9 @@ Model:
   Exit (Ctrl+Q) SIGTERMs every sibling pid (handled as a graceful
   save-and-exit in `main`); Close Window closes only its own
   window and discards its slot (or `session.json` for the primary,
-  including an adopted slot - see `discard_window_state`). Slot
+  including an adopted slot - see `discard_window_state`), unless
+  it is the only running window (`only_running_window`), when it
+  saves like Exit. Slot
   windows never take the session flock, orphan
   recovery, or shared-backup cleanup (the primary's cleanup keeps
   slot-referenced backups and is skipped while any slot process is

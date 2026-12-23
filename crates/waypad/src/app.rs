@@ -1528,13 +1528,28 @@ impl App {
     }
 
     /// Close Window (Ctrl+Shift+W, titlebar ×, compositor close):
-    /// close only this window and discard its saved state, so the
-    /// next launch does not restore it (unlike Exit, which preserves
-    /// every window). Other windows are unaffected.
+    /// close only this window. If other windows keep running, its
+    /// saved state is discarded so the next launch does not restore
+    /// it; if it is the only running window, closing it any way
+    /// saves everything like Exit (see `only_running_window`).
     pub fn request_close_window(&mut self) {
         self.close_discards_state = true;
         self.quitting = true;
         self.running = false;
+    }
+
+    /// Is this the only waypad window currently running (no live
+    /// sibling pid in the registry)? Ephemeral per-instance windows
+    /// are not multi-window participants and never count as such.
+    fn only_running_window(&self) -> bool {
+        if self.window_id.is_none() && self.session_lock.is_none() {
+            return false;
+        }
+        let own = self.effective_window_id();
+        self.store
+            .window_pids()
+            .iter()
+            .all(|(id, pid)| id == own || !Store::process_alive(*pid))
     }
 
     /// Pid-registry id of this window: its slot id, or "main" for the
@@ -3004,7 +3019,7 @@ impl App {
         if !self.persist_enabled {
             return;
         }
-        if self.close_discards_state {
+        if self.close_discards_state && !self.only_running_window() {
             self.discard_window_state();
             return;
         }
@@ -8877,7 +8892,10 @@ mod tests {
         }
         assert!(store.load_window_state("win-test1").is_some());
         assert!(store.read_backup(&Store::backup_name("buf-slot1")).is_ok());
-        // Closed individually: slot and backup are discarded.
+        // Closed individually while a sibling (the primary) is still
+        // running: slot and backup are discarded. (The sibling is
+        // simulated with this process's pid in the registry.)
+        store.write_window_pid("main", std::process::id()).unwrap();
         {
             let mut app = App::new_for_window(store.clone(), "win-test1", true, &[]);
             app.request_close_window();
@@ -8897,8 +8915,9 @@ mod tests {
     }
 
     #[test]
-    fn closing_primary_discards_session_and_adopted_slot() {
-        // Plain primary: close discards session.json and backups.
+    fn closing_primary_with_sibling_running_discards_session() {
+        // Plain primary: with a sibling still running, close
+        // discards session.json and backups.
         let store = temp_store("closeprimary");
         {
             let mut app = App::new(store.clone(), true, true, &[]);
@@ -8907,6 +8926,9 @@ mod tests {
         }
         assert!(store.load_session().is_some());
         assert_eq!(store.list_backups().unwrap().len(), 1);
+        store
+            .write_window_pid("win-other", std::process::id())
+            .unwrap();
         {
             let mut app = App::new(store.clone(), true, true, &[]);
             app.request_close_window();
@@ -8928,6 +8950,9 @@ mod tests {
             ..TabSession::default()
         });
         store.save_window_state(&state).unwrap();
+        store
+            .write_window_pid("win-other", std::process::id())
+            .unwrap();
         {
             let mut app = App::new(store.clone(), true, true, &[]);
             assert_eq!(app.adopted_slot.as_deref(), Some("win-adopt"));
@@ -8939,6 +8964,76 @@ mod tests {
         let app = App::new(store, true, true, &[]);
         assert!(app.pending_window_spawns.is_empty());
         assert_eq!(app.active_doc().unwrap().text(), "");
+    }
+
+    #[test]
+    fn closing_the_only_window_preserves_its_state() {
+        // Only one window running: closing it any way saves like
+        // Exit, so the next launch restores everything.
+        let store = temp_store("onlyprimary");
+        {
+            let mut app = App::new(store.clone(), true, true, &[]);
+            app.active_doc_mut().unwrap().insert("keep me");
+            app.shutdown();
+        }
+        {
+            let mut app = App::new(store.clone(), true, true, &[]);
+            app.request_close_window();
+            app.shutdown();
+        }
+        assert!(store.load_session().is_some(), "session preserved");
+        assert_eq!(store.list_backups().unwrap().len(), 1);
+        let app = App::new(store.clone(), true, true, &[]);
+        assert_eq!(app.active_doc().unwrap().text(), "keep me");
+        drop(app);
+
+        // Only a slot window running: its slot is preserved and a
+        // relaunch adopts it with its edits.
+        let store = temp_store("onlyslot");
+        let mut state = WindowState::new("win-only");
+        state.panes[0].tabs.push(TabSession {
+            id: "buf-only".into(),
+            title: "only".into(),
+            ..TabSession::default()
+        });
+        store.save_window_state(&state).unwrap();
+        {
+            let mut app = App::new_for_window(store.clone(), "win-only", true, &[]);
+            app.active_doc_mut().unwrap().insert("keep slot");
+            app.shutdown();
+        }
+        {
+            let mut app = App::new_for_window(store.clone(), "win-only", true, &[]);
+            app.request_close_window();
+            app.shutdown();
+        }
+        assert!(
+            store.load_window_state("win-only").is_some(),
+            "slot preserved"
+        );
+        let app = App::new(store, true, true, &[]);
+        assert_eq!(app.active_doc().unwrap().text(), "keep slot");
+        drop(app);
+
+        // Adopted slot alone: closing saves it as the primary
+        // session (and consumes the slot file).
+        let store = temp_store("onlyadopt");
+        let mut state = WindowState::new("win-adopt2");
+        state.panes[0].tabs.push(TabSession {
+            id: "buf-adopt2".into(),
+            title: "adopted".into(),
+            ..TabSession::default()
+        });
+        store.save_window_state(&state).unwrap();
+        {
+            let mut app = App::new(store.clone(), true, true, &[]);
+            assert_eq!(app.adopted_slot.as_deref(), Some("win-adopt2"));
+            app.request_close_window();
+            app.shutdown();
+        }
+        let session = store.load_session().expect("adopted state saved");
+        assert_eq!(session.panes[0].tabs[0].title, "adopted");
+        assert!(store.load_window_state("win-adopt2").is_none());
     }
 
     #[test]
