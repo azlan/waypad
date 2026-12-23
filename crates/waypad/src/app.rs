@@ -63,6 +63,8 @@ pub struct Tab {
     /// Geometry of the last draw (key scrolling for preview tabs).
     pub line_h: f64,
     pub view_h: f64,
+    /// Bookmarked lines (Familiar-editor F2 navigation).
+    pub bookmarks: std::collections::BTreeSet<usize>,
 }
 
 impl Tab {
@@ -83,6 +85,7 @@ impl Tab {
             preview: None,
             line_h: 0.0,
             view_h: 0.0,
+            bookmarks: Default::default(),
         }
     }
 }
@@ -256,6 +259,9 @@ pub enum Action {
     TrimWhitespace,
     InsertDateTime,
     NextOccurrence,
+    ToggleBookmark,
+    NextBookmark,
+    PrevBookmark,
     DuplicateLine,
     DeleteLine,
     MoveLineUp,
@@ -551,6 +557,7 @@ impl App {
                 preview: None,
                 line_h: 0.0,
                 view_h: 0.0,
+                bookmarks: Default::default(),
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -1247,6 +1254,25 @@ impl App {
             self.exec_action(Action::InsertDateTime);
             return;
         }
+        if sym == KEY_F2 {
+            let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
+            let mut jumped = false;
+            if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
+                let line = tab.doc.caret.line;
+                if ctrl {
+                    if !tab.bookmarks.remove(&line) {
+                        tab.bookmarks.insert(line);
+                    }
+                } else if let Some(target) = next_bookmark(&tab.bookmarks, line, !shift) {
+                    tab.doc.set_caret(Pos::new(target, 0), false);
+                    jumped = true;
+                }
+            }
+            if jumped {
+                self.pending_ensure = true;
+            }
+            return;
+        }
         // Wrapped lines: up/down move by visual row, keeping the
         // column inside the row.
         if self.settings.word_wrap && !ctrl && (sym == KEY_Up || sym == KEY_Down) {
@@ -1658,6 +1684,30 @@ impl App {
                     d.insert(&local_stamp());
                 }
                 self.backup_due = true;
+            }
+            Action::ToggleBookmark => {
+                let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
+                if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
+                    let line = tab.doc.caret.line;
+                    if !tab.bookmarks.remove(&line) {
+                        tab.bookmarks.insert(line);
+                    }
+                }
+            }
+            Action::NextBookmark | Action::PrevBookmark => {
+                let forward = matches!(action, Action::NextBookmark);
+                let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
+                let mut target = None;
+                if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
+                    let line = tab.doc.caret.line;
+                    if let Some(t) = next_bookmark(&tab.bookmarks, line, forward) {
+                        tab.doc.set_caret(Pos::new(t, 0), false);
+                        target = Some(t);
+                    }
+                }
+                if target.is_some() {
+                    self.pending_ensure = true;
+                }
             }
             Action::NextOccurrence => {
                 if let Some(d) = self.active_doc_mut() {
@@ -2309,6 +2359,10 @@ impl App {
                     MenuItem::action("Toggle Comment", "Ctrl+/"),
                     MenuItem::action("Go to Matching Bracket", "Ctrl+B"),
                     MenuItem::sep(),
+                    MenuItem::action("Toggle Bookmark", "Ctrl+F2"),
+                    MenuItem::action("Next Bookmark", "F2"),
+                    MenuItem::action("Previous Bookmark", "Shift+F2"),
+                    MenuItem::sep(),
                     MenuItem::action("Sort Lines Ascending", ""),
                     MenuItem::action("Sort Lines Descending", ""),
                     MenuItem::action("Trim Trailing Whitespace", ""),
@@ -2433,6 +2487,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         preview: None,
         line_h: 0.0,
         view_h: 0.0,
+        bookmarks: Default::default(),
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2579,6 +2634,28 @@ fn backup_allowed(large: bool, since_last: Option<std::time::Duration>) -> bool 
     match since_last {
         None => true,
         Some(d) => !large || d >= LARGE_BACKUP_INTERVAL,
+    }
+}
+
+/// Next (or previous) bookmarked line from `line`, wrapping around.
+fn next_bookmark(
+    set: &std::collections::BTreeSet<usize>,
+    line: usize,
+    forward: bool,
+) -> Option<usize> {
+    if set.is_empty() {
+        return None;
+    }
+    if forward {
+        set.range(line + 1..)
+            .next()
+            .copied()
+            .or_else(|| set.iter().next().copied())
+    } else {
+        set.range(..line)
+            .next_back()
+            .copied()
+            .or_else(|| set.iter().next_back().copied())
     }
 }
 
@@ -3076,6 +3153,7 @@ fn draw_pane(
             &mut tab.wrap,
             &mut tab.width,
             large,
+            &tab.bookmarks,
         );
     }
 }
@@ -3737,6 +3815,9 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Lowercase") => Action::LowerCase,
         ("Edit", "Toggle Comment") => Action::ToggleComment,
         ("Edit", "Go to Matching Bracket") => Action::GotoBracket,
+        ("Edit", "Toggle Bookmark") => Action::ToggleBookmark,
+        ("Edit", "Next Bookmark") => Action::NextBookmark,
+        ("Edit", "Previous Bookmark") => Action::PrevBookmark,
         ("Edit", "Sort Lines Ascending") => Action::SortAsc,
         ("Edit", "Sort Lines Descending") => Action::SortDesc,
         ("Edit", "Trim Trailing Whitespace") => Action::TrimWhitespace,
@@ -4312,6 +4393,21 @@ mod tests {
         assert!(!backup_allowed(true, Some(Duration::from_millis(10))));
         assert!(!backup_allowed(true, Some(Duration::from_secs(4))));
         assert!(backup_allowed(true, Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn bookmark_navigation() {
+        let set: std::collections::BTreeSet<usize> = [3usize, 10, 42].into_iter().collect();
+        assert_eq!(next_bookmark(&set, 0, true), Some(3));
+        assert_eq!(next_bookmark(&set, 3, true), Some(10));
+        // Wrap forward and backward.
+        assert_eq!(next_bookmark(&set, 42, true), Some(3));
+        assert_eq!(next_bookmark(&set, 3, false), Some(42));
+        assert_eq!(next_bookmark(&set, 20, false), Some(10));
+        assert_eq!(
+            next_bookmark(&std::collections::BTreeSet::new(), 0, true),
+            None
+        );
     }
 
     #[test]

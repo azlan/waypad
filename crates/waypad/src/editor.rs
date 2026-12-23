@@ -732,6 +732,7 @@ pub fn draw(
     wrap: &mut WrapCache,
     width: &mut WidthCache,
     large: bool,
+    bookmarks: &std::collections::BTreeSet<usize>,
 ) {
     use crate::ui::Rgb;
     let m = metrics(ui, doc, rect, style);
@@ -914,6 +915,18 @@ pub fn draw(
                 m.font_size,
                 pal.text,
             );
+        }
+        if show_number && bookmarks.contains(&line_i) {
+            ui.ctx
+                .set_source_rgb(pal.accent.0, pal.accent.1, pal.accent.2);
+            ui.ctx.arc(
+                rect.x + 6.0,
+                y + m.line_h / 2.0,
+                3.0,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            let _ = ui.ctx.fill();
         }
         if style.show_line_numbers && show_number {
             let num = (line_i + 1).to_string();
@@ -1614,6 +1627,7 @@ mod tests {
             &mut wrap,
             &mut width,
             false,
+            &std::collections::BTreeSet::new(),
         );
         assert!(
             width.visible_max() <= 10,
