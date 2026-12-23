@@ -1197,7 +1197,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) {
                     if state.ctrl_down {
                         // Ctrl+wheel zooms, like every text editor.
-                        let fs = (state.settings.font_size + f64::from(discrete.signum()))
+                        // Wheel down (positive) zooms out, matching
+                        // the smooth-axis path.
+                        let fs = (state.settings.font_size - f64::from(discrete.signum()))
                             .clamp(8.0, 32.0);
                         state.settings.font_size = fs;
                         state.session_dirty = true;

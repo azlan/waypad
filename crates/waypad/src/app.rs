@@ -3250,7 +3250,7 @@ fn draw_mirror(
     let m = editor::metrics(ui, &tab.doc, editor_rect, style);
     let max = editor::max_scroll(ui, &tab.doc, editor_rect, style, &mut tab.wrap);
     if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
-        mirror.mirror_scroll -= ui.st.wheel as f64 * m.line_h * 3.0;
+        mirror.mirror_scroll += ui.st.wheel as f64 * m.line_h * 3.0;
         ui.st.wheel = 0;
     }
     mirror.mirror_scroll = mirror.mirror_scroll.clamp(0.0, max);
@@ -3472,7 +3472,9 @@ fn draw_pane(
             tab.view_h = editor_rect.h;
             let max = (lines as f64 * m.line_h - editor_rect.h).max(0.0);
             if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
-                tab.scroll -= ui.st.wheel as f64 * m.line_h * 3.0;
+                // Wayland: positive = scroll down = later lines, so the
+                // offset grows (this was inverted before).
+                tab.scroll += ui.st.wheel as f64 * m.line_h * 3.0;
                 tab.scroll = tab.scroll.clamp(0.0, max);
                 ui.st.wheel = 0;
             }
@@ -3505,7 +3507,9 @@ fn draw_pane(
         if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
             if ui.st.wheel != 0 {
                 let m = editor::metrics(ui, &tab.doc, editor_rect, style);
-                tab.scroll -= ui.st.wheel as f64 * m.line_h * 3.0;
+                // Wayland: positive = scroll down = later lines, so the
+                // offset grows (this was inverted before).
+                tab.scroll += ui.st.wheel as f64 * m.line_h * 3.0;
                 ui.st.wheel = 0;
                 editor::clamp_scroll(
                     ui,
@@ -3518,7 +3522,7 @@ fn draw_pane(
             }
             if ui.st.wheel_x != 0 {
                 let m = editor::metrics(ui, &tab.doc, editor_rect, style);
-                tab.scroll_x -= ui.st.wheel_x as f64 * m.char_w * 4.0;
+                tab.scroll_x += ui.st.wheel_x as f64 * m.char_w * 4.0;
                 tab.scroll_x = tab.scroll_x.max(0.0);
                 ui.st.wheel_x = 0;
             }
@@ -4191,7 +4195,7 @@ fn draw_find_results(ui: &mut Ui, find: &mut FindState, r: Rect, actions: &mut V
     ui.hline(r.x, r.right(), r.y + 0.5, ui.st.palette.border);
     let row_h = 18.0;
     if r.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
-        find.hits_scroll -= ui.st.wheel as f64 * row_h * 3.0;
+        find.hits_scroll += ui.st.wheel as f64 * row_h * 3.0;
         ui.st.wheel = 0;
     }
     let max = (find.hits.len() as f64 * row_h - r.h).max(0.0);
