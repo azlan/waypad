@@ -3985,6 +3985,11 @@ fn draw_pane(
                 fcx.actions.push(Action::CloseTabAt(pane_idx, i));
             }
             if ui.pressed(&format!("tab-{pane_idx}-{i}"), tr) {
+                // Double-click promotes a preview tab to a permanent
+                // one (Sublime does the same in the tab strip).
+                if fcx.press_double {
+                    pane.tabs[i].transient = false;
+                }
                 fcx.actions.push(Action::ActivateTab(pane_idx, i));
                 *fcx.tab_drag = Some((pane_idx, i, ui.st.press.map(|p| p.0).unwrap_or(tr.x)));
             }
@@ -8022,6 +8027,35 @@ mod tests {
             .tabs
             .iter()
             .any(|t| t.doc(&app.docs).path.as_deref() == Some(dir.join("c.txt").as_path())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn double_click_tab_header_pins_preview() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-tabpin-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let store = temp_store("tabpin");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path_as(&dir.join("a.txt"), true);
+        assert!(app.panes[0].tabs[0].transient);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        let strip = app.panes[0].strip_rect;
+        app.press_double = true;
+        app.ui.on_press(strip.x + 40.0, strip.y + strip.h / 2.0);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        assert!(!app.panes[0].tabs[0].transient, "double-click pins the tab");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
