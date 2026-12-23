@@ -174,6 +174,8 @@ pub struct App {
     pub middle_down: bool,
     /// Active column selection: (anchor, current).
     pub column_drag: Option<(Pos, Pos)>,
+    /// Draw our own titlebar (compositor has no server-side decorations).
+    pub csd_active: bool,
     /// Held for the process lifetime: the session-state flock.
     pub session_lock: Option<File>,
     /// False when another instance owns the state (or --no-session).
@@ -691,7 +693,6 @@ delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
-delegate_noop!(App: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
@@ -767,6 +768,24 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                     state.maybe_init_xdg_surface(qh);
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            if let WEnum::Value(mode) = mode {
+                state.csd_active = mode == zxdg_toplevel_decoration_v1::Mode::ClientSide;
+                state.dirty = true;
             }
         }
     }

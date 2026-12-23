@@ -25,6 +25,7 @@ use crate::App;
 pub const TAB_H: f64 = 30.0;
 pub const MENU_H: f64 = 26.0;
 pub const TOOLBAR_H: f64 = 30.0;
+pub const TITLE_H: f64 = 32.0;
 pub const STATUS_H: f64 = 24.0;
 pub const SPLIT_GAP: f64 = 8.0;
 
@@ -433,6 +434,7 @@ impl App {
             alt_down: false,
             middle_down: false,
             column_drag: None,
+            csd_active: false,
             session_lock: lock,
             persist_enabled,
             sb_drag: None,
@@ -1745,6 +1747,15 @@ impl App {
             ui.st.modal = dialog_taken.is_some();
             let win = Rect::new(0.0, 0.0, w, h);
             ui.fill(win, ui.st.palette.window);
+            // No decoration object means the compositor gave us none.
+            if self.toplevel_decoration.is_none() {
+                self.csd_active = self.decoration_manager.is_none();
+            }
+            let title_h = if self.csd_active {
+                self.draw_titlebar(&mut ui, w, h)
+            } else {
+                0.0
+            };
 
             let find_h = if self.find.open {
                 if self.find.replace {
@@ -1757,9 +1768,9 @@ impl App {
             };
             let content = Rect::new(
                 0.0,
-                MENU_H + TOOLBAR_H,
+                title_h + MENU_H + TOOLBAR_H,
                 w,
-                (h - MENU_H - TOOLBAR_H - STATUS_H - find_h).max(0.0),
+                (h - title_h - MENU_H - TOOLBAR_H - STATUS_H - find_h).max(0.0),
             );
 
             // ---- layout ----
@@ -1784,11 +1795,11 @@ impl App {
             }
 
             // ---- menu bar ----
-            ui.menu_bar(0.0, 0.0, w, &menus);
-            ui.block_open_menu(&menus, MENU_H);
+            ui.menu_bar(0.0, title_h, w, &menus);
+            ui.block_open_menu(&menus, title_h + MENU_H);
 
             // ---- toolbar ----
-            let tool_hint = self.draw_toolbar(&mut ui, w, &mut actions);
+            let tool_hint = self.draw_toolbar(&mut ui, w, title_h, &mut actions);
 
             let modal = dialog_taken.is_some();
             let press_double = std::mem::take(&mut self.press_double);
@@ -1900,7 +1911,7 @@ impl App {
             }
 
             // ---- menu dropdown ----
-            if let Some(hit) = ui.menu_dropdown(&menus, MENU_H) {
+            if let Some(hit) = ui.menu_dropdown(&menus, title_h + MENU_H) {
                 if let Some(a) = menu_action(&hit.path) {
                     actions.push(a);
                 } else if hit.path.len() == 3
@@ -2789,9 +2800,10 @@ impl App {
         &self,
         ui: &mut Ui,
         w: f64,
+        top: f64,
         actions: &mut Vec<Action>,
     ) -> Option<(String, Rect)> {
-        let bar = Rect::new(0.0, MENU_H, w, TOOLBAR_H);
+        let bar = Rect::new(0.0, top + MENU_H, w, TOOLBAR_H);
         ui.fill(bar, ui.st.palette.window);
         ui.hline(bar.x, bar.right(), bar.bottom() - 0.5, ui.st.palette.border);
         let can_undo = self.active_doc().map(|d| d.can_undo()).unwrap_or(false);
@@ -2828,7 +2840,7 @@ impl App {
         ];
         let groups = [5usize, 8, 10, 12, 15, 17];
         let mut x = 6.0;
-        let y = MENU_H + 3.0;
+        let y = top + MENU_H + 3.0;
         let mut hint = None;
         for (i, (icon, label, action, enabled)) in items.iter().enumerate() {
             if groups.contains(&i) {
@@ -2858,6 +2870,125 @@ impl App {
 }
 
 /// Width of the toplevel surface (toolbar spans it fully).
+impl App {
+    /// Custom titlebar for compositors without server-side
+    /// decorations (GNOME/Mutter): title, window buttons, drag to
+    /// move and edge resize via xdg_toplevel requests.
+    fn draw_titlebar(&mut self, ui: &mut Ui, w: f64, h: f64) -> f64 {
+        let r = Rect::new(0.0, 0.0, w, TITLE_H);
+        ui.fill(r, ui.st.palette.window);
+        ui.hline(0.0, w, r.bottom() - 0.5, ui.st.palette.border);
+        let bw = 36.0;
+        let buttons = [
+            ("csd-min", Rect::new(w - 3.0 * bw, 0.0, bw, TITLE_H)),
+            ("csd-max", Rect::new(w - 2.0 * bw, 0.0, bw, TITLE_H)),
+            ("csd-close", Rect::new(w - bw, 0.0, bw, TITLE_H)),
+        ];
+        for (id, rect) in buttons {
+            let hovered = ui.hovered(rect);
+            if hovered {
+                let col = if id == "csd-close" {
+                    (0.85, 0.25, 0.25)
+                } else {
+                    ui.st.palette.button_hover
+                };
+                ui.fill(rect, col);
+            }
+            let c = if hovered && id == "csd-close" {
+                (1.0, 1.0, 1.0)
+            } else {
+                ui.st.palette.text
+            };
+            ui.ctx.set_source_rgb(c.0, c.1, c.2);
+            ui.ctx.set_line_width(1.3);
+            let cx = rect.x + rect.w / 2.0;
+            let cy = rect.y + rect.h / 2.0;
+            match id {
+                "csd-min" => {
+                    ui.ctx.move_to(cx - 5.0, cy + 4.0);
+                    ui.ctx.line_to(cx + 5.0, cy + 4.0);
+                }
+                "csd-max" => {
+                    if self.toplevel_maximized {
+                        ui.ctx.rectangle(cx - 4.5, cy - 4.5, 7.5, 7.5);
+                        ui.ctx.rectangle(cx - 1.5, cy - 1.5, 7.5, 7.5);
+                    } else {
+                        ui.ctx.rectangle(cx - 5.0, cy - 4.5, 10.0, 9.0);
+                    }
+                }
+                _ => {
+                    ui.ctx.move_to(cx - 5.0, cy - 5.0);
+                    ui.ctx.line_to(cx + 5.0, cy + 5.0);
+                    ui.ctx.move_to(cx + 5.0, cy - 5.0);
+                    ui.ctx.line_to(cx - 5.0, cy + 5.0);
+                }
+            }
+            let _ = ui.ctx.stroke();
+            if ui.clickable(id, rect) {
+                match id {
+                    "csd-min" => {
+                        if let Some(tl) = self.toplevel.as_ref() {
+                            tl.set_minimized();
+                        }
+                    }
+                    "csd-max" => self.toggle_maximized(),
+                    _ => self.request_quit(),
+                }
+            }
+        }
+        let title = self.last_title.clone();
+        let tw = ui.measure(&title, FontKind::Sans, 13.0);
+        ui.text(
+            ((w - tw) / 2.0).max(8.0),
+            ui.line_top(r, 13.0),
+            &title,
+            FontKind::Sans,
+            13.0,
+            ui.st.palette.text,
+        );
+        if let Some((px, py)) = ui.st.press {
+            if !ui.st.press_claimed {
+                let edge = 8.0;
+                let (left, right, top, bottom) =
+                    (px < edge, px > w - edge, py < edge, py > h - edge);
+                use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
+                let edges = match (left, right, top, bottom) {
+                    (true, _, true, _) => Some(ResizeEdge::TopLeft),
+                    (_, true, true, _) => Some(ResizeEdge::TopRight),
+                    (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+                    (_, true, _, true) => Some(ResizeEdge::BottomRight),
+                    (true, _, _, _) => Some(ResizeEdge::Left),
+                    (_, true, _, _) => Some(ResizeEdge::Right),
+                    (_, _, true, _) => Some(ResizeEdge::Top),
+                    (_, _, _, true) => Some(ResizeEdge::Bottom),
+                    _ => None,
+                };
+                if let Some(edges) = edges {
+                    if !self.toplevel_maximized {
+                        ui.st.press_claimed = true;
+                        if let (Some(tl), Some(seat)) = (self.toplevel.as_ref(), self.seat.as_ref())
+                        {
+                            tl.resize(seat, self.serial, edges);
+                        }
+                    }
+                } else if r.contains(px, py) {
+                    ui.st.press_claimed = true;
+                    if self.press_double {
+                        self.press_double = false;
+                        self.toggle_maximized();
+                    } else if !self.toplevel_maximized {
+                        if let (Some(tl), Some(seat)) = (self.toplevel.as_ref(), self.seat.as_ref())
+                        {
+                            tl._move(seat, self.serial);
+                        }
+                    }
+                }
+            }
+        }
+        TITLE_H
+    }
+}
+
 fn draw_tooltip(ui: &mut Ui, label: &str, btn: Rect) {
     let tw = ui.measure(label, FontKind::Sans, 12.0) + 14.0;
     let r = Rect::new(btn.x, btn.bottom() + 4.0, tw, 22.0);
@@ -3752,6 +3883,22 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         surf.write_to_png(&mut f).unwrap();
         assert_eq!(app.active_doc().unwrap().cursor_count(), 3);
+    }
+
+    #[test]
+    fn draw_csd_titlebar_offscreen() {
+        let store = temp_store("csd");
+        let mut app = App::new(store, false, true, &[]);
+        app.csd_active = true;
+        app.last_title = "demo.txt - waypad".into();
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 700, 420).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 700.0, 420.0);
+        }
+        let path = std::env::temp_dir().join("waypad-csd.png");
+        let mut f = std::fs::File::create(&path).unwrap();
+        surf.write_to_png(&mut f).unwrap();
     }
 
     #[test]
