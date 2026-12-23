@@ -4101,13 +4101,27 @@ fn draw_tool_icon(ui: &Ui, icon: ToolIcon, r: Rect, rgb: crate::ui::Rgb) {
             let _ = ctx.stroke();
         }
         ToolIcon::SaveAs => {
-            ctx.rectangle(cx - 7.0, cy - 6.5, 9.0, 10.0);
+            // Floppy (like Save) shifted up-left, plus a pencil:
+            // "save to a new place", not a checkbox.
+            ctx.rectangle(cx - 8.5, cy - 8.0, 9.0, 9.5);
             let _ = ctx.stroke();
-            ctx.move_to(cx + 1.0, cy + 6.0);
-            ctx.line_to(cx + 6.5, cy + 0.5);
-            ctx.move_to(cx - 0.5, cy + 4.5);
-            ctx.line_to(cx + 1.0, cy + 6.0);
+            ctx.rectangle(cx - 6.0, cy - 8.0, 4.0, 3.0);
             let _ = ctx.stroke();
+            ctx.rectangle(cx - 6.5, cy - 0.8, 5.0, 2.0);
+            let _ = ctx.stroke();
+            // Filled pencil along the 45-degree diagonal: tapered
+            // body and a diamond tip.
+            ctx.move_to(cx + 3.8, cy + 6.6);
+            ctx.line_to(cx + 8.4, cy + 2.0);
+            ctx.line_to(cx + 6.2, cy - 0.2);
+            ctx.line_to(cx + 1.6, cy + 4.4);
+            ctx.close_path();
+            let _ = ctx.fill();
+            ctx.move_to(cx + 0.3, cy + 7.0);
+            ctx.line_to(cx + 3.8, cy + 6.6);
+            ctx.line_to(cx + 1.6, cy + 4.4);
+            ctx.close_path();
+            let _ = ctx.fill();
         }
         ToolIcon::Close => {
             ctx.move_to(cx - 5.0, cy - 5.0);
@@ -5114,6 +5128,47 @@ mod tests {
             app.active_doc_mut().unwrap().insert("x");
         }
         eprintln!("perf: 50 plain inserts: {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn icon_preview() {
+        // Renders every toolbar icon at real size in a row, for visual
+        // inspection (upscale the PNG afterwards).
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 19 * 30, 30).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = crate::ui::UiState::new();
+        st.palette = crate::ui::PALETTE_DARK;
+        let ui = crate::ui::Ui::new(&ctx, &mut st);
+        ui.fill(
+            crate::ui::Rect::new(0.0, 0.0, 19.0 * 30.0, 30.0),
+            ui.st.palette.window,
+        );
+        let icons = [
+            ToolIcon::New,
+            ToolIcon::Open,
+            ToolIcon::Save,
+            ToolIcon::SaveAs,
+            ToolIcon::Close,
+            ToolIcon::Cut,
+            ToolIcon::Copy,
+            ToolIcon::Paste,
+            ToolIcon::Undo,
+            ToolIcon::Redo,
+            ToolIcon::Find,
+            ToolIcon::Replace,
+            ToolIcon::ZoomIn,
+            ToolIcon::ZoomOut,
+            ToolIcon::Wrap,
+            ToolIcon::SplitH,
+            ToolIcon::SplitV,
+        ];
+        for (i, icon) in icons.iter().enumerate() {
+            let r = crate::ui::Rect::new(4.0 + i as f64 * 30.0, 4.0, 24.0, 22.0);
+            draw_tool_icon(&ui, *icon, r, ui.st.palette.text);
+        }
+        let mut f = std::fs::File::create("/tmp/icons.png").unwrap();
+        surf.write_to_png(&mut f).unwrap();
     }
 
     #[test]
