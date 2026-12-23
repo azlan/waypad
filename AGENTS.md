@@ -159,7 +159,8 @@ comparing buffer content.
 - [x] Stage 6: session wiring in the frontend (restore + autosave),
       README, GUI smoke test
 
-Known gaps / next: CSD titlebar for GNOME, multi-line search,
+Known gaps / next: multi-gigabyte files (needs mmap + piece table +
+virtualized rendering; a 512 MB open guard exists), multi-line search,
 per-instance sessions for a second concurrent instance, column
 editing. Syntax highlighting is a hand-written lexer; the user
 suggested tree-sitter as a possible future replacement for accurate,

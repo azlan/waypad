@@ -116,6 +116,13 @@ extra tabs instead of being deleted.
 See `AGENTS.md` for the full design notes and the implementation
 plan.
 
+## Large files
+
+Files are loaded into memory as lines, so the practical limit is
+hundreds of megabytes (opens are refused above 512 MB for now).
+Multi-gigabyte log files would need memory-mapped loading, a piece
+table and virtualized rendering - tracked as future work.
+
 ## Known gaps
 
 - No horizontal scrollbar (wheel/keyboard scroll both axes), no

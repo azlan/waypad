@@ -537,6 +537,22 @@ impl App {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path) {
+        // Whole-file loading: refuse what would eat all RAM (see README).
+        const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > MAX_FILE_BYTES {
+                self.dialog = Some(Dialog::Message {
+                    title: "File too large".into(),
+                    text: format!(
+                        "{} is {} MB. waypad loads whole files into memory, so multi-gigabyte files are not supported yet (current limit: {} MB). Splitting the file or using a streaming tool is recommended.",
+                        path.display(),
+                        meta.len() / (1024 * 1024),
+                        MAX_FILE_BYTES / (1024 * 1024)
+                    ),
+                });
+                return;
+            }
+        }
         // Focus an existing tab for the same file instead of a duplicate.
         let canon = std::fs::canonicalize(path).ok();
         for (pi, pane) in self.panes.iter().enumerate() {
