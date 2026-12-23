@@ -976,6 +976,24 @@ pub fn handle_key(
     if alt {
         return EditEffect::NotHandled;
     }
+    if doc.readonly {
+        // A large-file preview: navigation, selection, copy and the
+        // find bar stay usable; anything that would modify the buffer
+        // is swallowed.
+        let allowed = matches!(sym, _ if sym == KEY_Left
+            || sym == KEY_Right
+            || sym == KEY_Up
+            || sym == KEY_Down
+            || sym == KEY_Home
+            || sym == KEY_End
+            || sym == KEY_Page_Up
+            || sym == KEY_Page_Down
+            || sym == KEY_Escape)
+            || (ctrl && (sym == KEY_a || sym == KEY_c || sym == KEY_f || sym == KEY_g));
+        if !allowed {
+            return EditEffect::Handled;
+        }
+    }
     if ctrl {
         match sym {
             s if s == KEY_z => {
@@ -1322,6 +1340,23 @@ mod tests {
         assert!((t.x - 150.0).abs() < 1e-9);
         let t = hthumb_rect(track, 100.0, 100_000.0, 0.0).unwrap();
         assert_eq!(t.w, 24.0);
+    }
+
+    #[test]
+    fn readonly_blocks_edits_but_not_moves() {
+        use xkbcommon::xkb::keysyms::*;
+        let mut d = Document::from_text("t", "abc", None);
+        d.readonly = true;
+        assert_eq!(
+            handle_key(&mut d, KEY_Right, false, false, false, "", 4),
+            EditEffect::Handled
+        );
+        assert_eq!(d.caret, Pos::new(0, 1));
+        for (sym, utf8) in [(KEY_x, "x"), (KEY_Return, ""), (KEY_BackSpace, "")] {
+            handle_key(&mut d, sym, false, false, false, utf8, 4);
+        }
+        assert_eq!(d.text(), "abc");
+        assert_eq!(d.caret, Pos::new(0, 1));
     }
 
     #[test]

@@ -551,22 +551,13 @@ impl App {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path) {
-        // Whole-file loading: refuse what would eat all RAM (see README).
+        // Whole-file loading above this size would eat all RAM:
+        // open a bounded read-only preview instead (see README).
         const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
-        if let Ok(meta) = std::fs::metadata(path) {
-            if meta.len() > MAX_FILE_BYTES {
-                self.dialog = Some(Dialog::Message {
-                    title: "File too large".into(),
-                    text: format!(
-                        "{} is {} MB. waypad loads whole files into memory, so multi-gigabyte files are not supported yet (current limit: {} MB). Splitting the file or using a streaming tool is recommended.",
-                        path.display(),
-                        meta.len() / (1024 * 1024),
-                        MAX_FILE_BYTES / (1024 * 1024)
-                    ),
-                });
-                return;
-            }
-        }
+        const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+        let preview = std::fs::metadata(path)
+            .map(|m| m.len() > MAX_FILE_BYTES)
+            .unwrap_or(false);
         // Focus an existing tab for the same file instead of a duplicate.
         let canon = std::fs::canonicalize(path).ok();
         for (pi, pane) in self.panes.iter().enumerate() {
@@ -585,14 +576,26 @@ impl App {
             }
         }
         let id = fresh_id();
-        match Document::open(id, path) {
+        let opened = if preview {
+            Document::open_preview(id, path, PREVIEW_BYTES)
+        } else {
+            Document::open(id, path)
+        };
+        match opened {
             Ok(doc) => {
+                let read_only = doc.readonly;
                 let pane = &mut self.panes[self.active_pane];
                 pane.tabs.push(Tab::new(doc));
                 pane.active = pane.tabs.len() - 1;
                 self.pending_ensure = true;
                 self.session_dirty = true;
                 self.note_recent(path);
+                if read_only {
+                    self.status_msg = Some(format!(
+                        "Large file: read-only preview (first {} MB)",
+                        PREVIEW_BYTES / (1024 * 1024)
+                    ));
+                }
             }
             Err(e) => {
                 self.dialog = Some(Dialog::Message {
@@ -625,6 +628,14 @@ impl App {
         let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
             return false;
         };
+        if tab.doc.readonly {
+            self.dialog = Some(Dialog::Message {
+                title: "Read-only preview".into(),
+                text: "This is a bounded preview of a large file; saving would\ntruncate it. Open the file in a streaming tool to edit it."
+                    .into(),
+            });
+            return false;
+        }
         if tab.doc.path.is_none() {
             return self.save_as_tab(pane_idx, tab_idx);
         }
@@ -657,6 +668,13 @@ impl App {
         let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
             return false;
         };
+        if tab.doc.readonly {
+            self.dialog = Some(Dialog::Message {
+                title: "Read-only preview".into(),
+                text: "This is a bounded preview of a large file; it cannot be saved.".into(),
+            });
+            return false;
+        }
         let title = tab.doc.title();
         let dir = tab
             .doc
@@ -3484,6 +3502,9 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     parts.push(format!("{} lines", doc.len_lines()));
     parts.push(doc.encoding.label().to_string());
     parts.push(doc.line_ending.label().to_string());
+    if doc.readonly {
+        parts.push("READ-ONLY".to_string());
+    }
     let lang = tab
         .lang
         .unwrap_or_else(|| crate::syntax::detect(doc.path.as_deref()));

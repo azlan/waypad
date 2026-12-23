@@ -11,6 +11,7 @@ pub mod buffer;
 pub mod document;
 pub mod multicursor;
 pub mod persist;
+pub mod probe;
 pub mod search;
 pub mod session;
 
@@ -18,4 +19,5 @@ pub use buffer::{Pos, TextBuffer};
 pub use document::{CaseMode, Document, Encoding, LineEnding, Movement};
 pub use multicursor::Cursor;
 pub use persist::{Paths, Store};
+pub use probe::{probe_file, FileProbe};
 pub use session::{EditorSettings, LayoutNode, PaneSession, Session, SplitDir, TabSession};

@@ -159,8 +159,9 @@ comparing buffer content.
 - [x] Stage 6: session wiring in the frontend (restore + autosave),
       README, GUI smoke test
 
-Known gaps / next: multi-gigabyte files (needs mmap + piece table +
-virtualized rendering; a 512 MB open guard exists). Syntax highlighting is a hand-written lexer; the user
+Known gaps / next: full multi-gigabyte editing (needs mmap + piece
+table + virtualized rendering; the read-only preview path and
+`probe_file` exist as the first increment, with a 512 MB threshold). Syntax highlighting is a hand-written lexer; the user
 suggested tree-sitter as a possible future replacement for accurate,
 incremental highlighting.
 

@@ -119,10 +119,14 @@ plan.
 
 ## Large files
 
-Files are loaded into memory as lines, so the practical limit is
-hundreds of megabytes (opens are refused above 512 MB for now).
-Multi-gigabyte log files would need memory-mapped loading, a piece
-table and virtualized rendering - tracked as future work.
+Files are loaded into memory as lines, so the practical editing
+limit is hundreds of megabytes. Above 512 MB a file opens as a
+bounded, **read-only preview** (first 8 MB, clearly marked in the
+status bar) instead of exhausting RAM - enough to inspect a huge log,
+not to edit it. Full multi-gigabyte editing needs memory-mapped
+loading, a piece table and virtualized rendering: the core already
+has a streaming `probe_file` (size, line count, UTF-8/binary check in
+constant memory) as the first piece of that architecture.
 
 ## Known gaps
 

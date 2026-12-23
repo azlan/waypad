@@ -261,6 +261,8 @@ pub struct Document {
     pub untitled_title: String,
     /// Monotonic edit counter (backup scheduling compares it).
     pub revision: u64,
+    /// Edits are blocked (large-file preview).
+    pub readonly: bool,
     /// Preferred column kept by vertical movement.
     goal_col: Option<usize>,
     undo: Vec<UndoStep>,
@@ -290,6 +292,7 @@ impl Document {
             bom: false,
             untitled_title: title.into(),
             revision: 0,
+            readonly: false,
             goal_col: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -323,6 +326,27 @@ impl Document {
         Ok(doc)
     }
 
+    /// Open at most `max_bytes` of a (possibly huge) file as a
+    /// read-only preview: constant memory, no accidental overwrite.
+    pub fn open_preview(id: impl Into<String>, path: &Path, max_bytes: u64) -> io::Result<Self> {
+        use std::io::Read;
+        let f = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        std::io::BufReader::new(f)
+            .take(max_bytes)
+            .read_to_end(&mut bytes)?;
+        // Do not cut a UTF-8 sequence in half at the limit.
+        let cut = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => bytes.len(),
+        };
+        let text = String::from_utf8_lossy(&bytes[..cut]).into_owned();
+        let mut doc = Self::from_text(id, &text, Some(path.to_path_buf()));
+        doc.readonly = true;
+        Ok(doc)
+    }
+
     pub fn title(&self) -> String {
         match &self.path {
             Some(p) => p
@@ -348,6 +372,12 @@ impl Document {
     /// Write the buffer to `path` (or the current path), restoring
     /// line endings and BOM. Clears the dirty flag.
     pub fn save(&mut self) -> io::Result<()> {
+        if self.readonly {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only large-file preview",
+            ));
+        }
         let Some(path) = self.path.clone() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1193,6 +1223,22 @@ mod tests {
         assert_eq!(Encoding::Latin1.decode(&latin), "héllo");
         // Non-Latin-1 chars degrade to '?'.
         assert_eq!(Encoding::Latin1.encode("→", false), vec![b'?']);
+    }
+
+    #[test]
+    fn preview_is_limited_and_readonly() {
+        let dir = std::env::temp_dir().join(format!("waypad-prev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        std::fs::write(&path, "0123456789\nsecond line\n").unwrap();
+        let mut doc = Document::open_preview("p", &path, 11).unwrap();
+        assert!(doc.readonly);
+        assert_eq!(doc.text(), "0123456789\n");
+        assert_eq!(doc.path.as_deref(), Some(path.as_path()));
+        assert!(doc.save().is_err(), "preview must never overwrite");
+        doc.set_caret(Pos::new(1, 0), false);
+        assert_eq!(doc.caret, Pos::new(1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
