@@ -1,4 +1,4 @@
-# waypad
+# Waypad
 
 A fast, small text editor for Wayland. Hand-made interface (Cairo
 drawing, no GUI toolkit), fast on large files, and it never loses your
@@ -101,7 +101,7 @@ State lives in `~/.config/waypad/` (session) and
 - A second concurrent instance gets its own session namespace; a
   crashed instance's buffers are recovered by the main instance on its
   next start.
-- On compositors without server-side decorations (GNOME) waypad draws
+- On compositors without server-side decorations (GNOME) Waypad draws
   its own titlebar; elsewhere the system titlebar is used.
 - Window *position* is restored where the compositor supports
   xdg-session-management-v1 (KWin); elsewhere Wayland leaves placement

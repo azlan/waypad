@@ -2841,9 +2841,9 @@ impl App {
                 if d.dirty {
                     t.push_str(" *");
                 }
-                format!("{t} - waypad")
+                format!("{t} - Waypad")
             }
-            None => "waypad".to_string(),
+            None => "Waypad".to_string(),
         };
         self.set_title(&title);
     }
@@ -3010,7 +3010,7 @@ impl App {
             },
             MenuDef {
                 label: "Help",
-                items: vec![MenuItem::action("About waypad", "")],
+                items: vec![MenuItem::action("About Waypad", "")],
             },
         ]
     }
@@ -4685,7 +4685,7 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
         12.0,
         ui.st.palette.text_dim,
     );
-    let brand = "waypad";
+    let brand = "Waypad";
     let bw = ui.measure(brand, FontKind::Sans, 12.0);
     ui.text(
         r.right() - bw - 10.0,
@@ -4766,7 +4766,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Encoding", "UTF-16 LE") => Action::SetEncoding(waypad_core::Encoding::Utf16Le),
         ("Encoding", "UTF-16 BE") => Action::SetEncoding(waypad_core::Encoding::Utf16Be),
         ("Encoding", "ISO-8859-1") => Action::SetEncoding(waypad_core::Encoding::Latin1),
-        ("Help", "About waypad") => Action::About,
+        ("Help", "About Waypad") => Action::About,
         _ => return None,
     })
 }
@@ -4942,7 +4942,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
     ui.fill_rgba(win, (0.0, 0.0, 0.0, 0.28));
     let dw = 460.0f64.min(w - 40.0);
     let (dh, _title): (f64, String) = match dlg {
-        Dialog::About => (170.0, "About waypad".into()),
+        Dialog::About => (170.0, "About Waypad".into()),
         Dialog::GoTo { .. } => (140.0, "Go to Line".into()),
         Dialog::Message { title, .. } => (170.0, title.clone()),
         Dialog::ConfirmClose { title, .. } => (160.0, format!("Save changes to \"{title}\"?")),
@@ -4965,7 +4965,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
             ui.text(
                 r.x + 20.0,
                 r.y + 18.0,
-                "waypad",
+                "Waypad",
                 FontKind::SansBold,
                 18.0,
                 ui.st.palette.text,
@@ -4992,6 +4992,14 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
                 "tabbed documents and multiple panes.",
                 FontKind::Sans,
                 13.0,
+                ui.st.palette.text_dim,
+            );
+            ui.text(
+                r.x + 20.0,
+                r.y + 112.0,
+                &format!("Version {}", env!("CARGO_PKG_VERSION")),
+                FontKind::Sans,
+                12.0,
                 ui.st.palette.text_dim,
             );
             if ui.button(
@@ -5596,7 +5604,7 @@ mod tests {
         let store = temp_store("csd");
         let mut app = App::new(store, false, true, &[]);
         app.csd_active = true;
-        app.last_title = "demo.txt - waypad".into();
+        app.last_title = "demo.txt - Waypad".into();
         let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 700, 420).unwrap();
         {
             let ctx = cairo::Context::new(&surf).unwrap();

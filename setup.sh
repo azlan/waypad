@@ -29,7 +29,7 @@ install -d "$APP_DIR"
 cat > "$APP_DIR/waypad.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=waypad
+Name=Waypad
 GenericName=Text Editor
 Comment= text editor for Wayland
 Exec=$BIN_DIR/waypad %F

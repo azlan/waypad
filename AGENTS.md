@@ -1,11 +1,11 @@
-# AGENTS.md — waypad (Wayland text editor)
+# AGENTS.md — Waypad (Wayland text editor)
 
 Project knowledge and design for coding agents. Read this before
 changing code. Keep it in sync when architecture decisions change.
 
 ## What this is
 
-**waypad** is a fast, small text editor for Wayland, written in
+**Waypad** is a fast, small text editor for Wayland, written in
 Rust with a hand-made GUI: raw Wayland protocol + Cairo (SHM
 painting), no toolkit (no GTK/Qt/egui). The GUI widget toolkit is
 reused from the sibling project **hhd** (`../hhd`,
@@ -222,6 +222,9 @@ borrows with `split_at_mut`.
 
 ## Conventions
 
+- Versioning: semver in `[workspace.package] version` (Cargo.toml),
+  surfaced by `waypad --version` and the About dialog; releases are
+  tagged `vX.Y.Z` (the first is v0.1.0).
 - Rust 2021, `cargo fmt` style, no `unsafe` except the Wayland/FFI
   boundary (poll, pipes, from_raw_fd), matching hhd's style.
 - Keep files focused; prefer adding to the right crate over a new one.

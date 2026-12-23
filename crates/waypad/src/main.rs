@@ -304,7 +304,7 @@ impl App {
         let xs = wm_base.get_xdg_surface(&surface, qh, ());
         let tl = xs.get_toplevel(qh, ());
         tl.set_app_id("waypad".to_string());
-        tl.set_title("waypad".to_string());
+        tl.set_title("Waypad".to_string());
         if let Some(dm) = self.decoration_manager.as_ref() {
             let dec = dm.get_toplevel_decoration(&tl, qh, ());
             dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -1555,8 +1555,13 @@ fn main() {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--no-session" => no_session = true,
+            "--version" | "-V" => {
+                println!("Waypad {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "--help" | "-h" => {
-                println!("waypad [--no-session] [files...]");
+                println!("Waypad {}", env!("CARGO_PKG_VERSION"));
+                println!("usage: waypad [--no-session] [--version] [files...]");
                 return;
             }
             _ => {
