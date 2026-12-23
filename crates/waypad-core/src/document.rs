@@ -1114,6 +1114,20 @@ impl Document {
         self.mergeable = false;
     }
 
+    /// Text for Ctrl+C: the selection, or the caret line (with its
+    /// newline) when nothing is selected - familiar-editor behaviour.
+    pub fn text_for_clipboard(&self) -> String {
+        if let Some(sel) = self.selected_text() {
+            return sel;
+        }
+        let line = self.caret.line.min(self.buffer.line_count() - 1);
+        let mut out = self.buffer.line(line).to_string();
+        if line + 1 < self.buffer.line_count() {
+            out.push('\n');
+        }
+        out
+    }
+
     /// Ctrl+J: join the caret line with the next one (leading
     /// whitespace of the next line is trimmed, a space is added
     /// between non-empty content).
@@ -1682,6 +1696,21 @@ mod tests {
         assert_eq!(d.caret.line, 2);
         d.toggle_comment("// ");
         assert_eq!(d.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn clipboard_text_falls_back_to_line() {
+        let mut d = doc("one\ntwo\nthree");
+        assert_eq!(d.text_for_clipboard(), "one\n");
+        d.set_caret(Pos::new(1, 1), false);
+        assert_eq!(d.text_for_clipboard(), "two\n");
+        d.set_caret(Pos::new(2, 0), false);
+        // Last line: no trailing newline.
+        assert_eq!(d.text_for_clipboard(), "three");
+        // A selection wins.
+        d.anchor = Some(Pos::new(0, 1));
+        d.caret = Pos::new(0, 3);
+        assert_eq!(d.text_for_clipboard(), "ne");
     }
 
     #[test]

@@ -1485,7 +1485,7 @@ impl App {
                     .panes
                     .get(self.active_pane)
                     .and_then(|p| p.tabs.get(p.active))
-                    .and_then(|t| t.doc.selected_text());
+                    .map(|t| t.doc.text_for_clipboard());
                 if let Some(t) = text {
                     self.set_clipboard(qh, t);
                 }
@@ -1495,11 +1495,14 @@ impl App {
                     .panes
                     .get(self.active_pane)
                     .and_then(|p| p.tabs.get(p.active))
-                    .and_then(|t| t.doc.selected_text());
+                    .map(|t| t.doc.text_for_clipboard());
                 if let Some(t) = text {
                     self.set_clipboard(qh, t);
                     if let Some(doc) = self.active_doc_mut() {
-                        doc.delete_selection();
+                        // No selection: cut the whole line.
+                        if !doc.delete_selection() {
+                            doc.delete_lines();
+                        }
                     }
                     self.pending_ensure = true;
                     self.backup_due = true;
