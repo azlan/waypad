@@ -810,6 +810,108 @@ impl App {
         self.running = false;
     }
 
+    /// Menu opened by Alt+<letter> (unique first letters).
+    fn alt_menu_title(sym: u32) -> Option<&'static str> {
+        use xkbcommon::xkb::keysyms::*;
+        Some(match sym {
+            s if s == KEY_f => "File",
+            s if s == KEY_e => "Edit",
+            s if s == KEY_v => "View",
+            s if s == KEY_t => "Tabs",
+            s if s == KEY_n => "Encoding",
+            s if s == KEY_h => "Help",
+            _ => return None,
+        })
+    }
+
+    /// Keys while a menu dropdown is open. Returns true when consumed.
+    fn menu_key(&mut self, sym: u32) -> bool {
+        use xkbcommon::xkb::keysyms::*;
+        let Some(open) = self.ui.open_menu.clone() else {
+            return false;
+        };
+        let menus = self.build_menus();
+        let Some(mi) = menus.iter().position(|m| m.label == open) else {
+            self.ui.open_menu = None;
+            return true;
+        };
+        match sym {
+            s if s == KEY_Escape => {
+                self.ui.open_menu = None;
+                self.ui.open_submenu = None;
+                self.ui.menu_sel = None;
+                true
+            }
+            s if s == KEY_Down || s == KEY_Up => {
+                let items = &menus[mi].items;
+                let n = items.len();
+                if n == 0 {
+                    return true;
+                }
+                let down = s == KEY_Down;
+                let mut cur = match self.ui.menu_sel {
+                    Some(c) => c,
+                    None => {
+                        if down {
+                            usize::MAX
+                        } else {
+                            0
+                        }
+                    }
+                };
+                for _ in 0..n {
+                    cur = if down {
+                        cur.wrapping_add(1) % n
+                    } else {
+                        (cur + n - 1) % n
+                    };
+                    if !matches!(items[cur], MenuItem::Separator) {
+                        break;
+                    }
+                }
+                self.ui.menu_sel = Some(cur);
+                true
+            }
+            s if s == KEY_Left || s == KEY_Right => {
+                let n = menus.len();
+                let next = if s == KEY_Right {
+                    (mi + 1) % n
+                } else {
+                    (mi + n - 1) % n
+                };
+                self.ui.open_menu = Some(menus[next].label.to_string());
+                self.ui.open_submenu = None;
+                self.ui.menu_sel = None;
+                true
+            }
+            s if s == KEY_Return || s == KEY_KP_Enter => {
+                if let Some(sel) = self.ui.menu_sel {
+                    let act = match menus[mi].items.get(sel) {
+                        Some(MenuItem::Action {
+                            label,
+                            enabled: true,
+                            ..
+                        }) => menu_action(&[open.clone(), label.clone()]),
+                        _ => None,
+                    };
+                    self.ui.open_menu = None;
+                    self.ui.menu_sel = None;
+                    if let Some(a) = act {
+                        self.exec_action(a);
+                    }
+                }
+                true
+            }
+            _ => {
+                // Any other key dismisses the menu.
+                self.ui.open_menu = None;
+                self.ui.open_submenu = None;
+                self.ui.menu_sel = None;
+                true
+            }
+        }
+    }
+
     // ---- pointer ----
 
     pub fn splitter_at(&self, x: f64, y: f64) -> Option<SplitterHit> {
@@ -849,6 +951,19 @@ impl App {
         utf8: &str,
     ) {
         use xkbcommon::xkb::keysyms::*;
+        // Alt+<letter> opens the matching menu.
+        if alt && !ctrl {
+            if let Some(title) = Self::alt_menu_title(sym) {
+                self.ui.open_menu = Some(title.to_string());
+                self.ui.open_submenu = None;
+                self.ui.menu_sel = None;
+                return;
+            }
+        }
+        // Keyboard navigation of an open menu.
+        if self.ui.open_menu.is_some() && self.menu_key(sym) {
+            return;
+        }
         // Escape closes transient UI first.
         if sym == KEY_Escape {
             if self.ctx_menu.is_some() {
@@ -3366,10 +3481,9 @@ pub(crate) fn parse_uri_list(text: &str) -> Vec<PathBuf> {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let Ok(v) = u8::from_str_radix(
-                    std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
-                    16,
-                ) {
+                if let Ok(v) =
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+                {
                     decoded.push(v);
                     i += 3;
                     continue;
@@ -3570,6 +3684,32 @@ mod tests {
         assert_eq!(got, vec![f1, f2]);
         assert!(parse_uri_list("nonsense").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_keyboard_navigation() {
+        use xkbcommon::xkb::keysyms::*;
+        let store = temp_store("menukey");
+        let mut app = App::new(store, false, true, &[]);
+        // Alt+F maps to File (the real key path needs a Wayland queue).
+        assert_eq!(App::alt_menu_title(KEY_f), Some("File"));
+        assert_eq!(App::alt_menu_title(KEY_n), Some("Encoding"));
+        assert_eq!(App::alt_menu_title(KEY_1), None);
+        app.ui.open_menu = Some("File".into());
+        // Down selects the first item, Down again the next one.
+        app.menu_key(KEY_Down);
+        let first = app.ui.menu_sel;
+        assert_eq!(first, Some(0));
+        app.menu_key(KEY_Down);
+        assert_ne!(app.ui.menu_sel, first);
+        // Right switches to the next menu, resetting the highlight.
+        app.menu_key(KEY_Right);
+        assert_eq!(app.ui.open_menu.as_deref(), Some("Edit"));
+        assert_eq!(app.ui.menu_sel, None);
+        // Escape closes.
+        app.menu_key(KEY_Escape);
+        assert_eq!(app.ui.open_menu, None);
+        assert_eq!(app.ui.menu_sel, None);
     }
 
     #[test]

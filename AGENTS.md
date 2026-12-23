@@ -153,9 +153,11 @@ comparing buffer content.
 - [x] Stage 6: session wiring in the frontend (restore + autosave),
       README, GUI smoke test
 
-Known gaps / next: word wrap, scrollbars, syntax highlighting,
-drag-and-drop, CSD titlebar for GNOME, multi-line search,
-per-instance sessions for a second concurrent instance.
+Known gaps / next: CSD titlebar for GNOME, multi-line search,
+per-instance sessions for a second concurrent instance, column
+editing. Syntax highlighting is a hand-written lexer; the user
+suggested tree-sitter as a possible future replacement for accurate,
+incremental highlighting.
 
 ## Conventions
 

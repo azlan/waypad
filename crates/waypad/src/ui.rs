@@ -157,6 +157,8 @@ pub struct UiState {
     pub open_menu: Option<String>,
     pub open_submenu: Option<String>,
     pub open_combo: Option<String>,
+    /// Keyboard-highlighted item in the open menu dropdown.
+    pub menu_sel: Option<usize>,
     /// Overlay widgets (menus, combo lists, dialogs) claim presses
     /// ahead of widgets drawn earlier beneath them.
     pub claim_priority: bool,
@@ -1440,6 +1442,7 @@ impl<'a> Ui<'a> {
             if open_title.is_some() && !is_open && self.hovered(r) {
                 self.st.open_menu = Some(menu.label.to_string());
                 self.st.open_submenu = None;
+                self.st.menu_sel = None;
             }
             self.text(
                 r.x + 8.0,
@@ -1658,7 +1661,11 @@ impl<'a> Ui<'a> {
 
         let mut hit = None;
         let mut iy = y - 1.0 + pad;
+        let mut idx = 0usize;
         for item in items {
+            // Keyboard highlight only applies to the top-level list.
+            let kbd = path.len() == 1 && self.st.menu_sel == Some(idx);
+            idx += 1;
             match item {
                 MenuItem::Separator => {
                     self.hline(ix + 8.0, ix + iw - 8.0, iy + 4.5, self.st.palette.border);
@@ -1671,7 +1678,7 @@ impl<'a> Ui<'a> {
                     check,
                 } => {
                     let r = Rect::new(ix, iy, iw, ITEM_H);
-                    let hov = *enabled && self.hovered(r);
+                    let hov = *enabled && (self.hovered(r) || kbd);
                     if hov {
                         self.fill_rrect(
                             Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0),
@@ -1726,7 +1733,7 @@ impl<'a> Ui<'a> {
                 MenuItem::Submenu { label, items: sub } => {
                     let r = Rect::new(ix, iy, iw, ITEM_H);
                     let id = format!("{}/{}", path.join("/"), label);
-                    let hov = self.hovered(r);
+                    let hov = self.hovered(r) || kbd;
                     if hov && self.st.open_submenu.as_deref() != Some(id.as_str()) {
                         self.st.open_submenu = Some(id.clone());
                     }

@@ -1210,7 +1210,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
     ) {
         match event {
             wl_data_device::Event::Enter {
-                serial, surface, id, ..
+                serial,
+                surface,
+                id,
+                ..
             } => {
                 // Drag-and-drop: accept file drops over our surface.
                 if let Some(id) = id {
