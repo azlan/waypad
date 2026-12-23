@@ -307,15 +307,19 @@ impl TextBuffer {
         let line = self.lines.line_at_byte(at);
         let (ls, _) = self.lines.byte_range(line);
         let (prefix, suffix) = self.prefix_suffix(line, at - ls);
-        let parts: Vec<&str> = text.split('\n').collect();
+        let (first, rest) = match text.split_once('\n') {
+            Some((f, r)) => (f, Some(r)),
+            None => (text, None),
+        };
         let old_count = self.char_counts[line];
-        self.char_counts[line] = prefix + char_len(parts[0]);
-        if parts.len() > 1 {
-            let mut new_counts: Vec<usize> = parts[1..].iter().map(|p| char_len(p)).collect();
-            if let Some(last) = new_counts.last_mut() {
-                *last += suffix;
-            }
-            self.char_counts.splice(line + 1..line + 1, new_counts);
+        self.char_counts[line] = prefix + char_len(first);
+        if let Some(rest) = rest {
+            // Splice the new lines in without collecting them first;
+            // the trailing suffix belongs to the last inserted line.
+            let added = rest.split('\n').count();
+            self.char_counts
+                .splice(line + 1..line + 1, rest.split('\n').map(char_len));
+            self.char_counts[line + added] += suffix;
             self.rebuild_fen();
         } else {
             // No newline: the line's suffix stays on the same line.
