@@ -6582,6 +6582,76 @@ mod tests {
     }
 
     #[test]
+    fn crash_recovery_restores_edits_caret_scroll_and_tab_order() {
+        // Simulate a crash: autosave (the periodic tick path) writes
+        // backups + session, then the app is dropped WITHOUT
+        // shutdown() — no cleanup runs, like kill -9.
+        let store = temp_store("crash");
+        let dir = std::env::temp_dir().join(format!("waypad-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.txt");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let (texts, carets, scrolls, active);
+        {
+            let mut app = App::new(store.clone(), false, true, &[]);
+            // Tab 0: the initial untitled buffer, with unsaved text.
+            app.active_doc_mut().unwrap().insert("unsaved draft\n");
+            // Tab 1: a file, edited but not saved.
+            app.open_path(&file);
+            {
+                let doc = app.active_doc_mut().unwrap();
+                doc.caret = Pos::new(2, 3);
+                doc.insert("X");
+                doc.anchor = Some(Pos::new(1, 1));
+            }
+            // Tab 2: another untitled buffer.
+            app.new_tab_in(0);
+            app.active_doc_mut().unwrap().insert("second draft");
+            app.panes[0].active = 1;
+            app.panes[0].tabs[1].scroll = 42.5;
+            app.panes[0].tabs[1].scroll_x = 7.0;
+            app.panes[0].tabs[2].scroll = 3.0;
+            texts = app.panes[0]
+                .tabs
+                .iter()
+                .map(|t| t.doc.text())
+                .collect::<Vec<_>>();
+            carets = app.panes[0]
+                .tabs
+                .iter()
+                .map(|t| (t.doc.caret, t.doc.anchor, t.doc.dirty))
+                .collect::<Vec<_>>();
+            scrolls = app.panes[0]
+                .tabs
+                .iter()
+                .map(|t| (t.scroll, t.scroll_x))
+                .collect::<Vec<_>>();
+            active = app.panes[0].active;
+            app.autosave();
+            // No shutdown(): drop only.
+        }
+        // The file on disk was never saved over.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
+        let app2 = App::new(store, true, true, &[]);
+        let pane = &app2.panes[0];
+        assert_eq!(pane.tabs.len(), texts.len(), "tab count survives");
+        for (i, tab) in pane.tabs.iter().enumerate() {
+            assert_eq!(tab.doc.text(), texts[i], "tab {i} text (unsaved edits)");
+            assert_eq!(tab.doc.caret, carets[i].0, "tab {i} caret");
+            assert_eq!(tab.doc.anchor, carets[i].1, "tab {i} anchor");
+            assert_eq!(tab.doc.dirty, carets[i].2, "tab {i} dirty flag");
+            assert_eq!((tab.scroll, tab.scroll_x), scrolls[i], "tab {i} scroll");
+        }
+        assert_eq!(pane.active, active, "active tab survives");
+        assert_eq!(
+            pane.tabs[1].doc.path.as_deref(),
+            Some(file.as_path()),
+            "tab order preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn preview_tab_renders_and_clamps_against_mapped_file() {
         let dir = std::env::temp_dir().join(format!("waypad-pv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
