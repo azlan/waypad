@@ -14,8 +14,8 @@ use wayland_client::{Connection, QueueHandle};
 use waypad_core::buffer::char_len;
 use waypad_core::session::{WindowSession, SESSION_VERSION};
 use waypad_core::{
-    Document, EditorSettings, LayoutNode, LineEnding, PaneSession, Pos, Session, SplitDir, Store,
-    TabSession,
+    DocId, Document, DocumentStore, EditorSettings, LayoutNode, LineEnding, PaneSession, Pos,
+    Session, SplitDir, Store, TabSession,
 };
 
 use crate::editor::{self, EditEffect, EditorStyle};
@@ -37,7 +37,8 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 // ---------------------------------------------------------------- model
 
 pub struct Tab {
-    pub doc: Document,
+    /// Handle into the App's `DocumentStore` (the single owner).
+    pub doc_id: DocId,
     /// Vertical scroll in pixels.
     pub scroll: f64,
     /// Horizontal scroll in pixels.
@@ -68,14 +69,13 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(doc: Document) -> Self {
-        let rev = doc.revision;
+    pub fn new(doc_id: DocId, backup_rev: u64) -> Self {
         Self {
-            doc,
+            doc_id,
             scroll: 0.0,
             scroll_x: 0.0,
             backup: None,
-            backup_rev: rev,
+            backup_rev,
             lex: crate::syntax::LexCache::new(),
             wrap: crate::editor::WrapCache::new(),
             lang: None,
@@ -87,6 +87,17 @@ impl Tab {
             view_h: 0.0,
             bookmarks: Default::default(),
         }
+    }
+
+    /// This tab's document in the store. Panics if the handle is
+    /// dead — that would be an ownership bug (every live tab holds
+    /// a reference, so its document cannot have been freed).
+    pub fn doc<'a>(&self, docs: &'a DocumentStore) -> &'a Document {
+        docs.get(self.doc_id).expect("tab document alive")
+    }
+
+    pub fn doc_mut<'a>(&self, docs: &'a mut DocumentStore) -> &'a mut Document {
+        docs.get_mut(self.doc_id).expect("tab document alive")
     }
 }
 
@@ -226,11 +237,11 @@ impl CtxItem {
     }
 }
 
-fn ctx_items(tab: &Tab) -> Vec<CtxItem> {
-    let has_sel = tab.doc.selection_range().is_some();
+fn ctx_items(tab: &Tab, docs: &DocumentStore) -> Vec<CtxItem> {
+    let has_sel = tab.doc(&docs).selection_range().is_some();
     vec![
-        CtxItem::act("Undo", Action::Undo, tab.doc.can_undo()),
-        CtxItem::act("Redo", Action::Redo, tab.doc.can_redo()),
+        CtxItem::act("Undo", Action::Undo, tab.doc(&docs).can_undo()),
+        CtxItem::act("Redo", Action::Redo, tab.doc(&docs).can_redo()),
         CtxItem::Sep,
         CtxItem::act("Cut", Action::Cut, has_sel),
         CtxItem::act("Copy", Action::Copy, has_sel),
@@ -445,6 +456,7 @@ impl App {
         let mut active_pane = 0usize;
         let mut referenced: HashSet<String> = HashSet::new();
         let mut recent_files: Vec<String> = Vec::new();
+        let mut docs = DocumentStore::new();
         if let Some(s) = &session {
             settings = s.settings.clone();
             untitled_counter = s.untitled_counter;
@@ -460,7 +472,7 @@ impl App {
                     if let Some(b) = &ts.backup {
                         referenced.insert(b.clone());
                     }
-                    pane.tabs.push(restore_tab(&store, ts));
+                    pane.tabs.push(restore_tab(&mut docs, &store, ts));
                 }
                 pane.active = ps.active.min(pane.tabs.len().saturating_sub(1));
                 panes.push(pane);
@@ -527,6 +539,7 @@ impl App {
             dialog: None,
             status_msg: None,
             store,
+            docs,
             session_dirty: false,
             backup_due: false,
             last_autosave: Instant::now(),
@@ -571,16 +584,16 @@ impl App {
         for pane in &mut app.panes {
             for tab in &mut pane.tabs {
                 let len = tab
-                    .doc
+                    .doc(&app.docs)
                     .path
                     .as_ref()
                     .and_then(|p| std::fs::metadata(p).ok())
                     .map(|md| md.len())
                     .unwrap_or(0);
-                tab.large = tab.large || len > LARGE_FILE_BYTES || tab.doc.readonly;
-                if tab.doc.readonly {
+                tab.large = tab.large || len > LARGE_FILE_BYTES || tab.doc(&app.docs).readonly;
+                if tab.doc(&app.docs).readonly {
                     tab.preview = tab
-                        .doc
+                        .doc(&app.docs)
                         .path
                         .as_deref()
                         .and_then(|p| waypad_core::LineView::open(p, 1).ok());
@@ -618,7 +631,7 @@ impl App {
                 .panes
                 .iter()
                 .flat_map(|p| p.tabs.iter())
-                .any(|t| t.doc.id == base);
+                .any(|t| t.doc(&self.docs).id == base);
             let id = if collision {
                 // The orphan is a stale copy of a live buffer: give it
                 // a fresh identity and drop the old file so it is not
@@ -631,8 +644,9 @@ impl App {
             let mut doc = Document::from_text(id, &r.text, None);
             doc.dirty = true;
             doc.untitled_title = "recovered".to_string();
+            let doc_id = self.docs.add(doc);
             let tab = Tab {
-                doc,
+                doc_id,
                 scroll: 0.0,
                 scroll_x: 0.0,
                 backup: Some(r.name),
@@ -658,11 +672,13 @@ impl App {
     /// Document of any tab, by pane and tab index. This is the single
     /// access point a shared-document store (DocId) would resolve.
     pub fn tab_doc(&self, pane: usize, tab: usize) -> Option<&Document> {
-        Some(&self.panes.get(pane)?.tabs.get(tab)?.doc)
+        let id = self.panes.get(pane)?.tabs.get(tab)?.doc_id;
+        self.docs.get(id)
     }
 
     pub fn tab_doc_mut(&mut self, pane: usize, tab: usize) -> Option<&mut Document> {
-        Some(&mut self.panes.get_mut(pane)?.tabs.get_mut(tab)?.doc)
+        let id = self.panes.get(pane)?.tabs.get(tab)?.doc_id;
+        self.docs.get_mut(id)
     }
 
     pub fn active_doc(&self) -> Option<&Document> {
@@ -688,8 +704,10 @@ impl App {
         let id = fresh_id();
         let title = format!("Untitled-{n}");
         let doc = Document::new_untitled(id, title);
+        let rev = doc.revision;
+        let doc_id = self.docs.add(doc);
         let pane = &mut self.panes[pane_idx];
-        pane.tabs.push(Tab::new(doc));
+        pane.tabs.push(Tab::new(doc_id, rev));
         pane.active = pane.tabs.len() - 1;
         self.active_pane = pane_idx;
         self.pending_ensure = true;
@@ -713,7 +731,7 @@ impl App {
         let canon = std::fs::canonicalize(path).ok();
         for (pi, pane) in self.panes.iter().enumerate() {
             for (ti, tab) in pane.tabs.iter().enumerate() {
-                let same = match (&tab.doc.path, &canon) {
+                let same = match (&tab.doc(&self.docs).path, &canon) {
                     (Some(a), Some(b)) => std::fs::canonicalize(a).ok().as_ref() == Some(b),
                     (Some(a), None) => a == path,
                     _ => false,
@@ -736,9 +754,11 @@ impl App {
             Ok(doc) => {
                 let read_only = doc.readonly;
                 let mixed = doc.mixed_endings;
+                let rev = doc.revision;
+                let doc_id = self.docs.add(doc);
                 let pane_idx = self.active_pane;
                 let pane = &mut self.panes[pane_idx];
-                pane.tabs.push(Tab::new(doc));
+                pane.tabs.push(Tab::new(doc_id, rev));
                 let last = pane.tabs.len() - 1;
                 pane.tabs[last].large = large || read_only;
                 if read_only {
@@ -851,7 +871,7 @@ impl App {
         let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
             return false;
         };
-        if tab.doc.readonly {
+        if tab.doc(&self.docs).readonly {
             self.dialog = Some(Dialog::Message {
                 title: "Read-only preview".into(),
                 text: "This is a bounded preview of a large file; saving would\ntruncate it. Open the file in a streaming tool to edit it."
@@ -859,10 +879,10 @@ impl App {
             });
             return false;
         }
-        if tab.doc.path.is_none() {
+        if tab.doc(&self.docs).path.is_none() {
             return self.save_as_tab(pane_idx, tab_idx);
         }
-        let path = tab.doc.path.clone().unwrap();
+        let path = tab.doc(&self.docs).path.clone().unwrap();
         // Document access goes through the migration accessor.
         let res = match self.tab_doc_mut(pane_idx, tab_idx) {
             Some(doc) => Some(doc.save()),
@@ -878,7 +898,7 @@ impl App {
                     .and_then(|p| p.tabs.get_mut(tab_idx))
                 {
                     backup = tab.backup.take();
-                    rev = tab.doc.revision;
+                    rev = tab.doc(&self.docs).revision;
                     tab.backup_rev = rev;
                 }
                 if let Some(b) = backup {
@@ -904,7 +924,7 @@ impl App {
         let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
             return false;
         };
-        if tab.doc.readonly {
+        if tab.doc(&self.docs).readonly {
             self.dialog = Some(Dialog::Message {
                 title: "Read-only preview".into(),
                 text: "This is a bounded preview of a large file; it cannot be saved.".into(),
@@ -931,7 +951,7 @@ impl App {
                     .and_then(|p| p.tabs.get_mut(tab_idx))
                 {
                     backup = tab.backup.take();
-                    tab.backup_rev = tab.doc.revision;
+                    tab.backup_rev = tab.doc(&self.docs).revision;
                 }
                 if let Some(b) = backup {
                     let _ = self.store.remove_backup(&b);
@@ -989,11 +1009,11 @@ impl App {
         let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
             return;
         };
-        if tab.doc.dirty {
+        if tab.doc(&self.docs).dirty {
             self.dialog = Some(Dialog::ConfirmClose {
                 pane: pane_idx,
                 tab: tab_idx,
-                title: tab.doc.title(),
+                title: tab.doc(&self.docs).title(),
             });
         } else {
             self.close_tab_now(pane_idx, tab_idx);
@@ -1009,9 +1029,13 @@ impl App {
         // entry is evicted from the history).
         self.closed_tabs.push(tab);
         while self.closed_tabs.len() > self.closed_cap {
-            if let Some(b) = self.closed_tabs.remove(0).backup {
-                let _ = self.store.remove_backup(&b);
+            let evicted = self.closed_tabs.remove(0);
+            if let Some(b) = &evicted.backup {
+                let _ = self.store.remove_backup(b);
             }
+            // The history held this tab's document reference;
+            // eviction is the last release.
+            self.docs.release(evicted.doc_id);
         }
         self.session_dirty = true;
         let pane = &mut self.panes[pane_idx];
@@ -1037,7 +1061,10 @@ impl App {
             .remove_pane(pane_idx)
             .unwrap_or(LayoutNode::Leaf { pane: 0 });
         self.layout.renumber(pane_idx);
-        self.panes.remove(pane_idx);
+        let removed = self.panes.remove(pane_idx);
+        for t in &removed.tabs {
+            self.docs.release(t.doc_id);
+        }
         for p in &mut self.panes {
             match p.mirror.clone() {
                 Some((src, _)) if src == pane_idx => p.mirror = None,
@@ -1163,7 +1190,7 @@ impl App {
                     continue;
                 }
                 targets += 1;
-                if pane.tabs[ti].doc.dirty {
+                if pane.tabs[ti].doc(&self.docs).dirty {
                     dirty += 1;
                 }
             }
@@ -1535,13 +1562,14 @@ impl App {
             let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
             let mut jumped = false;
             if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
-                let line = tab.doc.caret.line;
+                let line = tab.doc(&self.docs).caret.line;
                 if ctrl {
                     if !tab.bookmarks.remove(&line) {
                         tab.bookmarks.insert(line);
                     }
                 } else if let Some(target) = next_bookmark(&tab.bookmarks, line, !shift) {
-                    tab.doc.set_caret(Pos::new(target, 0), false);
+                    tab.doc_mut(&mut self.docs)
+                        .set_caret(Pos::new(target, 0), false);
                     jumped = true;
                 }
             }
@@ -1561,11 +1589,13 @@ impl App {
             }
             let tw = self.settings.tab_width;
             let tab = &mut pane.tabs[pane.active];
-            if let Some(target) =
-                tab.wrap
-                    .visual_move_cached(&tab.doc, tab.doc.caret, sym == KEY_Up, tw)
-            {
-                tab.doc.click_caret(target, shift);
+            if let Some(target) = tab.wrap.visual_move_cached(
+                tab.doc(&self.docs),
+                tab.doc(&self.docs).caret,
+                sym == KEY_Up,
+                tw,
+            ) {
+                tab.doc_mut(&mut self.docs).click_caret(target, shift);
                 self.pending_ensure = true;
                 self.reset_blink();
                 return;
@@ -1627,7 +1657,7 @@ impl App {
             }
             let tab = &mut pane.tabs[pane.active];
             editor::handle_key(
-                &mut tab.doc,
+                tab.doc_mut(&mut self.docs),
                 sym,
                 ctrl,
                 shift,
@@ -1647,7 +1677,7 @@ impl App {
                     .panes
                     .get(self.active_pane)
                     .and_then(|p| p.tabs.get(p.active))
-                    .map(|t| t.doc.text_for_clipboard());
+                    .map(|t| t.doc(&self.docs).text_for_clipboard());
                 if let Some(t) = text {
                     self.set_clipboard(qh, t);
                 }
@@ -1657,7 +1687,7 @@ impl App {
                     .panes
                     .get(self.active_pane)
                     .and_then(|p| p.tabs.get(p.active))
-                    .map(|t| t.doc.text_for_clipboard());
+                    .map(|t| t.doc(&self.docs).text_for_clipboard());
                 if let Some(t) = text {
                     self.set_clipboard(qh, t);
                     if let Some(doc) = self.active_doc_mut() {
@@ -1870,7 +1900,7 @@ impl App {
                     let Some(id) = self.panes[src]
                         .tabs
                         .get(self.panes[src].active)
-                        .map(|t| t.doc.id.clone())
+                        .map(|t| t.doc(&self.docs).id.clone())
                     else {
                         return;
                     };
@@ -1983,7 +2013,10 @@ impl App {
                 for pi in 0..self.panes.len() {
                     for ti in 0..self.panes[pi].tabs.len() {
                         let t = &self.panes[pi].tabs[ti];
-                        if t.doc.path.is_some() && t.doc.dirty && !t.doc.readonly {
+                        if t.doc(&self.docs).path.is_some()
+                            && t.doc(&self.docs).dirty
+                            && !t.doc(&self.docs).readonly
+                        {
                             if self.save_tab(pi, ti) {
                                 saved += 1;
                             }
@@ -2016,10 +2049,10 @@ impl App {
                     .panes
                     .get(pi)
                     .and_then(|p| p.tabs.get(ti))
-                    .map(|t| t.doc.dirty)
+                    .map(|t| t.doc(&self.docs).dirty)
                     .unwrap_or(false);
                 if dirty {
-                    let title = self.panes[pi].tabs[ti].doc.title();
+                    let title = self.panes[pi].tabs[ti].doc(&self.docs).title();
                     self.dialog = Some(Dialog::ConfirmReload {
                         pane: pi,
                         tab: ti,
@@ -2037,11 +2070,11 @@ impl App {
             Action::MoveTabFrom(p, t) => self.move_tab_from(p, t),
             Action::CopyPath(p, t) => {
                 let text = self.panes.get(p).and_then(|x| x.tabs.get(t)).map(|tab| {
-                    tab.doc
+                    tab.doc(&self.docs)
                         .path
                         .as_ref()
                         .map(|x| x.display().to_string())
-                        .unwrap_or_else(|| tab.doc.title())
+                        .unwrap_or_else(|| tab.doc(&self.docs).title())
                 });
                 if let (Some(text), Some(qh)) = (text, self.qh_stored.clone()) {
                     self.set_clipboard(&qh, text);
@@ -2086,8 +2119,9 @@ impl App {
                     .get(self.active_pane)
                     .and_then(|p| p.tabs.get(p.active))
                     .map(|t| {
-                        t.lang
-                            .unwrap_or_else(|| crate::syntax::detect(t.doc.path.as_deref()))
+                        t.lang.unwrap_or_else(|| {
+                            crate::syntax::detect(t.doc(&self.docs).path.as_deref())
+                        })
                     });
                 match lang.and_then(crate::syntax::line_comment) {
                     Some(prefix) => {
@@ -2171,7 +2205,7 @@ impl App {
             Action::ToggleBookmark => {
                 let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
                 if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
-                    let line = tab.doc.caret.line;
+                    let line = tab.doc(&self.docs).caret.line;
                     if !tab.bookmarks.remove(&line) {
                         tab.bookmarks.insert(line);
                     }
@@ -2182,9 +2216,9 @@ impl App {
                 let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
                 let mut target = None;
                 if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
-                    let line = tab.doc.caret.line;
+                    let line = tab.doc(&self.docs).caret.line;
                     if let Some(t) = next_bookmark(&tab.bookmarks, line, forward) {
-                        tab.doc.set_caret(Pos::new(t, 0), false);
+                        tab.doc_mut(&mut self.docs).set_caret(Pos::new(t, 0), false);
                         target = Some(t);
                     }
                 }
@@ -2344,7 +2378,13 @@ impl App {
         let mut count = 0usize;
         for pane in &mut self.panes {
             for tab in &mut pane.tabs {
-                count += replace_all_in_doc(&mut tab.doc, &query, &replacement, case, whole);
+                count += replace_all_in_doc(
+                    tab.doc_mut(&mut self.docs),
+                    &query,
+                    &replacement,
+                    case,
+                    whole,
+                );
             }
         }
         self.status_msg = Some(format!("Replaced {count} occurrence(s) in all tabs"));
@@ -2418,7 +2458,7 @@ impl App {
             return;
         }
         let mut keep = HashSet::new();
-        sync_tab_backups(&mut self.panes, &self.store, true, &mut keep);
+        sync_tab_backups(&mut self.panes, &self.docs, &self.store, true, &mut keep);
         let snapshot = self.session_snapshot();
         let _ = self.store.save_session(&snapshot);
         self.backup_due = false;
@@ -2433,7 +2473,7 @@ impl App {
             return;
         }
         let mut keep: HashSet<String> = HashSet::new();
-        sync_tab_backups(&mut self.panes, &self.store, false, &mut keep);
+        sync_tab_backups(&mut self.panes, &self.docs, &self.store, false, &mut keep);
         let snapshot = self.session_snapshot();
         let _ = self.store.save_session(&snapshot);
         self.store.cleanup_backups(&keep);
@@ -2444,7 +2484,7 @@ impl App {
             let any_dirty = self
                 .panes
                 .iter()
-                .any(|p| p.tabs.iter().any(|t| t.doc.dirty));
+                .any(|p| p.tabs.iter().any(|t| t.doc(&self.docs).dirty));
             if !any_dirty {
                 let _ = self.store.cleanup_instance();
             }
@@ -2619,7 +2659,7 @@ impl App {
                                 let (l, r) = self.panes.split_at_mut(pi);
                                 (&mut r[0], &mut l[src_pane])
                             };
-                            draw_mirror(&mut ui, a, b, &src_id, &style);
+                            draw_mirror(&mut ui, a, b, &src_id, &style, &mut self.docs);
                             continue;
                         }
                         self.panes[pi].mirror = None;
@@ -2631,6 +2671,7 @@ impl App {
                         &style,
                         find_matches,
                         &mut fcx,
+                        &mut self.docs,
                     );
                 }
             }
@@ -2839,7 +2880,7 @@ impl App {
             DialogAction::ConvertEndings(p, t, le) => {
                 self.ui.focus = None;
                 if let Some(tab) = self.panes.get_mut(p).and_then(|x| x.tabs.get_mut(t)) {
-                    tab.doc.set_line_ending(le);
+                    tab.doc_mut(&mut self.docs).set_line_ending(le);
                 }
                 self.backup_due = true;
                 self.session_dirty = true;
@@ -3051,7 +3092,7 @@ impl App {
     }
 }
 
-fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
+fn restore_tab(docs: &mut DocumentStore, store: &Store, ts: &TabSession) -> Tab {
     let id = if ts.id.is_empty() {
         fresh_id()
     } else {
@@ -3089,8 +3130,10 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
     doc.untitled_title = ts.title.clone();
     doc.caret = doc.buffer.clamp(Pos::new(ts.caret.0, ts.caret.1));
     doc.anchor = ts.anchor.map(|(l, c)| doc.buffer.clamp(Pos::new(l, c)));
+    let backup_rev = doc.revision;
+    let doc_id = docs.add(doc);
     Tab {
-        backup_rev: doc.revision,
+        backup_rev,
         backup: if ts.backup.is_some() {
             ts.backup.clone()
         } else {
@@ -3106,7 +3149,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         line_h: 0.0,
         view_h: 0.0,
         bookmarks: Default::default(),
-        doc,
+        doc_id,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
     }
@@ -3132,15 +3175,15 @@ impl App {
             return;
         }
         let key = (
-            tab.doc.id.clone(),
-            tab.doc.revision,
+            tab.doc(&self.docs).id.clone(),
+            tab.doc(&self.docs).revision,
             self.find.query.clone(),
             self.find.match_case,
             self.find.whole_word,
         );
         if self.find_cache_key.as_ref() != Some(&key) {
             self.find_matches = waypad_core::search::collect(
-                &tab.doc,
+                tab.doc(&self.docs),
                 &self.find.query,
                 self.find.match_case,
                 self.find.whole_word,
@@ -3276,18 +3319,24 @@ pub const LARGE_BACKUP_INTERVAL: std::time::Duration = std::time::Duration::from
 /// unthrottled on exit), drop backups of clean tabs and collect the
 /// live backup names. Takes the fields explicitly: the accessors
 /// cannot be used where the document and the store are both needed.
-fn sync_tab_backups(panes: &mut [Pane], store: &Store, throttle: bool, keep: &mut HashSet<String>) {
+fn sync_tab_backups(
+    panes: &mut [Pane],
+    docs: &DocumentStore,
+    store: &Store,
+    throttle: bool,
+    keep: &mut HashSet<String>,
+) {
     for pane in panes.iter_mut() {
         for tab in pane.tabs.iter_mut() {
-            if tab.doc.dirty {
+            if tab.doc(&docs).dirty {
                 let since = tab.last_backup.map(|t| t.elapsed());
                 let due = !throttle || backup_allowed(tab.large, since);
-                if due && (tab.backup.is_none() || tab.backup_rev != tab.doc.revision) {
-                    if let Ok(name) =
-                        store.write_backup_with(&tab.doc.id, |f| tab.doc.write_text_to(f))
+                if due && (tab.backup.is_none() || tab.backup_rev != tab.doc(&docs).revision) {
+                    if let Ok(name) = store
+                        .write_backup_with(&tab.doc(&docs).id, |f| tab.doc(&docs).write_text_to(f))
                     {
                         tab.backup = Some(name);
-                        tab.backup_rev = tab.doc.revision;
+                        tab.backup_rev = tab.doc(&docs).revision;
                         tab.last_backup = Some(Instant::now());
                     }
                 }
@@ -3361,12 +3410,12 @@ fn tab_index_at(lefts: &[f64], widths: &[f64], x: f64) -> usize {
     widths.len() - 1
 }
 
-fn tab_title(tab: &Tab) -> String {
-    tab.doc.title()
+fn tab_title(tab: &Tab, docs: &DocumentStore) -> String {
+    tab.doc(docs).title()
 }
 
-fn tab_width(ui: &Ui, tab: &Tab) -> f64 {
-    (ui.measure(&tab_title(tab), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
+fn tab_width(ui: &Ui, tab: &Tab, docs: &DocumentStore) -> f64 {
+    (ui.measure(&tab_title(tab, docs), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
 }
 
 /// Read-only mirror of another pane's document (same buffer, second
@@ -3377,6 +3426,7 @@ fn draw_mirror(
     source: &mut Pane,
     src_id: &str,
     style: &EditorStyle,
+    docs: &mut DocumentStore,
 ) {
     let strip = mirror.strip_rect;
     let editor_rect = mirror.editor_rect;
@@ -3390,8 +3440,8 @@ fn draw_mirror(
     let title = source
         .tabs
         .iter()
-        .find(|t| t.doc.id == src_id)
-        .map(|t| t.doc.title())
+        .find(|t| t.doc(&docs).id == src_id)
+        .map(|t| t.doc(&docs).title())
         .unwrap_or_else(|| "(closed)".to_string());
     let label = format!("⇄ {title}");
     let shown = elide(ui, &label, FontKind::Sans, 13.0, (strip.w - 40.0).max(10.0));
@@ -3408,13 +3458,13 @@ fn draw_mirror(
         mirror.mirror = None;
         return;
     }
-    let Some(tab_i) = source.tabs.iter().position(|t| t.doc.id == src_id) else {
+    let Some(tab_i) = source.tabs.iter().position(|t| t.doc(&docs).id == src_id) else {
         ui.fill(editor_rect, ui.st.palette.field_bg);
         return;
     };
     let tab = &mut source.tabs[tab_i];
-    let m = editor::metrics(ui, &tab.doc, editor_rect, style);
-    let max = editor::max_scroll(ui, &tab.doc, editor_rect, style, &mut tab.wrap);
+    let m = editor::metrics(ui, tab.doc(&docs), editor_rect, style);
+    let max = editor::max_scroll(ui, tab.doc(&docs), editor_rect, style, &mut tab.wrap);
     if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
         mirror.mirror_scroll += ui.st.wheel as f64 * m.line_h * 3.0;
         ui.st.wheel = 0;
@@ -3426,7 +3476,7 @@ fn draw_mirror(
             ui.st.press_claimed = true;
             let pos = editor::pos_at_point(
                 ui,
-                &tab.doc,
+                tab.doc(&docs),
                 editor_rect,
                 mirror.mirror_scroll,
                 mirror.mirror_scroll_x,
@@ -3435,12 +3485,12 @@ fn draw_mirror(
                 px,
                 py,
             );
-            tab.doc.set_caret(pos, false);
+            tab.doc_mut(docs).set_caret(pos, false);
         }
     }
     let lang = tab
         .lang
-        .unwrap_or_else(|| crate::syntax::detect(tab.doc.path.as_deref()));
+        .unwrap_or_else(|| crate::syntax::detect(tab.doc(&docs).path.as_deref()));
     let syn = if lang == crate::syntax::Lang::Plain {
         None
     } else {
@@ -3448,7 +3498,7 @@ fn draw_mirror(
     };
     editor::draw(
         ui,
-        &tab.doc,
+        docs.get(tab.doc_id).expect("tab document alive"),
         &[],
         editor_rect,
         mirror.mirror_scroll,
@@ -3471,13 +3521,14 @@ fn draw_pane(
     style: &EditorStyle,
     find_matches: &[(Pos, Pos)],
     fcx: &mut FrameCtx,
+    docs: &mut DocumentStore,
 ) {
     let strip = pane.strip_rect;
     let editor_rect = pane.editor_rect;
     // ---- tab strip ----
     ui.fill(strip, ui.st.palette.window);
     let mut active_range: Option<(f64, f64)> = None;
-    let widths: Vec<f64> = pane.tabs.iter().map(|t| tab_width(ui, t)).collect();
+    let widths: Vec<f64> = pane.tabs.iter().map(|t| tab_width(ui, t, docs)).collect();
     let avail = (strip.w - 32.0).max(10.0);
     let total: f64 = widths.iter().map(|w| w + 2.0).sum::<f64>();
     if total > avail && pane.active < widths.len() {
@@ -3503,11 +3554,11 @@ fn draw_pane(
             let hovered = ui.hovered(tr);
             if hovered {
                 let label = pane.tabs[i]
-                    .doc
+                    .doc(docs)
                     .path
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| tab_title(&pane.tabs[i]));
+                    .unwrap_or_else(|| tab_title(&pane.tabs[i], docs));
                 *fcx.hint = Some((label, tr));
             }
             let bg = if is_active_tab {
@@ -3522,7 +3573,7 @@ fn draw_pane(
                 ui.fill(Rect::new(tr.x, tr.y, tr.w, 2.0), ui.st.palette.accent);
                 active_range = Some((tr.x, tr.right()));
             }
-            let dirty = pane.tabs[i].doc.dirty;
+            let dirty = pane.tabs[i].doc(&docs).dirty;
             let mut tx = tr.x + 8.0;
             if dirty {
                 ui.fill(
@@ -3531,7 +3582,7 @@ fn draw_pane(
                 );
                 tx += 10.0;
             }
-            let title = tab_title(&pane.tabs[i]);
+            let title = tab_title(&pane.tabs[i], docs);
             let shown = elide(
                 ui,
                 &title,
@@ -3566,7 +3617,7 @@ fn draw_pane(
             }
             if let Some((mx, my)) = ui.st.right_press {
                 if tr.contains(mx, my) && !fcx.modal {
-                    let has_path = pane.tabs[i].doc.path.is_some();
+                    let has_path = pane.tabs[i].doc(&docs).path.is_some();
                     *fcx.ctx_menu = Some(CtxMenu {
                         x: mx,
                         y: my,
@@ -3676,7 +3727,7 @@ fn draw_pane(
         };
         editor::clamp_scroll(
             ui,
-            &tab.doc,
+            tab.doc(&docs),
             editor_rect,
             &mut tab.scroll,
             style,
@@ -3685,14 +3736,14 @@ fn draw_pane(
         // Wheel scroll.
         if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
             if ui.st.wheel != 0 {
-                let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+                let m = editor::metrics(ui, tab.doc(&docs), editor_rect, style);
                 // Wayland: positive = scroll down = later lines, so the
                 // offset grows (this was inverted before).
                 tab.scroll += ui.st.wheel as f64 * m.line_h * 3.0;
                 ui.st.wheel = 0;
                 editor::clamp_scroll(
                     ui,
-                    &tab.doc,
+                    tab.doc(&docs),
                     editor_rect,
                     &mut tab.scroll,
                     style,
@@ -3700,7 +3751,7 @@ fn draw_pane(
                 );
             }
             if ui.st.wheel_x != 0 {
-                let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+                let m = editor::metrics(ui, tab.doc(&docs), editor_rect, style);
                 tab.scroll_x += ui.st.wheel_x as f64 * m.char_w * 4.0;
                 tab.scroll_x = tab.scroll_x.max(0.0);
                 ui.st.wheel_x = 0;
@@ -3710,7 +3761,7 @@ fn draw_pane(
         if is_focused_pane && *fcx.pending_ensure {
             editor::ensure_visible(
                 ui,
-                &tab.doc,
+                tab.doc(&docs),
                 editor_rect,
                 &mut tab.scroll,
                 &mut tab.scroll_x,
@@ -3721,9 +3772,14 @@ fn draw_pane(
         }
         // Scrollbar: claims the press before the text underneath.
         if !fcx.modal {
-            if let Some(g) =
-                editor::vscrollbar(ui, &tab.doc, editor_rect, tab.scroll, style, &mut tab.wrap)
-            {
+            if let Some(g) = editor::vscrollbar(
+                ui,
+                tab.doc(&docs),
+                editor_rect,
+                tab.scroll,
+                style,
+                &mut tab.wrap,
+            ) {
                 if let Some((px, py)) = ui.st.press {
                     if g.track.contains(px, py) && !ui.st.press_claimed {
                         ui.st.press_claimed = true;
@@ -3736,7 +3792,7 @@ fn draw_pane(
                         }
                         editor::clamp_scroll(
                             ui,
-                            &tab.doc,
+                            tab.doc(&docs),
                             editor_rect,
                             &mut tab.scroll,
                             style,
@@ -3750,8 +3806,13 @@ fn draw_pane(
                             let (_, py) = ui.st.pointer;
                             let span = (g.track.h - g.thumb.h).max(1.0);
                             let t = ((py - g.track.y - grab) / span).clamp(0.0, 1.0);
-                            let max =
-                                editor::max_scroll(ui, &tab.doc, editor_rect, style, &mut tab.wrap);
+                            let max = editor::max_scroll(
+                                ui,
+                                tab.doc(&docs),
+                                editor_rect,
+                                style,
+                                &mut tab.wrap,
+                            );
                             tab.scroll = t * max;
                         }
                     }
@@ -3762,7 +3823,7 @@ fn draw_pane(
         if !fcx.modal {
             if let Some((track, thumb)) = editor::hscrollbar(
                 ui,
-                &tab.doc,
+                tab.doc(&docs),
                 editor_rect,
                 tab.scroll_x,
                 style,
@@ -3789,7 +3850,7 @@ fn draw_pane(
                             let t = ((px - track.x - grab) / span).clamp(0.0, 1.0);
                             let max = editor::max_scroll_x(
                                 ui,
-                                &tab.doc,
+                                tab.doc(&docs),
                                 editor_rect,
                                 style,
                                 &mut tab.width,
@@ -3806,7 +3867,7 @@ fn draw_pane(
                 *fcx.ctx_menu = Some(CtxMenu {
                     x: px,
                     y: py,
-                    items: ctx_items(tab),
+                    items: ctx_items(tab, docs),
                 });
             }
         }
@@ -3816,7 +3877,7 @@ fn draw_pane(
                 if editor_rect.contains(mx, my) {
                     let pos = editor::pos_at_point(
                         ui,
-                        &tab.doc,
+                        tab.doc(&docs),
                         editor_rect,
                         tab.scroll,
                         tab.scroll_x,
@@ -3826,7 +3887,7 @@ fn draw_pane(
                         my,
                     );
                     *fcx.column = Some((pos, pos));
-                    tab.doc.set_column_selection(pos, pos);
+                    tab.doc_mut(docs).set_column_selection(pos, pos);
                     *fcx.selecting = Some((pane_idx, i));
                 }
             }
@@ -3841,7 +3902,7 @@ fn draw_pane(
                 ui.st.focus = None;
                 let pos = editor::pos_at_point(
                     ui,
-                    &tab.doc,
+                    tab.doc(&docs),
                     editor_rect,
                     tab.scroll,
                     tab.scroll_x,
@@ -3857,18 +3918,18 @@ fn draw_pane(
                     }
                 } else if fcx.alt {
                     *fcx.column = Some((pos, pos));
-                    tab.doc.set_column_selection(pos, pos);
+                    tab.doc_mut(docs).set_column_selection(pos, pos);
                 } else if fcx.ctrl {
-                    tab.doc.add_cursor(pos, None);
+                    tab.doc_mut(docs).add_cursor(pos, None);
                 } else if fcx.press_double {
-                    tab.doc.select_word_at(pos);
+                    tab.doc_mut(docs).select_word_at(pos);
                 } else {
-                    tab.doc.click_caret(pos, fcx.shift);
+                    tab.doc_mut(docs).click_caret(pos, fcx.shift);
                 }
                 *fcx.selecting = Some((pane_idx, i));
                 editor::ensure_visible(
                     ui,
-                    &tab.doc,
+                    tab.doc(&docs),
                     editor_rect,
                     &mut tab.scroll,
                     &mut tab.scroll_x,
@@ -3890,7 +3951,7 @@ fn draw_pane(
                     let (px, py) = ui.st.pointer;
                     let pos = editor::pos_at_point(
                         ui,
-                        &tab.doc,
+                        tab.doc(&docs),
                         editor_rect,
                         tab.scroll,
                         tab.scroll_x,
@@ -3900,10 +3961,10 @@ fn draw_pane(
                         py,
                     );
                     *fcx.column = Some((anchor, pos));
-                    tab.doc.set_column_selection(anchor, pos);
+                    tab.doc_mut(docs).set_column_selection(anchor, pos);
                     editor::ensure_visible(
                         ui,
-                        &tab.doc,
+                        tab.doc(&docs),
                         editor_rect,
                         &mut tab.scroll,
                         &mut tab.scroll_x,
@@ -3913,14 +3974,14 @@ fn draw_pane(
                     ui.st.focus = None;
                 } else if fcx.left_down {
                     let (px, py) = ui.st.pointer;
-                    let m = editor::metrics(ui, &tab.doc, editor_rect, style);
+                    let m = editor::metrics(ui, tab.doc(&docs), editor_rect, style);
                     if py < editor_rect.y {
                         tab.scroll = (tab.scroll - m.line_h).max(0.0);
                     } else if py > editor_rect.bottom() {
                         tab.scroll += m.line_h;
                         editor::clamp_scroll(
                             ui,
-                            &tab.doc,
+                            tab.doc(&docs),
                             editor_rect,
                             &mut tab.scroll,
                             style,
@@ -3929,7 +3990,7 @@ fn draw_pane(
                     }
                     let pos = editor::pos_at_point(
                         ui,
-                        &tab.doc,
+                        tab.doc(&docs),
                         editor_rect,
                         tab.scroll,
                         tab.scroll_x,
@@ -3938,10 +3999,10 @@ fn draw_pane(
                         px,
                         py,
                     );
-                    tab.doc.click_caret(pos, true);
+                    tab.doc_mut(docs).click_caret(pos, true);
                     editor::ensure_visible(
                         ui,
-                        &tab.doc,
+                        tab.doc(&docs),
                         editor_rect,
                         &mut tab.scroll,
                         &mut tab.scroll_x,
@@ -3956,7 +4017,7 @@ fn draw_pane(
             crate::syntax::Lang::Plain
         } else {
             tab.lang
-                .unwrap_or_else(|| crate::syntax::detect(tab.doc.path.as_deref()))
+                .unwrap_or_else(|| crate::syntax::detect(tab.doc(&docs).path.as_deref()))
         };
         let syn = if lang == crate::syntax::Lang::Plain {
             None
@@ -3965,7 +4026,7 @@ fn draw_pane(
         };
         editor::draw(
             ui,
-            &tab.doc,
+            docs.get(tab.doc_id).expect("tab document alive"),
             if is_focused_pane && !large {
                 find_matches
             } else {
@@ -4674,7 +4735,7 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     let Some(tab) = pane.tabs.get(pane.active) else {
         return;
     };
-    let doc = &tab.doc;
+    let doc = tab.doc(&app.docs);
     let mut parts = vec![format!(
         "Ln {}, Col {}",
         doc.caret.line + 1,
@@ -6149,7 +6210,7 @@ mod tests {
         assert!(app.panes[0]
             .tabs
             .iter()
-            .any(|t| t.doc.dirty && t.doc.path.is_none()));
+            .any(|t| t.doc(&app.docs).dirty && t.doc(&app.docs).path.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6163,13 +6224,13 @@ mod tests {
         app.find.query = "foo".into();
         app.find.replacement = "X".into();
         app.exec_action(Action::ReplaceAllDocs);
-        assert_eq!(app.panes[0].tabs[0].doc.text(), "X bar X");
-        assert_eq!(app.panes[0].tabs[1].doc.text(), "X only");
+        assert_eq!(app.panes[0].tabs[0].doc(&app.docs).text(), "X bar X");
+        assert_eq!(app.panes[0].tabs[1].doc(&app.docs).text(), "X only");
         // Case sensitivity is honoured.
         app.find.query = "x".into();
         app.find.match_case = true;
         app.exec_action(Action::ReplaceAllDocs);
-        assert_eq!(app.panes[0].tabs[0].doc.text(), "X bar X");
+        assert_eq!(app.panes[0].tabs[0].doc(&app.docs).text(), "X bar X");
     }
 
     #[test]
@@ -6535,7 +6596,7 @@ mod tests {
         for x in (rect.x as i32..(rect.x + 300.0) as i32).map(f64::from) {
             let p = crate::editor::pos_at_point(
                 &ui,
-                &app.panes[0].tabs[0].doc,
+                app.panes[0].tabs[0].doc(&app.docs),
                 rect,
                 0.0,
                 0.0,
@@ -6814,16 +6875,19 @@ mod tests {
                         assert!(p.active < p.tabs.len(), "pane active in range");
                     }
                     for t in &p.tabs {
-                        let lc = t.doc.buffer.line_count();
-                        assert!(t.doc.caret.line < lc, "caret line in range");
+                        let lc = t.doc(&app.docs).buffer.line_count();
+                        assert!(t.doc(&app.docs).caret.line < lc, "caret line in range");
                         assert!(
-                            t.doc.caret.col <= t.doc.buffer.line_len(t.doc.caret.line),
+                            t.doc(&app.docs).caret.col
+                                <= t.doc(&app.docs)
+                                    .buffer
+                                    .line_len(t.doc(&app.docs).caret.line),
                             "caret col in range"
                         );
-                        if let Some(a) = t.doc.anchor {
+                        if let Some(a) = t.doc(&app.docs).anchor {
                             assert!(a.line < lc, "anchor line in range");
                             assert!(
-                                a.col <= t.doc.buffer.line_len(a.line),
+                                a.col <= t.doc(&app.docs).buffer.line_len(a.line),
                                 "anchor col in range"
                             );
                         }
@@ -6833,6 +6897,39 @@ mod tests {
             app.autosave();
             let _snapshot = app.session_snapshot();
         }
+    }
+
+    #[test]
+    fn two_tabs_can_share_one_document() {
+        // The point of the DocId migration: two tabs can hold the
+        // same document. Edits through one are visible in the
+        // other; closing one keeps the document alive (the reopen
+        // history holds a reference) until the history evicts it.
+        let store = temp_store("sharedoc");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("shared");
+        let id = app.panes[0].tabs[0].doc_id;
+        let rev = app.active_doc().unwrap().revision;
+        assert_eq!(app.docs.acquire(id), Some(id));
+        assert!(app.docs.is_shared(id));
+        app.panes[0].tabs.push(Tab::new(id, rev));
+        app.tab_doc_mut(0, 1).unwrap().insert("X");
+        assert_eq!(app.tab_doc(0, 0).unwrap().text(), "sharedX");
+        assert_eq!(app.tab_doc(0, 1).unwrap().text(), "sharedX");
+        // Close the second tab with an empty reopen history: the
+        // history takes the closed tab (and its reference), then
+        // immediately evicts it, leaving the first tab's reference.
+        app.closed_cap = 0;
+        app.close_tab_now(0, 1);
+        assert_eq!(app.docs.refs(id), 1);
+        assert_eq!(app.tab_doc(0, 0).unwrap().text(), "sharedX");
+        // Closing the last tab keeps it in history (cap is 0, so it
+        // is evicted at once) and the store frees the document; the
+        // fresh replacement tab gets a live document (reusing the
+        // freed slot, with a single reference again).
+        app.close_tab_now(0, 0);
+        assert_eq!(app.docs.refs(id), 1, "slot reused by the fresh tab");
+        assert_eq!(app.active_doc().unwrap().text(), "");
     }
 
     #[test]
@@ -6851,11 +6948,11 @@ mod tests {
         let store = temp_store("reorder");
         let mut app = App::new(store, false, true, &[]);
         app.new_tab_in(0);
-        app.panes[0].tabs[0].doc.insert("A");
-        app.panes[0].tabs[1].doc.insert("B");
+        app.panes[0].tabs[0].doc_mut(&mut app.docs).insert("A");
+        app.panes[0].tabs[1].doc_mut(&mut app.docs).insert("B");
         app.exec_action(Action::ReorderTab(0, 1, 0));
-        assert_eq!(app.panes[0].tabs[0].doc.text(), "B");
-        assert_eq!(app.panes[0].tabs[1].doc.text(), "A");
+        assert_eq!(app.panes[0].tabs[0].doc(&app.docs).text(), "B");
+        assert_eq!(app.panes[0].tabs[1].doc(&app.docs).text(), "A");
         assert_eq!(app.panes[0].active, 0);
     }
 
@@ -6905,12 +7002,18 @@ mod tests {
             texts = app.panes[0]
                 .tabs
                 .iter()
-                .map(|t| t.doc.text())
+                .map(|t| t.doc(&app.docs).text())
                 .collect::<Vec<_>>();
             carets = app.panes[0]
                 .tabs
                 .iter()
-                .map(|t| (t.doc.caret, t.doc.anchor, t.doc.dirty))
+                .map(|t| {
+                    (
+                        t.doc(&app.docs).caret,
+                        t.doc(&app.docs).anchor,
+                        t.doc(&app.docs).dirty,
+                    )
+                })
                 .collect::<Vec<_>>();
             scrolls = app.panes[0]
                 .tabs
@@ -6927,15 +7030,19 @@ mod tests {
         let pane = &app2.panes[0];
         assert_eq!(pane.tabs.len(), texts.len(), "tab count survives");
         for (i, tab) in pane.tabs.iter().enumerate() {
-            assert_eq!(tab.doc.text(), texts[i], "tab {i} text (unsaved edits)");
-            assert_eq!(tab.doc.caret, carets[i].0, "tab {i} caret");
-            assert_eq!(tab.doc.anchor, carets[i].1, "tab {i} anchor");
-            assert_eq!(tab.doc.dirty, carets[i].2, "tab {i} dirty flag");
+            assert_eq!(
+                tab.doc(&app2.docs).text(),
+                texts[i],
+                "tab {i} text (unsaved edits)"
+            );
+            assert_eq!(tab.doc(&app2.docs).caret, carets[i].0, "tab {i} caret");
+            assert_eq!(tab.doc(&app2.docs).anchor, carets[i].1, "tab {i} anchor");
+            assert_eq!(tab.doc(&app2.docs).dirty, carets[i].2, "tab {i} dirty flag");
             assert_eq!((tab.scroll, tab.scroll_x), scrolls[i], "tab {i} scroll");
         }
         assert_eq!(pane.active, active, "active tab survives");
         assert_eq!(
-            pane.tabs[1].doc.path.as_deref(),
+            pane.tabs[1].doc(&app2.docs).path.as_deref(),
             Some(file.as_path()),
             "tab order preserved"
         );
@@ -6953,7 +7060,7 @@ mod tests {
         let mut app = App::new(store, false, true, &[]);
         {
             let tab = &mut app.panes[0].tabs[0];
-            tab.doc.readonly = true;
+            tab.doc_mut(&mut app.docs).readonly = true;
             tab.large = true;
             tab.preview = Some(waypad_core::LineView::open(&path, 1).unwrap());
             tab.scroll = 1e9; // far past the truncated document
@@ -6989,7 +7096,7 @@ mod tests {
             .unwrap()
             .insert("line one\nline two\nline three\nline four\n");
         app.split_pane(SplitDir::Row);
-        let src_id = app.panes[0].tabs[0].doc.id.clone();
+        let src_id = app.panes[0].tabs[0].doc(&app.docs).id.clone();
         app.panes[1].mirror = Some((0, src_id));
         app.active_pane = 0;
         let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 500).unwrap();
@@ -7005,7 +7112,7 @@ mod tests {
             let ui = crate::ui::Ui::new(&ctx, &mut st);
             crate::editor::metrics(
                 &ui,
-                &app.panes[0].tabs[0].doc,
+                app.panes[0].tabs[0].doc(&app.docs),
                 rect,
                 &crate::editor::EditorStyle::default(),
             )
@@ -7018,8 +7125,8 @@ mod tests {
             app.draw_frame(&ctx, 900.0, 500.0);
         }
         // The click landed on line 2 of the shared document.
-        assert_eq!(app.panes[0].tabs[0].doc.caret.line, 2);
-        assert!(app.panes[0].tabs[0].doc.caret.col <= 4);
+        assert_eq!(app.panes[0].tabs[0].doc(&app.docs).caret.line, 2);
+        assert!(app.panes[0].tabs[0].doc(&app.docs).caret.col <= 4);
     }
 
     #[test]

@@ -195,6 +195,10 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub status_msg: Option<String>,
     pub store: Store,
+    /// Every tab's document, by handle. Tabs hold a `DocId` into
+    /// this store (the single owner), so two views can share one
+    /// document; a document is freed when its last tab releases it.
+    pub docs: waypad_core::DocumentStore,
     pub session_dirty: bool,
     pub backup_due: bool,
     pub last_autosave: Instant,
@@ -1469,7 +1473,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                             "key: sym={raw:x} ctrl={ctrl} shift={shift} alt={alt} utf8={:?} focus={:?} caret={:?}",
                             xkb::keysym_to_utf8(sym),
                             state.ui.focus,
-                            state.panes.get(state.active_pane).and_then(|p| p.tabs.get(p.active)).map(|t| t.doc.caret)
+                            state.active_doc().map(|d| d.caret)
                         );
                     }
                     state.mark_dirty();
