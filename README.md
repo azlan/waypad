@@ -102,3 +102,8 @@ State lives in `~/.config/waypad/` (session) and
   next start.
 - On compositors without server-side decorations (GNOME) waypad draws
   its own titlebar; elsewhere the system titlebar is used.
+- Window *position* is not restored: Wayland leaves window placement to
+  the compositor. Size, maximized state and per-tab scroll/caret are
+  remembered. To pin the window somewhere, use a compositor window rule
+  (KWin: Configure Special Application Settings → Position; sway:
+  `for_window [app_id="waypad"] move position 100 100`).
