@@ -886,7 +886,12 @@ pub fn draw(
     }
 
     ui.ctx.save();
-    ui.ctx.rectangle(m.text_x, rect.y, m.text_w, rect.h);
+    // Clip from the editor's left edge, not the text area: the line
+    // numbers are drawn in the gutter (left of text_x) and were being
+    // clipped away. Text itself starts at text_x and only extends
+    // right, so the wider clip loses nothing.
+    ui.ctx
+        .rectangle(rect.x, rect.y, m.text_x - rect.x + m.text_w, rect.h);
     let _ = ui.ctx.clip();
     let mut visible_max = 0usize;
     for (line_i, start, end, y, show_number) in rows {
@@ -1176,7 +1181,11 @@ pub fn draw_mapped(
     let first = (scroll / m.line_h).floor().max(0.0) as usize;
     let count = (rect.h / m.line_h).ceil() as usize + 1;
     let _ = ui.ctx.save();
-    ui.ctx.rectangle(m.text_x, rect.y, m.text_w, rect.h);
+    // Clip from the editor's left edge, not the text area, so the
+    // gutter line numbers (drawn left of text_x) are not clipped
+    // away — same fix as in `draw` above.
+    ui.ctx
+        .rectangle(rect.x, rect.y, m.text_x - rect.x + m.text_w, rect.h);
     let _ = ui.ctx.clip();
     for line_i in first..(first + count).min(view.line_count()) {
         let y = rect.y + line_i as f64 * m.line_h - scroll;
