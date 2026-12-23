@@ -234,6 +234,8 @@ pub struct Sidebar {
     pub rows: Vec<SideRow>,
     pub scroll: f64,
     pub width: f64,
+    /// Hidden by "Show Sidebar" while the folder stays remembered.
+    pub visible: bool,
 }
 
 impl Sidebar {
@@ -246,6 +248,7 @@ impl Sidebar {
             rows: Vec::new(),
             scroll: 0.0,
             width: 220.0,
+            visible: true,
         };
         s.rebuild();
         s
@@ -1952,10 +1955,14 @@ impl App {
             }
             Action::Open => self.open_files_dialog(),
             Action::OpenFolder => self.open_folder_dialog(),
-            Action::ToggleSidebar => {
-                self.sidebar = None;
-                self.session_dirty = true;
-            }
+            Action::ToggleSidebar => match self.sidebar.as_mut() {
+                Some(sb) => {
+                    sb.visible = !sb.visible;
+                    self.session_dirty = true;
+                }
+                // Nothing open: "Show Sidebar" asks for a folder.
+                None => self.open_folder_dialog(),
+            },
             Action::OpenPath(p) => self.open_path(&p),
             Action::Save => {
                 let t = self.panes[self.active_pane].active;
@@ -2756,7 +2763,7 @@ impl App {
             // itself is drawn after the menu bar so an open menu
             // dropdown (which pre-blocks its rect) shields it.
             let mut sidebar_rect: Option<Rect> = None;
-            if let Some(sb) = self.sidebar.as_ref() {
+            if let Some(sb) = self.sidebar.as_ref().filter(|sb| sb.visible) {
                 let sr = Rect::new(content.x, content.y, sb.width, content.h);
                 content = Rect::new(
                     content.x + sb.width + 1.0,
@@ -7648,11 +7655,22 @@ mod tests {
         drop(app);
         let app2 = App::new(store, true, true, &[]);
         assert_eq!(app2.sidebar.as_ref().unwrap().root, dir, "restored");
-        // Toggling closes it (and the next snapshot forgets it).
+        // Toggling hides it, but the folder stays remembered (and in
+        // the snapshot); toggling again shows the same tree.
         let mut app2 = app2;
         app2.exec_action(Action::ToggleSidebar);
-        assert!(app2.sidebar.is_none());
-        assert_eq!(app2.session_snapshot().folder, None);
+        assert!(!app2.sidebar.as_ref().unwrap().visible, "hidden");
+        assert_eq!(
+            app2.session_snapshot().folder.as_deref(),
+            Some(dir.to_str().unwrap())
+        );
+        app2.exec_action(Action::ToggleSidebar);
+        assert!(app2.sidebar.as_ref().unwrap().visible, "shown again");
+        // With nothing open, Show Sidebar asks for a folder instead
+        // of doing nothing.
+        app2.sidebar = None;
+        app2.exec_action(Action::ToggleSidebar);
+        assert!(matches!(app2.dialog, Some(Dialog::FilePicker { .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
