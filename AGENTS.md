@@ -190,12 +190,18 @@ comparing buffer content.
 - [x] Stage 6: session wiring in the frontend (restore + autosave),
       README, GUI smoke test
 
-Known gaps / next: full multi-gigabyte editing (needs the editor to
-render from a virtualized view; core now has `probe_file`, the mmap
-byte source + line index, and the windowed `LineView`, with a 512 MB
-preview threshold and a read-only preview path). Syntax
-highlighting stays a hand-written lexer: accurate enough, and it
-keeps the binary small and startup fast.
+Known gaps / next: huge UTF-16/BOM/CRLF files still open as the
+read-only preview (the mapped editable path is plain UTF-8/LF
+only); huge mapped documents skip autosave backups (restart
+reopens from disk). Syntax highlighting stays a hand-written
+lexer: accurate enough, and it keeps the binary small and startup
+fast. Multi-GB editing itself is done: chunked line index
+(`largefile::LineIndex`), chunked `PieceLines` with edit resync,
+blocked line counts (4 B/line, replacing the 24 B/line treap),
+and `TextBuffer::from_source` over a `MappedFile` piece-table
+source (`Document::open_mapped`, temp+rename in-place saves);
+measured on a 1 GiB / 14.4M-line tmpfs file: open 576 ms,
+stream-save 508 ms.
 
 ## Shared documents (Tab.doc_id -> DocumentStore)
 

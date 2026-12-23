@@ -16,9 +16,11 @@ open buffer - including unsaved changes - survives a restart.
   reopen closed tabs (Ctrl+Shift+T), close others/all from the tab
   menu.
 - **Large files**: files over 64 MB automatically turn off syntax
-  highlighting, bracket matching and word wrap; files over 512 MB open
-  as a read-only preview (memory-mapped, clearly marked) so a huge log
-  can be inspected without exhausting memory.
+  highlighting, bracket matching and word wrap; files over 512 MB
+  are memory-mapped and stay editable without loading into RAM
+  (UTF-16/BOM/CRLF huge files open as a read-only preview instead).
+  Huge mapped files skip autosave backups — a restart reopens
+  them from disk — so inspecting a multi-GB log costs no disk.
 - **Multi-cursor editing** (Sublime style): Ctrl+D adds the next
   occurrence, Ctrl+click places carets, Ctrl+Alt+Up/Down stacks them,
   Ctrl+Shift+L splits a selection into lines, Ctrl+U removes the last
