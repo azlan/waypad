@@ -6,10 +6,12 @@
 //! - [`persist`]: session and buffer-backup storage on disk
 //! - [`search`]: document-wide (multi-line) find and match collection
 //! - [`multicursor`]: Sublime-style multiple carets and selections
+//! - [`filepicker`]: file-browser model behind the in-app open/save dialog
 
 pub mod buffer;
 pub mod docstore;
 pub mod document;
+pub mod filepicker;
 pub mod findfiles;
 pub mod largefile;
 pub mod multicursor;

@@ -16,7 +16,6 @@ wayland-backend = "0.3"
 cairo-rs = { version = "0.22", features = ["png"] }
 xkbcommon = "0.9"
 libc = "0.2"
-rfd = "0.15"
 
 [[bin]]
 name = "waypad"

@@ -178,6 +178,26 @@ pub enum Dialog {
         info: waypad_core::LineEndingInfo,
         target: LineEnding,
     },
+    /// In-app file browser (open / save as / save a copy).
+    FilePicker {
+        picker: waypad_core::filepicker::FilePicker,
+        mode: FileMode,
+        /// (pane, tab) for the save modes.
+        target: Option<(usize, usize)>,
+        /// File-name field; also accepts a path.
+        name: String,
+        list_scroll: f64,
+        /// Close the tab after saving (save-and-close flow).
+        close_after: bool,
+    },
+}
+
+/// What the file picker was opened for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileMode {
+    Open,
+    SaveAs,
+    SaveCopy,
 }
 
 /// Floating right-click menu over the editor.
@@ -233,6 +253,13 @@ enum DialogAction {
     DiscardBulk(Option<(usize, usize)>),
     Reload(usize, usize),
     ConvertEndings(usize, usize, LineEnding),
+    /// A file was chosen in the picker.
+    FileChosen {
+        path: std::path::PathBuf,
+        mode: FileMode,
+        target: Option<(usize, usize)>,
+        close_after: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -759,13 +786,59 @@ impl App {
         self.session_dirty = true;
     }
 
+    /// Directory the picker starts in: the active file's, else the
+    /// most recent file's, else the home directory.
+    fn picker_start_dir(&self) -> std::path::PathBuf {
+        self.active_doc()
+            .and_then(|d| d.path.as_ref())
+            .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+            .or_else(|| {
+                self.recent_files
+                    .first()
+                    .and_then(|p| std::path::Path::new(p).parent().map(|x| x.to_path_buf()))
+            })
+            .filter(|d| d.is_dir())
+            .or_else(waypad_core::filepicker::home_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"))
+    }
+
     fn open_files_dialog(&mut self) {
-        let Some(paths) = rfd::FileDialog::new().set_title("Open").pick_files() else {
+        let picker = waypad_core::filepicker::FilePicker::new(self.picker_start_dir());
+        self.dialog = Some(Dialog::FilePicker {
+            picker,
+            mode: FileMode::Open,
+            target: None,
+            name: String::new(),
+            list_scroll: 0.0,
+            close_after: false,
+        });
+        self.ui.focus_field("fp_name", 0, true);
+    }
+
+    /// Open the picker for a save mode on tab `tab_idx` of pane `pane`.
+    fn open_save_dialog(&mut self, pane: usize, tab_idx: usize, mode: FileMode) {
+        let Some(doc) = self.tab_doc(pane, tab_idx) else {
             return;
         };
-        for p in paths {
-            self.open_path(&p);
-        }
+        let name = doc.title();
+        let dir = doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+            .filter(|d| d.is_dir())
+            .or_else(waypad_core::filepicker::home_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        let picker = waypad_core::filepicker::FilePicker::new(dir);
+        let len = name.chars().count();
+        self.dialog = Some(Dialog::FilePicker {
+            picker,
+            mode,
+            target: Some((pane, tab_idx)),
+            name,
+            list_scroll: 0.0,
+            close_after: false,
+        });
+        self.ui.focus_field("fp_name", len, true);
     }
 
     /// Save a tab; returns true on success.
@@ -833,23 +906,15 @@ impl App {
             });
             return false;
         }
-        let title = tab.doc.title();
-        let dir = tab
-            .doc
-            .path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Save As")
-            .set_file_name(&title);
-        if let Some(d) = dir {
-            dlg = dlg.set_directory(d);
-        }
-        let Some(path) = dlg.save_file() else {
-            return false;
-        };
+        self.open_save_dialog(pane_idx, tab_idx, FileMode::SaveAs);
+        false
+    }
+
+    /// Complete a save-as: write tab `tab_idx` of pane `pane_idx` to
+    /// `path` (the picker's accept path).
+    fn save_tab_to(&mut self, pane_idx: usize, tab_idx: usize, path: &std::path::Path) -> bool {
         let res = match self.tab_doc_mut(pane_idx, tab_idx) {
-            Some(doc) => Some(doc.save_as(&path)),
+            Some(doc) => Some(doc.save_as(path)),
             None => None,
         };
         match res {
@@ -868,7 +933,7 @@ impl App {
                 }
                 self.status_msg = Some(format!("Saved {}", path.display()));
                 self.session_dirty = true;
-                self.note_recent(&path);
+                self.note_recent(path);
                 true
             }
             Some(Err(e)) => {
@@ -879,6 +944,39 @@ impl App {
                 false
             }
             None => false,
+        }
+    }
+
+    /// Complete a file picked in the in-app browser (open or save).
+    fn complete_file_choice(
+        &mut self,
+        path: std::path::PathBuf,
+        mode: FileMode,
+        target: Option<(usize, usize)>,
+        close_after: bool,
+    ) {
+        match mode {
+            FileMode::Open => self.open_path(&path),
+            FileMode::SaveAs => {
+                if let Some((p, t)) = target {
+                    if self.save_tab_to(p, t, &path) && close_after {
+                        self.close_tab_now(p, t);
+                    }
+                }
+            }
+            FileMode::SaveCopy => {
+                if let Some(doc) = target.and_then(|(p, t)| self.tab_doc_mut(p, t)) {
+                    match doc.save_to(&path) {
+                        Ok(()) => self.status_msg = Some(format!("Copied to {}", path.display())),
+                        Err(e) => {
+                            self.dialog = Some(Dialog::Message {
+                                title: "Cannot save copy".into(),
+                                text: format!("{}: {e}", path.display()),
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1873,23 +1971,7 @@ impl App {
             }
             Action::SaveCopy => {
                 let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
-                let title = self.panes[pi].tabs[ti].doc.title();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Save a Copy")
-                    .set_file_name(&title)
-                    .save_file()
-                {
-                    let res = self.panes[pi].tabs[ti].doc.save_to(&path);
-                    match res {
-                        Ok(()) => self.status_msg = Some(format!("Copied to {}", path.display())),
-                        Err(e) => {
-                            self.dialog = Some(Dialog::Message {
-                                title: "Cannot save copy".into(),
-                                text: format!("{}: {e}", path.display()),
-                            });
-                        }
-                    }
-                }
+                self.open_save_dialog(pi, ti, FileMode::SaveCopy);
             }
             Action::SaveAll => {
                 let mut saved = 0;
@@ -2459,6 +2541,13 @@ impl App {
             let tool_hint = self.draw_toolbar(&mut ui, w, title_h, &mut actions);
 
             let modal = dialog_taken.is_some();
+            // A modal dialog owns the wheel: the editor underneath must
+            // not consume it before the dialog draws.
+            let wheel_saved = (ui.st.wheel, ui.st.wheel_x);
+            if modal {
+                ui.st.wheel = 0;
+                ui.st.wheel_x = 0;
+            }
             let press_double = std::mem::take(&mut self.press_double);
             let mut selecting = self.selecting;
             let mut pending = self.pending_ensure;
@@ -2649,6 +2738,9 @@ impl App {
 
             // ---- dialog ----
             if let Some(dlg) = dialog_taken.as_mut() {
+                // Give the wheel back for the dialog's own widgets.
+                ui.st.wheel = wheel_saved.0;
+                ui.st.wheel_x = wheel_saved.1;
                 ui.st.modal = false;
                 dialog_action = draw_dialog(&mut ui, dlg, w, h);
                 ui.st.modal = true;
@@ -2686,8 +2778,15 @@ impl App {
                 self.ui.focus = None;
                 if self.save_tab(p, t) {
                     self.close_tab_now(p, t);
+                    None
+                } else {
+                    // Saving may have opened the file picker (or an
+                    // error message): keep it, and close after saving.
+                    if let Some(Dialog::FilePicker { close_after, .. }) = self.dialog.as_mut() {
+                        *close_after = true;
+                    }
+                    self.dialog.take()
                 }
-                None
             }
             DialogAction::DiscardClose(p, t) => {
                 self.ui.focus = None;
@@ -2712,6 +2811,18 @@ impl App {
                 self.backup_due = true;
                 self.session_dirty = true;
                 None
+            }
+            DialogAction::FileChosen {
+                path,
+                mode,
+                target,
+                close_after,
+            } => {
+                self.ui.focus = None;
+                self.complete_file_choice(path, mode, target, close_after);
+                // Completion may have opened a dialog (error, mixed
+                // line endings): keep it.
+                self.dialog.take()
             }
         };
         for a in actions {
@@ -4639,8 +4750,172 @@ fn menu_action(path: &[String]) -> Option<Action> {
 
 // ---------------------------------------------------------------- dialogs
 
+/// In-app file browser (open / save as / save a copy). Uses the
+/// toolkit's dialog frame; the list is a clipped, wheel-scrollable
+/// column of rows.
+fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
+    let Dialog::FilePicker {
+        picker,
+        mode,
+        target,
+        name,
+        list_scroll,
+        close_after,
+    } = dlg
+    else {
+        return DialogAction::None;
+    };
+    let (title, ok_label) = match mode {
+        FileMode::Open => ("Open File", "Open"),
+        FileMode::SaveAs => ("Save As", "Save"),
+        FileMode::SaveCopy => ("Save a Copy", "Save"),
+    };
+    let (content, closed) = ui.dialog(win, title, 560.0, 480.0);
+    if closed {
+        return DialogAction::Close;
+    }
+    let mut action = DialogAction::None;
+    ui.text(
+        content.x,
+        content.y,
+        &picker.dir.display().to_string(),
+        FontKind::Sans,
+        12.0,
+        ui.st.palette.text_dim,
+    );
+    let list = Rect::new(
+        content.x,
+        content.y + 20.0,
+        content.w,
+        (content.h - 20.0 - 72.0).max(40.0),
+    );
+    ui.fill_rrect(list, 4.0, ui.st.palette.field_bg);
+    ui.stroke_rrect(list, 4.0, ui.st.palette.border, 1.0);
+    let row_h = 20.0;
+    let rows = (list.h / row_h).floor().max(1.0) as usize;
+    let max_scroll = (picker.entries.len().saturating_sub(rows)) as f64 * row_h;
+    if ui.hovered(list) && ui.st.wheel != 0 {
+        // Positive wheel = scroll down (later entries).
+        *list_scroll = (*list_scroll + ui.st.wheel as f64 * row_h * 3.0).clamp(0.0, max_scroll);
+    }
+    *list_scroll = list_scroll.clamp(0.0, max_scroll);
+    let mut clicked = None;
+    ui.ctx.save();
+    ui.ctx
+        .rectangle(list.x + 1.0, list.y + 1.0, list.w - 2.0, list.h - 2.0);
+    let _ = ui.ctx.clip();
+    let first = (*list_scroll / row_h) as usize;
+    for i in first..picker.entries.len().min(first + rows + 1) {
+        let e = picker.entries[i].clone();
+        let ry = list.y + 1.0 + i as f64 * row_h - *list_scroll;
+        let rr = Rect::new(list.x + 2.0, ry, list.w - 4.0, row_h);
+        let sel = picker.selected == Some(i);
+        if sel {
+            ui.fill_rrect(rr, 3.0, ui.st.palette.sel_bg);
+        } else if ui.hovered(rr) {
+            ui.fill_rrect(rr, 3.0, ui.st.palette.button_hover);
+        }
+        let label = if e.is_dir {
+            format!("{}/", e.name)
+        } else {
+            e.name.clone()
+        };
+        let fg = if sel {
+            ui.st.palette.on_accent
+        } else {
+            ui.st.palette.text
+        };
+        ui.text(
+            rr.x + 8.0,
+            ui.line_top(rr, 13.0),
+            &label,
+            FontKind::Sans,
+            13.0,
+            fg,
+        );
+        if ui.pressed(&format!("fp-row-{i}"), rr) {
+            clicked = Some(i);
+        }
+    }
+    let _ = ui.ctx.restore();
+    if let Some(err) = &picker.error {
+        ui.text(
+            list.x + 8.0,
+            list.y + 6.0,
+            err,
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+    }
+    if let Some(i) = clicked {
+        picker.selected = Some(i);
+        let e = picker.entries[i].clone();
+        if e.is_dir {
+            picker.activate(i);
+            *list_scroll = 0.0;
+        } else {
+            *name = e.name.clone();
+        }
+    }
+    let fr = Rect::new(
+        content.x + 84.0,
+        content.bottom() - 62.0,
+        content.w - 84.0,
+        26.0,
+    );
+    ui.text(
+        content.x,
+        ui.line_top(fr, 13.0),
+        "File name:",
+        FontKind::Sans,
+        13.0,
+        ui.st.palette.text,
+    );
+    let out = ui.text_field("fp_name", fr, name, true);
+    let accept = out == FieldOutcome::Submitted
+        || ui.button(
+            "fp_ok",
+            Rect::new(content.right() - 170.0, content.bottom() - 30.0, 80.0, 26.0),
+            ok_label,
+            true,
+        );
+    if ui.button(
+        "fp_cancel",
+        Rect::new(content.right() - 80.0, content.bottom() - 30.0, 80.0, 26.0),
+        "Cancel",
+        true,
+    ) {
+        return DialogAction::Close;
+    }
+    if accept {
+        let chosen = if !name.trim().is_empty() {
+            picker.resolve(name)
+        } else {
+            picker.selected.and_then(|i| {
+                let e = picker.entries.get(i)?;
+                (!e.is_dir).then(|| picker.dir.join(&e.name))
+            })
+        };
+        if let Some(path) = chosen {
+            action = DialogAction::FileChosen {
+                path,
+                mode: *mode,
+                target: *target,
+                close_after: *close_after,
+            };
+        }
+    }
+    action
+}
+
 fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
     let win = Rect::new(0.0, 0.0, w, h);
+    // The file picker uses the toolkit's dialog frame (title row and
+    // close button included) instead of the plain panel below.
+    if let Dialog::FilePicker { .. } = dlg {
+        return draw_file_picker(ui, dlg, win);
+    }
     ui.fill_rgba(win, (0.0, 0.0, 0.0, 0.28));
     let dw = 460.0f64.min(w - 40.0);
     let (dh, _title): (f64, String) = match dlg {
@@ -4651,6 +4926,8 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
         Dialog::ConfirmDiscard { .. } => (160.0, "Discard unsaved changes?".into()),
         Dialog::ConfirmReload { title, .. } => (160.0, format!("Reload \"{title}\"?")),
         Dialog::MixedEndings { .. } => (170.0, "Mixed line endings detected".into()),
+        // Handled above; never reached.
+        Dialog::FilePicker { .. } => (460.0, String::new()),
     };
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     ui.panel_shadow(r, 8.0);
@@ -4659,6 +4936,8 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
     let mut action = DialogAction::None;
     let mut close = false;
     match dlg {
+        // Handled above by draw_file_picker.
+        Dialog::FilePicker { .. } => {}
         Dialog::About => {
             ui.text(
                 r.x + 20.0,
@@ -4889,6 +5168,8 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
                 Dialog::ConfirmClose { pane, tab, .. } => {
                     action = DialogAction::SaveClose(*pane, *tab)
                 }
+                // Enter is handled by the focused field / buttons.
+                Dialog::FilePicker { .. } => {}
                 _ => close = true,
             }
         }
@@ -5628,6 +5909,54 @@ mod tests {
         let drawn = ((r.x + 16.0) as usize..(r.right() - 16.0) as usize)
             .any(|x| px(x, sep_y) != bg || px(x, sep_y + 1) != bg);
         assert!(drawn, "separator line between menu groups");
+    }
+
+    #[test]
+    fn file_choice_completes_open_save_and_copy() {
+        let store = temp_store("filechoice");
+        let mut app = App::new(store, false, true, &[]);
+        let dir = std::env::temp_dir().join(format!("waypad-choice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.txt");
+        std::fs::write(&f, "hi").unwrap();
+        // Open: the file becomes the active tab.
+        app.complete_file_choice(f.clone(), FileMode::Open, None, false);
+        assert_eq!(app.active_doc().unwrap().path.as_deref(), Some(f.as_path()));
+        assert_eq!(app.active_doc().unwrap().text(), "hi");
+        // Save a copy: the original is untouched, the copy exists.
+        let at = (0, app.panes[0].active);
+        let copy = dir.join("copy.txt");
+        app.complete_file_choice(copy.clone(), FileMode::SaveCopy, Some(at), false);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "hi");
+        // Save as: the tab now points at the new path and closes when
+        // asked to.
+        let moved = dir.join("moved.txt");
+        let tabs = app.panes[0].tabs.len();
+        app.complete_file_choice(moved.clone(), FileMode::SaveAs, Some(at), true);
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "hi");
+        assert_eq!(app.panes[0].tabs.len(), tabs - 1, "closed after save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_picker_draws_offscreen() {
+        let store = temp_store("fpdraw");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_files_dialog();
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 600.0);
+        }
+        assert!(app.dialog.is_some(), "picker stays open");
+        // The save flavour draws too (target tab, prefilled name).
+        app.open_save_dialog(0, 0, FileMode::SaveAs);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 600.0);
+        }
+        let mut f = std::fs::File::create("/tmp/waypad-filepicker.png").unwrap();
+        surf.write_to_png(&mut f).unwrap();
     }
 
     #[test]
