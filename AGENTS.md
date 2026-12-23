@@ -61,7 +61,9 @@ Model:
 
 - Every open tab is a `Document` with a stable string `id`.
   File-backed buffers keep their path; untitled buffers have none.
-- `session.json` stores: window size/maximized, the pane layout tree
+- `session.json` stores: window size/maximized and the compositor
+  session id (window position restore through xdg-session-management-v1
+  where supported - see below), the pane layout tree
   (`Leaf(pane)` / `Split { dir, ratio, first, second }`), each pane's
   tab list and active tab, and per tab: id, path, title, dirty flag,
   backup file name, caret/anchor (line, col), scroll offsets, line
@@ -78,6 +80,24 @@ Model:
   unsaved tabs. Backups referenced by nothing and older are removed.
 - Closing the window never loses data: exit persists everything.
   A clean tab has no backup and is simply re-opened from disk.
+
+### Window position (xdg-session-management-v1)
+
+Wayland toplevels cannot set or read their screen position, so position
+restore goes through the compositor: the optional
+`xdg_session_manager_v1` global (KWin today) remembers the window's
+state. `session_mgmt.rs` holds bindings generated from the vendored XML
+in `crates/waypad/protocols/` (wayland-protocols 0.32 ships the XML but
+no module; `wayland-scanner` + `wayland-backend` are direct deps for
+that). Flow: on the `Created` event the compositor's session id is
+stored in `session.json` (`window.session_id`) and saved by the normal
+autosave; the next launch calls `get_session(Reason::Launch, id)`
+then `restore_toplevel` (instead of `add_toplevel`) *before the first
+commit*. Two invariants: only the instance holding the session flock
+may pass the saved id (`get_session` with an in-use id is a protocol
+error; a second instance runs ephemeral), and a restored toplevel
+suppresses the session's own maximize request because the
+compositor-restored state wins.
 
 ## Editing model
 

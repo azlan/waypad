@@ -102,6 +102,10 @@ pub struct WindowSession {
     pub width: u32,
     pub height: u32,
     pub maximized: bool,
+    /// Compositor-issued xdg-session-management id: lets the next
+    /// launch restore the window's position/size/workspace where the
+    /// compositor supports the protocol (KWin).
+    pub session_id: Option<String>,
 }
 
 impl Default for WindowSession {
@@ -110,6 +114,7 @@ impl Default for WindowSession {
             width: 1100,
             height: 760,
             maximized: false,
+            session_id: None,
         }
     }
 }
@@ -343,6 +348,25 @@ mod tests {
     fn cannot_close_last_pane() {
         let mut s = Session::default();
         assert!(!s.close_pane(0));
+    }
+
+    #[test]
+    fn window_session_id_roundtrip() {
+        // Old sessions (written before session_id existed) still load.
+        let w: WindowSession =
+            serde_json::from_str(r#"{"width":800,"height":600,"maximized":true}"#).unwrap();
+        assert_eq!(w.session_id, None);
+        assert_eq!(w.width, 800);
+        // A compositor-issued id survives a save/load cycle.
+        let w = WindowSession {
+            width: 800,
+            height: 600,
+            maximized: false,
+            session_id: Some("abc".into()),
+        };
+        let back: WindowSession =
+            serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(back.session_id.as_deref(), Some("abc"));
     }
 
     #[test]

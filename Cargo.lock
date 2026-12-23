@@ -1499,9 +1499,11 @@ dependencies = [
  "cairo-rs",
  "libc",
  "rfd",
+ "wayland-backend",
  "wayland-client",
  "wayland-cursor",
  "wayland-protocols",
+ "wayland-scanner",
  "waypad-core",
  "xkbcommon",
 ]

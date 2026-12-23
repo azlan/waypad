@@ -6,6 +6,7 @@
 
 mod app;
 mod editor;
+mod session_mgmt;
 mod syntax;
 mod ui;
 
@@ -40,6 +41,7 @@ use xkbcommon::xkb::{
 };
 
 use app::{CtxMenu, Dialog, FindState, Pane, SplitterHit};
+use session_mgmt::client::{xdg_session_manager_v1, xdg_session_v1, xdg_toplevel_session_v1};
 use ui::UiState;
 use waypad_core::{Paths, Pos, Store};
 
@@ -137,6 +139,16 @@ pub struct App {
     last_title: String,
     maximize_pending: bool,
     toplevel_maximized: bool,
+    // xdg-session-management (optional global: KWin today). Lets the
+    // compositor restore the window's position/size/workspace.
+    session_manager: Option<xdg_session_manager_v1::XdgSessionManagerV1>,
+    session: Option<xdg_session_v1::XdgSessionV1>,
+    toplevel_session: Option<xdg_toplevel_session_v1::XdgToplevelSessionV1>,
+    /// True when this instance owns the persisted session id (holds the
+    /// session flock); a second concurrent instance runs ephemeral.
+    session_adopt: bool,
+    /// Compositor-issued session id, persisted in session.json.
+    pub session_id: Option<String>,
     // ui + app model (defined in app.rs)
     pub ui: UiState,
     pub panes: Vec<Pane>,
@@ -298,11 +310,48 @@ impl App {
             dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
             self.toplevel_decoration = Some(dec);
         }
+        // Must run before the first commit: restore_toplevel is only
+        // valid pre-map (a protocol error afterwards).
+        self.init_session(qh, &tl);
         surface.commit();
         self.xdg_surface = Some(xs);
         self.toplevel = Some(tl);
     }
 
+    /// xdg-session-management: restore (or start tracking) this
+    /// window's compositor-side session state. No-op without the
+    /// global (sway/wlroots). A second concurrent instance (session
+    /// flock held by the first) gets an ephemeral session and never
+    /// passes the saved id - get_session with an in-use id is a
+    /// protocol error.
+    fn init_session(&mut self, qh: &QueueHandle<Self>, tl: &xdg_toplevel::XdgToplevel) {
+        let Some(mgr) = self.session_manager.clone() else {
+            return;
+        };
+        self.session_adopt = self.persist_enabled && self.session_lock.is_some();
+        let saved = if self.session_adopt {
+            self.session_id.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let session = mgr.get_session(
+            xdg_session_manager_v1::Reason::Launch,
+            saved.clone(),
+            qh,
+            (),
+        );
+        let ts = if saved.is_some() {
+            session.restore_toplevel(tl, "main".to_string(), qh, ())
+        } else {
+            session.add_toplevel(tl, "main".to_string(), qh, ())
+        };
+        self.session = Some(session);
+        self.toplevel_session = Some(ts);
+    }
+
+    /// Deferred from the registry handler: run after a full dispatch
+    /// batch so every global it advertised (incl. the session manager)
+    /// is bound before the toplevel commits for the first time.
     fn maybe_init_xdg_surface(&mut self, qh: &QueueHandle<Self>) {
         if self.xdg_surface.is_some() || self.surface.is_none() || self.wm_base.is_none() {
             return;
@@ -699,6 +748,7 @@ delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(App: ignore xdg_session_manager_v1::XdgSessionManagerV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
@@ -725,7 +775,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                     );
                     state.surface = Some(comp.create_surface(qh, ()));
                     state.compositor = Some(comp);
-                    state.maybe_init_xdg_surface(qh);
                 }
                 "wl_shm" => {
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, 1, qh, ()));
@@ -771,7 +820,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                         qh,
                         (),
                     ));
-                    state.maybe_init_xdg_surface(qh);
+                }
+                "xdg_session_manager_v1" => {
+                    state.session_manager = Some(
+                        registry.bind::<xdg_session_manager_v1::XdgSessionManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
                 }
                 _ => {}
             }
@@ -793,6 +851,52 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for App
                 state.csd_active = mode == zxdg_toplevel_decoration_v1::Mode::ClientSide;
                 state.dirty = true;
             }
+        }
+    }
+}
+
+impl Dispatch<xdg_session_v1::XdgSessionV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &xdg_session_v1::XdgSessionV1,
+        event: xdg_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            // New compositor session: persist its id for the next
+            // launch (only the flock-owning instance may replace it).
+            xdg_session_v1::Event::Created { session_id } if state.session_adopt => {
+                state.session_id = Some(session_id);
+                state.session_dirty = true;
+            }
+            xdg_session_v1::Event::Restored => {}
+            // Another client took over the session: our handles are
+            // inert now.
+            xdg_session_v1::Event::Replaced => {
+                state.session = None;
+                state.toplevel_session = None;
+                state.session_adopt = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel_session_v1::XdgToplevelSessionV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel_session_v1::XdgToplevelSessionV1,
+        event: xdg_toplevel_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            // Compositor-restored state (incl. maximized) wins over
+            // the session-based maximize request.
+            xdg_toplevel_session_v1::Event::Restored => state.maximize_pending = false,
         }
     }
 }
@@ -1495,6 +1599,8 @@ fn main() {
     event_queue
         .roundtrip(&mut app)
         .expect("failed to initialize Wayland surface");
+    // A global advertised in a later batch still gets its chance.
+    app.maybe_init_xdg_surface(&qh);
 
     while app.running {
         if app.dirty {

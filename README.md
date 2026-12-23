@@ -8,7 +8,8 @@ restart.
 ## Highlights
 
 - **Persistent buffers**: tabs, unsaved edits, carets, selections,
-  scroll positions, the pane layout and the window size are restored on
+  scroll positions, the pane layout, the window size - and, where the
+  compositor supports it (KWin), the window position - are restored on
   the next launch. Edits are continuously backed up, so even a crash or
   a forced kill keeps your text.
 - **Tabs and multiple panes**: split right/down, drag the splitter,
@@ -102,8 +103,9 @@ State lives in `~/.config/waypad/` (session) and
   next start.
 - On compositors without server-side decorations (GNOME) waypad draws
   its own titlebar; elsewhere the system titlebar is used.
-- Window *position* is not restored: Wayland leaves window placement to
-  the compositor. Size, maximized state and per-tab scroll/caret are
-  remembered. To pin the window somewhere, use a compositor window rule
-  (KWin: Configure Special Application Settings → Position; sway:
+- Window *position* is restored where the compositor supports
+  xdg-session-management-v1 (KWin); elsewhere Wayland leaves placement
+  to the compositor. Size, maximized state and per-tab scroll/caret are
+  always remembered. To pin the window somewhere on a compositor
+  without session restore, use a window rule (sway:
   `for_window [app_id="waypad"] move position 100 100`).

@@ -414,6 +414,7 @@ impl App {
         let mut untitled_counter = 0usize;
         let mut normal_size = (1100u32, 760u32);
         let mut maximized = false;
+        let mut session_id = None;
         let mut active_pane = 0usize;
         let mut referenced: HashSet<String> = HashSet::new();
         let mut recent_files: Vec<String> = Vec::new();
@@ -422,6 +423,7 @@ impl App {
             untitled_counter = s.untitled_counter;
             normal_size = (s.window.width.max(320), s.window.height.max(240));
             maximized = s.window.maximized;
+            session_id = s.window.session_id.clone();
             active_pane = s.active_pane;
             layout = s.layout.clone();
             recent_files = s.recent_files.clone();
@@ -481,6 +483,11 @@ impl App {
             last_title: String::new(),
             maximize_pending: maximized,
             toplevel_maximized: false,
+            session_manager: None,
+            session: None,
+            toplevel_session: None,
+            session_adopt: false,
+            session_id,
             ui: crate::ui::UiState::new(),
             panes,
             layout,
@@ -2300,6 +2307,7 @@ impl App {
                 width: self.normal_size.0,
                 height: self.normal_size.1,
                 maximized: self.toplevel_maximized,
+                session_id: self.session_id.clone(),
             },
             layout: self.layout.clone(),
             panes,
@@ -5119,6 +5127,21 @@ mod tests {
         let path = std::env::temp_dir().join("waypad-csd.png");
         let mut f = std::fs::File::create(&path).unwrap();
         surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
+    fn session_id_restored_and_snapshotted() {
+        let store = temp_store("sessionid");
+        let mut session = Session::default();
+        session.window.session_id = Some("sid-1".into());
+        store.save_session(&session).unwrap();
+        let mut app = App::new(store, true, true, &[]);
+        assert_eq!(app.session_id.as_deref(), Some("sid-1"));
+        // A compositor-created id replaces it and the snapshot
+        // persists the new one for the next launch.
+        app.session_id = Some("sid-2".into());
+        let snap = app.session_snapshot();
+        assert_eq!(snap.window.session_id.as_deref(), Some("sid-2"));
     }
 
     #[test]
