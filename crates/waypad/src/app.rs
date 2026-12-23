@@ -744,6 +744,8 @@ impl App {
             last_enter_serial: 0,
             scale: 1,
             applied_scale: 0,
+            output_scales: std::collections::HashMap::new(),
+            entered_outputs: std::collections::HashSet::new(),
             size: normal_size,
             configured: false,
             pool: None,

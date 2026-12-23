@@ -140,8 +140,12 @@ pub fn whitespace_marks(
         match c {
             '\t' => {
                 let w = tw - (dc % tw);
-                if dc >= start && dc < end {
-                    out.push((dc, w, true));
+                // A tab can straddle the row start (wrapping inside it):
+                // keep the visible part.
+                if dc + w > start && dc < end {
+                    let s = dc.max(start);
+                    let e = (dc + w).min(end);
+                    out.push((s, e - s, true));
                 }
                 dc += w;
             }
@@ -521,7 +525,9 @@ impl WidthCache {
 /// Columns of text that fit in the editor's text area.
 pub fn text_cols(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> usize {
     let m = metrics(ui, doc, rect, style);
-    ((m.text_w / m.char_w).floor() as usize).max(1)
+    // Reserve the overlaid vertical scrollbar's width: wrapped text
+    // must not run underneath it.
+    ((m.text_w - 10.0).max(m.char_w) / m.char_w).floor() as usize
 }
 
 /// Content height in pixels (visual rows when wrapping).
@@ -610,15 +616,28 @@ pub fn ensure_visible(
         *scroll_x = 0.0;
         return;
     }
-    let line = doc.buffer.line(doc.caret.line);
-    let expanded = expand_tabs(&line, style.tab_width);
-    let dc = display_col(&line, doc.caret.col, style.tab_width);
-    let x = x_of_display(ui, &expanded, dc, style.font_size, m.char_w);
-    if x < *scroll_x {
-        *scroll_x = x;
-    }
-    if x > *scroll_x + m.text_w - 12.0 {
-        *scroll_x = x - m.text_w + 12.0;
+    // Every caret participates horizontally too: the leftmost one must
+    // not sit left of the view nor the rightmost one past it.
+    let xs: Vec<f64> = doc
+        .all_carets()
+        .iter()
+        .map(|p| {
+            let line = doc.buffer.line(p.line);
+            let expanded = expand_tabs(&line, style.tab_width);
+            let dc = display_col(&line, p.col, style.tab_width);
+            x_of_display(ui, &expanded, dc, style.font_size, m.char_w)
+        })
+        .collect();
+    if let (Some(lo), Some(hi)) = (
+        xs.iter().copied().reduce(f64::min),
+        xs.iter().copied().reduce(f64::max),
+    ) {
+        if lo < *scroll_x {
+            *scroll_x = lo;
+        }
+        if hi > *scroll_x + m.text_w - 12.0 {
+            *scroll_x = hi - m.text_w + 12.0;
+        }
     }
     *scroll_x = scroll_x.max(0.0);
 }

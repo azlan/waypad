@@ -126,17 +126,30 @@ are fixed; each fix keeps the suite green.
   the future-tense `docstore.rs`/`piece_table.rs` docs, `app.rs`'s
   "each tab owns a Document", `new_for_window`'s session-id claim, and
   AGENTS.md's 4-col tab claim.
+- [x] Undo/redo now report the step's span (swapped for undo) and a
+  merged step recomputes its span: the lexer keeps its checkpoints and
+  the wrap cache splices instead of rebuilding from line 0.
 - [x] Wrapped view no longer draws the inert horizontal scrollbar; the
   mapped view no longer paints raw CR/control bytes; HTML consumes a
   multi-line attribute string; `lex_html` emits non-overlapping spans;
   `starts_with`/`find_seq` no longer allocate per call.
+- [x] `ensure_visible` reveals every caret horizontally; wrapped text
+  reserves the scrollbar's width; a tab straddling a wrapped row start
+  keeps its visible part as a whitespace marker.
+- [x] A text field splices a whole multi-char key text (IME commit,
+  compose) instead of its first char.
+- [x] Wayland version gating: `damage_buffer` falls back to `damage`
+  below wl_surface v4, `set_actions`/`release` are only called at their
+  versions, and losing a seat capability now releases the device and
+  clears the keyboard state.
+- [x] HiDPI scale follows the outputs the surface is on (enter/leave,
+  max over them) instead of whichever wl_output reported last.
+- [x] The SHM buffer generation no longer wraps at 1024 (a stale
+  release can never clear a live buffer's busy flag).
 - [ ] Editor/lexer, remaining: does not clamp `scroll_x`; `visual_move`
-  loses the goal column across short wrapped rows; `whitespace_marks`
-  misses a tab overlapping the row start; wrapped text runs under the
-  scrollbar; `ensure_visible` reveals only the primary caret
-  horizontally; undo wipes all lexer checkpoints and re-wraps the whole
-  file; `last_edit` only tracks the latest step so an earlier
-  lower-line edit can leave stale checkpoints.
+  loses the goal column across short wrapped rows; several separate
+  undo steps between two frames only leave the last one's span for the
+  caches.
 - [ ] Model/persistence, remaining: `process_alive` can be fooled by
   PID reuse; `atomic_write_with` temp names collide for the same path
   from one process.

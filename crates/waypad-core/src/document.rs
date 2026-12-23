@@ -362,7 +362,10 @@ pub struct Document {
     pub(crate) multi_pattern: Option<String>,
     /// Search resumes here after Ctrl+K Ctrl+D (skipped occurrence).
     pub(crate) multi_skip: Option<Pos>,
-    /// Line span of the last edit (None after undo/redo or load).
+    /// Line span of the last edit: a splice range for the view caches
+    /// (word wrap, lexer checkpoints). After undo/redo it describes the
+    /// transition in the direction just applied (undo swaps old/new),
+    /// so an undo deep in a large file invalidates only from its line.
     pub last_edit: Option<EditSpan>,
     /// Secondary cursors captured before a multi-cursor edit, stored
     /// into its undo step (see `UndoStep::extras_before`).
@@ -1200,6 +1203,10 @@ impl Document {
                         step.caret_after = self.caret;
                         step.extras_after = self.extra_cursors.clone();
                         step.dirty_after = self.dirty;
+                        // The merged step covers more than the first
+                        // keystroke did: recompute the span, never keep
+                        // a stale (too small) one.
+                        self.last_edit = Self::span_of_step(step);
                         self.mergeable = true;
                         return;
                     }
@@ -1221,13 +1228,12 @@ impl Document {
         }
         self.mergeable = true;
         self.anchor = None;
-        self.last_edit = self.span_of_last_step();
+        self.last_edit = self.undo.last().and_then(Self::span_of_step);
     }
 
-    /// Line span covered by the edits of the latest undo step (the
-    /// merged group), or None when there is none.
-    fn span_of_last_step(&self) -> Option<EditSpan> {
-        let step = self.undo.last()?;
+    /// Line span covered by the edits of one undo step, or None when
+    /// there is none. Describes old -> new (the edit's direction).
+    fn span_of_step(step: &UndoStep) -> Option<EditSpan> {
         let mut lo = usize::MAX;
         let mut old_l = 0usize;
         let mut new_l = 0usize;
@@ -1266,7 +1272,13 @@ impl Document {
         self.mergeable = false;
         self.dirty = step.dirty_before;
         self.revision += 1;
-        self.last_edit = None;
+        // The step's span in the undo direction (new -> old): the view
+        // caches splice it instead of rebuilding from line 0.
+        self.last_edit = Self::span_of_step(&step).map(|s| EditSpan {
+            line: s.line,
+            old_lines: s.new_lines,
+            new_lines: s.old_lines,
+        });
         self.redo.push(step);
         true
     }
@@ -1287,7 +1299,7 @@ impl Document {
         self.mergeable = false;
         self.dirty = step.dirty_after;
         self.revision += 1;
-        self.last_edit = None;
+        self.last_edit = Self::span_of_step(&step);
         self.undo.push(step);
         true
     }
@@ -1962,9 +1974,13 @@ mod tests {
         assert_eq!(span.line, 1);
         assert_eq!(span.old_lines, 2);
         assert_eq!(span.new_lines, 1);
-        // Undo invalidates it (callers rebuild).
+        // Undo reports the swapped span (the undo direction) so the
+        // lexer/wrap caches splice instead of rebuilding from scratch.
         d.undo();
-        assert_eq!(d.last_edit, None);
+        let span = d.last_edit.unwrap();
+        assert_eq!(span.line, 1);
+        assert_eq!(span.old_lines, 1);
+        assert_eq!(span.new_lines, 2);
     }
 
     #[test]

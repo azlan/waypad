@@ -23,7 +23,7 @@ use wayland_client::{
         wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
         wl_shm_pool, wl_surface,
     },
-    Connection, Dispatch, QueueHandle, WEnum,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::Shape as CursorShapeEnum,
@@ -169,6 +169,12 @@ pub struct App {
     // window
     pub scale: i32,
     applied_scale: i32,
+    /// Scale factor per wl_output (keyed by protocol id) and the
+    /// outputs this surface is currently on: the window's scale is the
+    /// max over the entered ones, so mixed-DPI setups and moving the
+    /// window between outputs do the right thing.
+    output_scales: std::collections::HashMap<u32, i32>,
+    entered_outputs: std::collections::HashSet<u32>,
     pub size: (u32, u32),
     pub configured: bool,
     pool: Option<PoolData>,
@@ -316,7 +322,41 @@ extern "C" fn handle_quit_signal(_sig: i32) {
     QUIT_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Damage a surface region: `damage_buffer` is wl_surface v4+, older
+/// compositors only know `damage` in surface coordinates (the buffer
+/// is scaled by `scale`).
+fn damage(surface: &wl_surface::WlSurface, scale: u32, x: i32, y: i32, w: i32, h: i32) {
+    if surface.version() >= 4 {
+        surface.damage_buffer(x, y, w, h);
+    } else {
+        let s = scale.max(1) as i32;
+        surface.damage(
+            x / s,
+            y / s,
+            ((w + s - 1) / s).max(1),
+            ((h + s - 1) / s).max(1),
+        );
+    }
+}
+
 impl App {
+    /// Window scale from the outputs this surface is on (the max),
+    /// falling back to 1 when none reports one.
+    fn recompute_scale(&mut self) {
+        let s = self
+            .entered_outputs
+            .iter()
+            .filter_map(|id| self.output_scales.get(id))
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        if s != self.scale {
+            self.scale = s;
+            self.mark_dirty();
+        }
+    }
+
     /// Milliseconds until the next timed action (blink, repeat,
     /// autosave) or -1 when nothing is pending.
     pub fn next_timeout_ms(&self) -> i32 {
@@ -600,7 +640,7 @@ impl App {
             self.applied_scale = self.scale;
         }
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, bw as i32, bh as i32);
+        damage(&surface, self.scale.max(1) as u32, 0, 0, bw as i32, bh as i32);
         surface.commit();
         self.pending_redraw = false;
         true
@@ -742,7 +782,14 @@ impl App {
         let buffer = pool.buffers[target].clone();
         let surface = self.surface.as_ref().unwrap().clone();
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(band.x as i32, band.y as i32, band.w as i32, band.h as i32);
+        damage(
+            &surface,
+            self.scale.max(1) as u32,
+            band.x as i32,
+            band.y as i32,
+            band.w as i32,
+            band.h as i32,
+        );
         surface.commit();
         self.front_idx = Some(target);
         self.caret_snap = Some((band, snap));
@@ -818,7 +865,7 @@ impl App {
         }
         let pool = shm.create_pool(file.as_fd(), (one * 2) as i32, qh, ());
         let gen = self.next_pool_gen;
-        self.next_pool_gen = (self.next_pool_gen + 1) % 1024;
+        self.next_pool_gen += 1;
         let mk = |qh: &QueueHandle<Self>, off: i32, ud: usize| {
             pool.create_buffer(
                 off,
@@ -1102,7 +1149,6 @@ impl App {
 // ---------------------------------------------------------------- dispatch
 
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
-delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore WpCursorShapeManagerV1);
 delegate_noop!(App: ignore WpCursorShapeDeviceV1);
 delegate_noop!(App: ignore wl_shm::WlShm);
@@ -1384,17 +1430,42 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
 impl Dispatch<wl_output::WlOutput, ()> for App {
     fn event(
         state: &mut Self,
-        _: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
         event: wl_output::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_output::Event::Scale { factor } = event {
-            if factor > 0 && factor != state.scale {
-                state.scale = factor;
-                state.mark_dirty();
+            if factor > 0 {
+                state
+                    .output_scales
+                    .insert(output.id().protocol_id(), factor);
+                state.recompute_scale();
             }
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                state.entered_outputs.insert(output.id().protocol_id());
+                state.recompute_scale();
+            }
+            wl_surface::Event::Leave { output } => {
+                state.entered_outputs.remove(&output.id().protocol_id());
+                state.recompute_scale();
+            }
+            _ => {}
         }
     }
 }
@@ -1412,17 +1483,39 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             capabilities: WEnum::Value(caps),
         } = event
         {
+            // `release` is wl_keyboard/wl_pointer v3+: on older
+            // compositors just drop the proxy.
             if caps.contains(wl_seat::Capability::Keyboard) {
                 if let Some(old) = state.keyboard_proxy.take() {
-                    old.release();
+                    if old.version() >= 3 {
+                        old.release();
+                    }
                 }
                 state.keyboard_proxy = Some(seat.get_keyboard(qh, ()));
+            } else if let Some(old) = state.keyboard_proxy.take() {
+                if old.version() >= 3 {
+                    old.release();
+                }
+                // The seat lost its keyboard: drop everything that
+                // came with it.
+                state.keyboard = None;
+                state.repeat = None;
+                state.shift_down = false;
+                state.ctrl_down = false;
+                state.alt_down = false;
+                state.mark_dirty();
             }
             if caps.contains(wl_seat::Capability::Pointer) {
                 if let Some(old) = state.pointer_proxy.take() {
-                    old.release();
+                    if old.version() >= 3 {
+                        old.release();
+                    }
                 }
                 state.pointer_proxy = Some(seat.get_pointer(qh, ()));
+            } else if let Some(old) = state.pointer_proxy.take() {
+                if old.version() >= 3 {
+                    old.release();
+                }
             }
         }
     }
@@ -1774,7 +1867,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                     };
                     if ours && mimes.iter().any(|m| m == "text/uri-list") {
                         use wayland_client::protocol::wl_data_device_manager::DndAction;
-                        id.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                        // set_actions is wl_data_offer v3+.
+                        if id.version() >= 3 {
+                            id.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                        }
                         id.accept(serial, Some("text/uri-list".to_string()));
                         state.drop_offer = Some(id);
                         state.drop_mimes = mimes;

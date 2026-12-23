@@ -1238,14 +1238,16 @@ impl<'a> Ui<'a> {
                         }
                     }
                     _ => {
-                        if let Some(c) = k.utf8.chars().next() {
-                            if !c.is_control() {
-                                let (lo, hi) = sel_range(st, value.len());
-                                value.replace_range(lo..hi, &c.to_string());
-                                st.cursor = lo + c.len_utf8();
-                                st.anchor = None;
-                                outcome = FieldOutcome::Changed;
-                            }
+                        // A key can carry more than one char (IME commit,
+                        // compose sequences): splice all of it, not just
+                        // the first char.
+                        let text: String = k.utf8.chars().filter(|c| !c.is_control()).collect();
+                        if !text.is_empty() {
+                            let (lo, hi) = sel_range(st, value.len());
+                            value.replace_range(lo..hi, &text);
+                            st.cursor = lo + text.len();
+                            st.anchor = None;
+                            outcome = FieldOutcome::Changed;
                         }
                     }
                 }
