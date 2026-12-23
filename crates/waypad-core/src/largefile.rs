@@ -154,6 +154,58 @@ impl LargeFile {
     }
 }
 
+/// Windowed view over a [`LargeFile`]: only the visible lines are
+/// decoded per frame, so navigating a multi-gigabyte file costs
+/// O(window), not O(file).
+pub struct LineView {
+    pub file: LargeFile,
+    /// First visible line.
+    pub top: usize,
+    /// Visible height in lines.
+    pub height: usize,
+}
+
+impl LineView {
+    pub fn open(path: &Path, height: usize) -> io::Result<Self> {
+        Ok(Self {
+            file: LargeFile::open(path)?,
+            top: 0,
+            height: height.max(1),
+        })
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.file.index.line_count()
+    }
+
+    /// Furthest top line that still fills the window.
+    pub fn max_top(&self) -> usize {
+        self.line_count().saturating_sub(self.height)
+    }
+
+    pub fn scroll(&mut self, delta_lines: isize) {
+        let t = self.top as isize + delta_lines;
+        self.top = t.clamp(0, self.max_top() as isize) as usize;
+    }
+
+    pub fn goto(&mut self, line: usize) {
+        self.top = line.min(self.max_top());
+    }
+
+    /// Decoded text of the visible window (lossy), one entry per line.
+    pub fn window(&self) -> Vec<String> {
+        let end = (self.top + self.height).min(self.line_count());
+        (self.top..end)
+            .map(|l| String::from_utf8_lossy(self.file.line(l)).into_owned())
+            .collect()
+    }
+
+    /// Is the window showing the last line?
+    pub fn at_end(&self) -> bool {
+        self.top >= self.max_top()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +244,31 @@ mod tests {
         let lf = LargeFile::open(&p).unwrap();
         assert_eq!(lf.index.line_count(), 1);
         assert_eq!(lf.line(0), b"abc");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn line_view_is_windowed() {
+        let content: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let p = temp_file("view", content.as_bytes());
+        let mut v = LineView::open(&p, 10).unwrap();
+        assert_eq!(v.line_count(), 101); // trailing empty line
+        assert_eq!(v.window()[0], "line 0");
+        assert_eq!(v.window().len(), 10);
+        v.scroll(5);
+        assert_eq!(v.top, 5);
+        assert_eq!(v.window()[0], "line 5");
+        // Clamped at both ends.
+        v.scroll(-100);
+        assert_eq!(v.top, 0);
+        v.scroll(10_000);
+        assert_eq!(v.top, v.max_top());
+        assert_eq!(v.top, 91);
+        assert!(v.at_end());
+        v.goto(1000);
+        assert_eq!(v.top, 91);
+        v.goto(3);
+        assert_eq!(v.window()[0], "line 3");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

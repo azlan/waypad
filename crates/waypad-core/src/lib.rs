@@ -18,7 +18,7 @@ pub mod session;
 
 pub use buffer::{Pos, TextBuffer};
 pub use document::{CaseMode, Document, Encoding, LineEnding, Movement};
-pub use largefile::{LargeFile, LineIndex, MappedFile};
+pub use largefile::{LargeFile, LineIndex, LineView, MappedFile};
 pub use multicursor::Cursor;
 pub use persist::{Paths, Store};
 pub use probe::{probe_file, FileProbe};
