@@ -816,7 +816,9 @@ impl App {
         let n = self.untitled_counter;
         self.file_counter += 1;
         let id = fresh_id();
-        let title = format!("Untitled-{n}");
+        // Sublime names new buffers just "untitled" (no counter).
+        let _ = n;
+        let title = "untitled".to_string();
         let doc = Document::new_untitled(id, title);
         let rev = doc.revision;
         let doc_id = self.docs.add(doc);
