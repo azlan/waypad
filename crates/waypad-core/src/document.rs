@@ -447,6 +447,37 @@ impl Document {
         self.buffer.write_to(w)
     }
 
+    /// Re-read the file from disk, keeping the caret (clamped) and
+    /// clearing undo/redo/selection. For read-only tabs this refreshes
+    /// the content but keeps the read-only flag.
+    pub fn reload(&mut self) -> io::Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "buffer has no file name",
+            ));
+        };
+        let bytes = std::fs::read(&path)?;
+        let (encoding, bom) = Encoding::detect(&bytes);
+        let text = encoding.decode(&bytes);
+        let le = LineEnding::detect(&text);
+        let caret = self.caret;
+        self.buffer = TextBuffer::from_text(&le.normalize(&text));
+        self.encoding = encoding;
+        self.bom = bom;
+        self.line_ending = le;
+        self.caret = self.buffer.clamp(caret);
+        self.anchor = None;
+        self.extra_cursors.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.mergeable = false;
+        self.dirty = false;
+        self.revision += 1;
+        self.last_edit = None;
+        Ok(())
+    }
+
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
         self.path = Some(path.to_path_buf());
         self.save()
@@ -1304,6 +1335,30 @@ mod tests {
         // Undo invalidates it (callers rebuild).
         d.undo();
         assert_eq!(d.last_edit, None);
+    }
+
+    #[test]
+    fn reload_rereads_disk() {
+        let dir = std::env::temp_dir().join(format!("waypad-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let mut d = Document::open("r", &path).unwrap();
+        d.set_caret(Pos::new(1, 2), false);
+        d.insert("CHANGED ");
+        assert!(d.dirty);
+        d.set_caret(Pos::new(1, 2), false);
+        // External change on disk.
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        d.reload().unwrap();
+        assert_eq!(d.text(), "alpha\nbeta\ngamma\n");
+        assert!(!d.dirty);
+        assert!(!d.can_undo());
+        assert_eq!(d.caret, Pos::new(1, 2)); // kept, clamped
+                                             // A tab without a path cannot reload.
+        let mut u = doc("x");
+        assert!(u.reload().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

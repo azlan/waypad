@@ -158,6 +158,12 @@ pub enum Dialog {
         count: usize,
         keep: Option<(usize, usize)>,
     },
+    /// Reload from disk would discard unsaved changes.
+    ConfirmReload {
+        pane: usize,
+        tab: usize,
+        title: String,
+    },
 }
 
 /// Floating right-click menu over the editor.
@@ -211,6 +217,7 @@ enum DialogAction {
     SaveClose(usize, usize),
     DiscardClose(usize, usize),
     DiscardBulk(Option<(usize, usize)>),
+    Reload(usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +261,7 @@ pub enum Action {
     ActivateTab(usize, usize),
     ReorderTab(usize, usize, usize),
     OpenRecent(usize),
+    Reload,
     CloseOthers(usize, usize),
     CloseAllTabs,
     MoveTabFrom(usize, usize),
@@ -870,6 +878,32 @@ impl App {
         self.active_pane = target;
         self.remove_pane(src);
         self.session_dirty = true;
+    }
+
+    /// Re-read a tab from disk and drop its now-obsolete backup.
+    fn reload_tab(&mut self, pi: usize, ti: usize) {
+        let mut backup = None;
+        let mut err = None;
+        if let Some(tab) = self.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
+            match tab.doc.reload() {
+                Ok(()) => {
+                    backup = tab.backup.take();
+                    tab.bookmarks.clear();
+                }
+                Err(e) => err = Some(e),
+            }
+        }
+        if let Some(b) = backup {
+            let _ = self.store.remove_backup(&b);
+        }
+        if let Some(e) = err {
+            self.dialog = Some(Dialog::Message {
+                title: "Cannot reload file".into(),
+                text: e.to_string(),
+            });
+        }
+        self.session_dirty = true;
+        self.dirty = true;
     }
 
     fn move_tab_to_other(&mut self) {
@@ -1635,6 +1669,25 @@ impl App {
                     }
                 }
             }
+            Action::Reload => {
+                let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
+                let dirty = self
+                    .panes
+                    .get(pi)
+                    .and_then(|p| p.tabs.get(ti))
+                    .map(|t| t.doc.dirty)
+                    .unwrap_or(false);
+                if dirty {
+                    let title = self.panes[pi].tabs[ti].doc.title();
+                    self.dialog = Some(Dialog::ConfirmReload {
+                        pane: pi,
+                        tab: ti,
+                        title,
+                    });
+                } else {
+                    self.reload_tab(pi, ti);
+                }
+            }
             Action::CloseOthers(p, t) => {
                 self.active_pane = p.min(self.panes.len().saturating_sub(1));
                 self.request_bulk_close(Some((p, t)));
@@ -2347,6 +2400,11 @@ impl App {
                 self.close_targets(keep);
                 None
             }
+            DialogAction::Reload(p, t) => {
+                self.ui.focus = None;
+                self.reload_tab(p, t);
+                None
+            }
         };
         for a in actions {
             self.exec_action(a);
@@ -2383,6 +2441,7 @@ impl App {
                         MenuItem::sep(),
                         MenuItem::action("Save", "Ctrl+S"),
                         MenuItem::action("Save As...", "Ctrl+Shift+S"),
+                        MenuItem::action("Reload from Disk", ""),
                         MenuItem::sep(),
                         MenuItem::action("Close Tab", "Ctrl+W"),
                     ];
@@ -3937,6 +3996,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("File", "Open...") => Action::Open,
         ("File", "Save") => Action::Save,
         ("File", "Save As...") => Action::SaveAs,
+        ("File", "Reload from Disk") => Action::Reload,
         ("File", "Close Tab") => Action::CloseActiveTab,
         ("File", "Exit") => Action::Quit,
         ("Edit", "Undo") => Action::Undo,
@@ -3997,6 +4057,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
         Dialog::Message { title, .. } => (170.0, title.clone()),
         Dialog::ConfirmClose { title, .. } => (160.0, format!("Save changes to \"{title}\"?")),
         Dialog::ConfirmDiscard { .. } => (160.0, "Discard unsaved changes?".into()),
+        Dialog::ConfirmReload { title, .. } => (160.0, format!("Reload \"{title}\"?")),
     };
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     ui.panel_shadow(r, 8.0);
@@ -4123,6 +4184,32 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
                 true,
             ) {
                 action = DialogAction::DiscardClose(*pane, *tab);
+            }
+            if ui.button(
+                "dlg_cancel",
+                Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
+                "Cancel",
+                true,
+            ) {
+                close = true;
+            }
+        }
+        Dialog::ConfirmReload { pane, tab, .. } => {
+            ui.text(
+                r.x + 20.0,
+                r.y + 18.0,
+                "Unsaved changes will be lost.",
+                FontKind::Sans,
+                13.0,
+                ui.st.palette.text_dim,
+            );
+            if ui.button(
+                "dlg_reload",
+                Rect::new(r.right() - 190.0, r.bottom() - 42.0, 80.0, 26.0),
+                "Reload",
+                true,
+            ) {
+                action = DialogAction::Reload(*pane, *tab);
             }
             if ui.button(
                 "dlg_cancel",
@@ -4552,6 +4639,26 @@ mod tests {
         assert_eq!(doc.anchor, Some(Pos::new(1, 4)));
         assert_eq!(doc.caret, Pos::new(1, 10));
         assert_eq!(doc.selected_text().unwrap(), "target");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_tab_refreshes_content() {
+        let dir = std::env::temp_dir().join(format!("waypad-rel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("r.txt");
+        std::fs::write(&file, "old").unwrap();
+        let store = temp_store("rel");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&file);
+        app.active_doc_mut().unwrap().insert("dirty ");
+        assert!(app.active_doc().unwrap().dirty);
+        std::fs::write(&file, "new content").unwrap();
+        let (pi, ti) = (app.active_pane, app.panes[app.active_pane].active);
+        app.reload_tab(pi, ti);
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.text(), "new content");
+        assert!(!doc.dirty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
