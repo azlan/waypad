@@ -210,8 +210,86 @@ pub enum Dialog {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileMode {
     Open,
+    /// Choose a directory (the picker's current dir is accepted).
+    OpenFolder,
     SaveAs,
     SaveCopy,
+}
+
+/// One row of the folder tree.
+#[derive(Clone, Debug)]
+pub struct SideRow {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+}
+
+/// Sublime-style folder sidebar: a lazily expanded directory tree.
+#[derive(Default)]
+pub struct Sidebar {
+    pub root: std::path::PathBuf,
+    pub expanded: HashSet<std::path::PathBuf>,
+    /// Flattened visible rows (directories first, then files).
+    pub rows: Vec<SideRow>,
+    pub scroll: f64,
+    pub width: f64,
+}
+
+impl Sidebar {
+    pub fn new(root: std::path::PathBuf) -> Self {
+        let mut expanded = HashSet::new();
+        expanded.insert(root.clone());
+        let mut s = Self {
+            root,
+            expanded,
+            rows: Vec::new(),
+            scroll: 0.0,
+            width: 220.0,
+        };
+        s.rebuild();
+        s
+    }
+
+    /// Walk the tree, listing the children of every expanded dir.
+    pub fn rebuild(&mut self) {
+        self.rows.clear();
+        let root = self.root.clone();
+        self.walk(&root, 0);
+    }
+
+    fn walk(&mut self, dir: &std::path::Path, depth: usize) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| {
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            (!is_dir, e.file_name().to_string_lossy().to_lowercase())
+        });
+        for e in entries {
+            let path = e.path();
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let name = e.file_name().to_string_lossy().into_owned();
+            self.rows.push(SideRow {
+                path: path.clone(),
+                name,
+                depth,
+                is_dir,
+            });
+            if is_dir && self.expanded.contains(&path) {
+                self.walk(&path, depth + 1);
+            }
+        }
+    }
+
+    /// Expand or collapse a directory row.
+    pub fn toggle(&mut self, path: &std::path::Path) {
+        if !self.expanded.remove(path) {
+            self.expanded.insert(path.to_path_buf());
+        }
+        self.rebuild();
+    }
 }
 
 /// Floating right-click menu over the editor.
@@ -280,6 +358,9 @@ enum DialogAction {
 pub enum Action {
     NewTabIn(usize),
     Open,
+    OpenFolder,
+    ToggleSidebar,
+    OpenPath(std::path::PathBuf),
     Save,
     SaveAs,
     CloseTabAt(usize, usize),
@@ -459,6 +540,7 @@ impl App {
         let mut active_pane = 0usize;
         let mut referenced: HashSet<String> = HashSet::new();
         let mut recent_files: Vec<String> = Vec::new();
+        let mut sidebar: Option<Sidebar> = None;
         let mut docs = DocumentStore::new();
         if let Some(s) = &session {
             settings = s.settings.clone();
@@ -469,6 +551,12 @@ impl App {
             active_pane = s.active_pane;
             layout = s.layout.clone();
             recent_files = s.recent_files.clone();
+            if let Some(f) = &s.folder {
+                let p = PathBuf::from(f);
+                if p.is_dir() {
+                    sidebar = Some(Sidebar::new(p));
+                }
+            }
             for ps in &s.panes {
                 let mut pane = Pane::default();
                 for ts in &ps.tabs {
@@ -534,6 +622,7 @@ impl App {
             panes,
             layout,
             active_pane,
+            sidebar,
             settings,
             untitled_counter,
             splitters: Vec::new(),
@@ -828,6 +917,19 @@ impl App {
             .unwrap_or_else(|| std::path::PathBuf::from("/"))
     }
 
+    fn open_folder_dialog(&mut self) {
+        let mut picker = waypad_core::filepicker::FilePicker::new(self.picker_start_dir());
+        picker.selected = None;
+        self.dialog = Some(Dialog::FilePicker {
+            picker,
+            mode: FileMode::OpenFolder,
+            target: None,
+            name: String::new(),
+            list_scroll: 0.0,
+            close_after: false,
+        });
+    }
+
     fn open_files_dialog(&mut self) {
         let picker = waypad_core::filepicker::FilePicker::new(self.picker_start_dir());
         self.dialog = Some(Dialog::FilePicker {
@@ -983,6 +1085,12 @@ impl App {
     ) {
         match mode {
             FileMode::Open => self.open_path(&path),
+            FileMode::OpenFolder => {
+                if path.is_dir() {
+                    self.sidebar = Some(Sidebar::new(path));
+                    self.session_dirty = true;
+                }
+            }
             FileMode::SaveAs => {
                 if let Some((p, t)) = target {
                     if self.save_tab_to(p, t, &path) && close_after {
@@ -1531,6 +1639,14 @@ impl App {
                         self.pending_ensure = true;
                         return;
                     }
+                    s if s == KEY_o => {
+                        self.open_folder_dialog();
+                        return;
+                    }
+                    s if s == KEY_b => {
+                        self.exec_action(Action::ToggleSidebar);
+                        return;
+                    }
                     s if s == KEY_u => {
                         self.exec_action(Action::UpperCase);
                         return;
@@ -1835,6 +1951,12 @@ impl App {
                 self.new_tab_in(p)
             }
             Action::Open => self.open_files_dialog(),
+            Action::OpenFolder => self.open_folder_dialog(),
+            Action::ToggleSidebar => {
+                self.sidebar = None;
+                self.session_dirty = true;
+            }
+            Action::OpenPath(p) => self.open_path(&p),
             Action::Save => {
                 let t = self.panes[self.active_pane].active;
                 self.save_tab(self.active_pane, t);
@@ -2498,6 +2620,10 @@ impl App {
             settings: self.settings.clone(),
             untitled_counter: self.untitled_counter,
             recent_files: self.recent_files.clone(),
+            folder: self
+                .sidebar
+                .as_ref()
+                .map(|s| s.root.to_string_lossy().into_owned()),
         }
     }
 
@@ -2618,12 +2744,109 @@ impl App {
             } else {
                 0.0
             };
-            let content = Rect::new(
+            let mut content = Rect::new(
                 0.0,
                 title_h + MENU_H + TOOLBAR_H,
                 w,
                 (h - title_h - MENU_H - TOOLBAR_H - STATUS_H - find_h - results_h).max(0.0),
             );
+
+            // ---- folder sidebar ----
+            // Drawn first (leftmost) and reserves its column from the
+            // pane layout. Clicks are handled here; a file row opens,
+            // a directory row expands/collapses.
+            let mut open_path: Option<std::path::PathBuf> = None;
+            if let Some(sb) = self.sidebar.as_mut() {
+                let sr = Rect::new(content.x, content.y, sb.width, content.h);
+                content = Rect::new(
+                    content.x + sb.width + 1.0,
+                    content.y,
+                    (content.w - sb.width - 1.0).max(0.0),
+                    content.h,
+                );
+                ui.fill(sr, ui.st.palette.panel);
+                ui.fill(
+                    Rect::new(sr.right() - 1.0, sr.y, 1.0, sr.h),
+                    ui.st.palette.border,
+                );
+                ui.text(
+                    sr.x + 10.0,
+                    ui.line_top(Rect::new(sr.x, sr.y, sr.w, 24.0), 12.0),
+                    &sb.root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| sb.root.display().to_string()),
+                    FontKind::SansBold,
+                    12.0,
+                    ui.st.palette.text_dim,
+                );
+                let list = Rect::new(sr.x, sr.y + 24.0, sr.w, (sr.h - 24.0).max(0.0));
+                let row_h = 20.0;
+                let rows = (list.h / row_h).floor().max(1.0) as usize;
+                let max_scroll = (sb.rows.len().saturating_sub(rows)) as f64 * row_h;
+                if ui.hovered(list) && ui.st.wheel != 0 {
+                    sb.scroll =
+                        (sb.scroll + ui.st.wheel as f64 * row_h * 3.0).clamp(0.0, max_scroll);
+                }
+                sb.scroll = sb.scroll.clamp(0.0, max_scroll);
+                ui.ctx.save();
+                ui.ctx.rectangle(list.x, list.y, list.w, list.h);
+                let _ = ui.ctx.clip();
+                let first = (sb.scroll / row_h) as usize;
+                for i in first..sb.rows.len().min(first + rows + 1) {
+                    let row = sb.rows[i].clone();
+                    let ry = list.y + i as f64 * row_h - sb.scroll;
+                    let rr = Rect::new(list.x + 4.0, ry, list.w - 8.0, row_h);
+                    if ui.hovered(rr) {
+                        ui.fill_rrect(rr, 3.0, ui.st.palette.button_hover);
+                    }
+                    let indent = 10.0 + row.depth as f64 * 14.0;
+                    if row.is_dir {
+                        let open = sb.expanded.contains(&row.path);
+                        let cx = indent + 3.0;
+                        let cy = rr.y + rr.h / 2.0;
+                        ui.ctx.set_source_rgb(
+                            ui.st.palette.text_dim.0,
+                            ui.st.palette.text_dim.1,
+                            ui.st.palette.text_dim.2,
+                        );
+                        if open {
+                            ui.ctx.move_to(cx - 3.0, cy - 2.0);
+                            ui.ctx.line_to(cx + 3.0, cy - 2.0);
+                            ui.ctx.line_to(cx, cy + 3.0);
+                        } else {
+                            ui.ctx.move_to(cx - 2.0, cy - 3.0);
+                            ui.ctx.line_to(cx + 3.0, cy);
+                            ui.ctx.line_to(cx - 2.0, cy + 3.0);
+                        }
+                        ui.ctx.close_path();
+                        let _ = ui.ctx.fill();
+                    }
+                    ui.text(
+                        indent + 12.0,
+                        ui.line_top(rr, 12.0),
+                        &row.name,
+                        FontKind::Sans,
+                        12.0,
+                        if row.is_dir {
+                            ui.st.palette.text
+                        } else {
+                            ui.st.palette.text_dim
+                        },
+                    );
+                    if ui.pressed(&format!("sb-row-{i}"), rr) {
+                        if row.is_dir {
+                            sb.toggle(&row.path);
+                        } else {
+                            open_path = Some(row.path);
+                        }
+                    }
+                }
+                let _ = ui.ctx.restore();
+            }
+            if let Some(p) = open_path {
+                self.open_path(&p);
+            }
 
             // ---- layout ----
             let mut rects = vec![Rect::default(); self.panes.len()];
@@ -2995,6 +3218,7 @@ impl App {
                     let mut items = vec![
                         MenuItem::action("New", "Ctrl+N"),
                         MenuItem::action("Open...", "Ctrl+O"),
+                        MenuItem::action("Open Folder...", "Ctrl+K Ctrl+O"),
                         MenuItem::sep(),
                         MenuItem::action("Save", "Ctrl+S"),
                         MenuItem::action("Save As...", "Ctrl+Shift+S"),
@@ -3083,6 +3307,7 @@ impl App {
                     MenuItem::action("Split Right", ""),
                     MenuItem::action("Split Down", ""),
                     MenuItem::action_enabled("Close Pane (merge)", "", multi_pane),
+                    MenuItem::action("Show Sidebar", "Ctrl+K Ctrl+B"),
                     MenuItem::action("Next Pane", "F6"),
                     MenuItem::action("Previous Pane", "Shift+F6"),
                     MenuItem::sep(),
@@ -4872,6 +5097,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("File", "Reload from Disk") => Action::Reload,
         ("File", "Save All") => Action::SaveAll,
         ("File", "Save a Copy...") => Action::SaveCopy,
+        ("View", "Show Sidebar") => Action::ToggleSidebar,
         ("View", "Next Pane") => Action::NextPane,
         ("View", "Previous Pane") => Action::PrevPane,
         ("File", "Close Tab") => Action::CloseActiveTab,
@@ -4971,6 +5197,7 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
     };
     let (title, ok_label) = match mode {
         FileMode::Open => ("Open File", "Open"),
+        FileMode::OpenFolder => ("Open Folder", "Open"),
         FileMode::SaveAs => ("Save As", "Save"),
         FileMode::SaveCopy => ("Save a Copy", "Save"),
     };
@@ -5226,6 +5453,15 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         return DialogAction::Close;
     }
     if accept {
+        if *mode == FileMode::OpenFolder {
+            // The folder being browsed is the choice.
+            return DialogAction::FileChosen {
+                path: picker.dir.clone(),
+                mode: *mode,
+                target: *target,
+                close_after: *close_after,
+            };
+        }
         let chosen = if !name.trim().is_empty() {
             picker.resolve(name)
         } else {
@@ -7323,6 +7559,121 @@ mod tests {
             let mut f = std::fs::File::create(path).unwrap();
             surf.write_to_png(&mut f).unwrap();
         }
+    }
+
+    #[test]
+    fn sidebar_lists_expands_and_sorts() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-sidebar-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("b_dir")).unwrap();
+        std::fs::write(dir.join("b_dir").join("nested.txt"), "n").unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("c.md"), "# c").unwrap();
+        let mut sb = Sidebar::new(dir.clone());
+        let names = |sb: &Sidebar| {
+            sb.rows
+                .iter()
+                .map(|r| (r.name.clone(), r.depth))
+                .collect::<Vec<_>>()
+        };
+        // Root expanded: directories first, then files, no nesting yet.
+        assert_eq!(
+            names(&sb),
+            vec![
+                ("b_dir".to_string(), 0),
+                ("a.txt".to_string(), 0),
+                ("c.md".to_string(), 0)
+            ]
+        );
+        // Expanding lists children one level deeper; collapsing hides them.
+        sb.toggle(&dir.join("b_dir"));
+        assert_eq!(
+            names(&sb),
+            vec![
+                ("b_dir".to_string(), 0),
+                ("nested.txt".to_string(), 1),
+                ("a.txt".to_string(), 0),
+                ("c.md".to_string(), 0)
+            ]
+        );
+        sb.toggle(&dir.join("b_dir"));
+        assert_eq!(sb.rows.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_folder_sets_sidebar_and_roundtrips_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-folder-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let store = temp_store("folder");
+        let mut app = App::new(store.clone(), false, true, &[]);
+        assert!(app.sidebar.is_none());
+        // Folder picker completion installs the sidebar.
+        app.complete_file_choice(dir.clone(), FileMode::OpenFolder, None, false);
+        assert_eq!(
+            app.sidebar.as_ref().unwrap().root,
+            dir,
+            "sidebar rooted at the chosen folder"
+        );
+        // The folder is part of the session snapshot.
+        let snap = app.session_snapshot();
+        assert_eq!(snap.folder.as_deref(), Some(dir.to_str().unwrap()));
+        app.shutdown();
+        drop(app);
+        let app2 = App::new(store, true, true, &[]);
+        assert_eq!(app2.sidebar.as_ref().unwrap().root, dir, "restored");
+        // Toggling closes it (and the next snapshot forgets it).
+        let mut app2 = app2;
+        app2.exec_action(Action::ToggleSidebar);
+        assert!(app2.sidebar.is_none());
+        assert_eq!(app2.session_snapshot().folder, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_draws_offscreen() {
+        let store = temp_store("sbshot");
+        let mut app = App::new(store, false, true, &[]);
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../waypad-core/src");
+        app.sidebar = Some(Sidebar::new(root));
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        // A click on a directory row toggles expansion (row 0 is the
+        // first entry; its rect is at the top of the list).
+        let before = app.sidebar.as_ref().unwrap().rows.len();
+        let first_dir = app
+            .sidebar
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|r| r.is_dir);
+        if let Some(i) = first_dir {
+            let y = 24.0 + app.panes[0].rect.y + i as f64 * 20.0 + 10.0;
+            app.ui.on_press(60.0, y);
+            {
+                let ctx = cairo::Context::new(&surf).unwrap();
+                app.draw_frame(&ctx, 900.0, 600.0);
+            }
+            assert_ne!(
+                app.sidebar.as_ref().unwrap().rows.len(),
+                before,
+                "clicking a dir row expands it"
+            );
+        }
+        let mut f = std::fs::File::create("/tmp/waypad-sidebar.png").unwrap();
+        surf.write_to_png(&mut f).unwrap();
     }
 
     #[test]

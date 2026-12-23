@@ -18,6 +18,8 @@ pub struct Session {
     pub untitled_counter: usize,
     /// Most recently opened/saved paths, newest first.
     pub recent_files: Vec<String>,
+    /// Root of the open folder sidebar (Sublime-style folder tree).
+    pub folder: Option<String>,
 }
 
 impl Default for Session {
@@ -31,6 +33,7 @@ impl Default for Session {
             settings: EditorSettings::default(),
             untitled_counter: 0,
             recent_files: Vec::new(),
+            folder: None,
         }
     }
 }

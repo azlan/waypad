@@ -187,6 +187,8 @@ pub struct App {
     pub panes: Vec<Pane>,
     pub layout: waypad_core::LayoutNode,
     pub active_pane: usize,
+    /// Folder tree sidebar (Sublime-style "open folder").
+    pub sidebar: Option<app::Sidebar>,
     pub settings: waypad_core::EditorSettings,
     pub untitled_counter: usize,
     pub splitters: Vec<SplitterHit>,
