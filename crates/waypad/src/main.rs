@@ -1891,6 +1891,14 @@ fn main() {
         if app.dirty {
             app.redraw(&qh);
         }
+        if app.dirty {
+            // The frame just drawn scheduled more work (e.g. a dialog
+            // action applied after drawing): draw it now instead of
+            // sleeping until the next timer or input event. Bounded:
+            // a redraw with both buffers busy clears dirty and sets
+            // pending_redraw, so this cannot spin.
+            continue;
+        }
         let timeout = app.next_timeout_ms();
         if let Err(e) = dispatch_timed(&mut event_queue, &mut app, timeout) {
             eprintln!("waypad: Wayland error: {e}");
