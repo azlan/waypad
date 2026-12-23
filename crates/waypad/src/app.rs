@@ -2756,6 +2756,7 @@ impl App {
             // pane layout. Clicks are handled here; a file row opens,
             // a directory row expands/collapses.
             let mut open_path: Option<std::path::PathBuf> = None;
+            let mut toggle_dir: Option<std::path::PathBuf> = None;
             if let Some(sb) = self.sidebar.as_mut() {
                 let sr = Rect::new(content.x, content.y, sb.width, content.h);
                 content = Rect::new(
@@ -2835,14 +2836,21 @@ impl App {
                         },
                     );
                     if ui.pressed(&format!("sb-row-{i}"), rr) {
+                        // Applied after the loop: toggling mutates
+                        // `rows` while it is still being indexed.
                         if row.is_dir {
-                            sb.toggle(&row.path);
+                            toggle_dir = Some(row.path);
                         } else {
                             open_path = Some(row.path);
                         }
                     }
                 }
                 let _ = ui.ctx.restore();
+            }
+            if let Some(d) = toggle_dir {
+                if let Some(sb) = self.sidebar.as_mut() {
+                    sb.toggle(&d);
+                }
             }
             if let Some(p) = open_path {
                 self.open_path(&p);
@@ -7675,6 +7683,42 @@ mod tests {
         }
         let mut f = std::fs::File::create("/tmp/waypad-sidebar.png").unwrap();
         surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
+    fn sidebar_collapse_click_does_not_panic() {
+        // Regression: toggling a dir row used to mutate the row list
+        // while the draw loop was still indexing it (index out of
+        // bounds on the next iteration).
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-sbcollapse-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("many")).unwrap();
+        for i in 0..30 {
+            std::fs::write(dir.join("many").join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let store = temp_store("sbcollapse");
+        let mut app = App::new(store, false, true, &[]);
+        let mut sb = Sidebar::new(dir.clone());
+        sb.toggle(&dir.join("many")); // expanded: 32 rows
+        assert!(sb.rows.len() > 30);
+        app.sidebar = Some(sb);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        // Click the "many" dir row (row 0 of the list): collapses it.
+        let y = app.panes[0].rect.y + 24.0 + 10.0;
+        app.ui.on_press(60.0, y);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        assert_eq!(app.sidebar.as_ref().unwrap().rows.len(), 1, "collapsed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
