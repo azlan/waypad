@@ -1,4 +1,4 @@
-//! waypad -- direct Wayland + Cairo text editor.
+//! Waypad -- a fast and small text editor for Wayland.
 //!
 //! Frontend split: this file owns the Wayland connection and window
 //! plumbing, `app.rs` the editor model and drawing, `editor.rs` the

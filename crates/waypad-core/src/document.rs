@@ -4,7 +4,7 @@
 //! primitive edits it performed (a selection replacement is a delete
 //! followed by an insert in the same step). Consecutive typing or
 //! deleting merges into the previous step until the caret moves or
-//! another action breaks the group, matching  undo.
+//! another action breaks the group, so one run of typing is one undo step.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -799,7 +799,7 @@ impl Document {
         self.goal_col = None;
         self.redo.clear();
         // Try to merge into the last step: contiguous typing or
-        // backspacing keeps one undo unit, like familiar editors.
+        // backspacing keeps one undo unit.
         if self.mergeable && edits.len() == 1 {
             if let Some(step) = self.undo.last_mut() {
                 if let Some(last) = step.edits.last_mut() {
@@ -942,7 +942,7 @@ impl Document {
         self.finish_edit(caret_before, None, edits);
     }
 
-    // ---- line operations (familiar-editor style) ----
+    // ---- line operations ----
 
     /// Duplicate the caret line below itself; the caret follows the copy.
     pub fn duplicate_line(&mut self) {
@@ -1115,7 +1115,7 @@ impl Document {
     }
 
     /// Text for Ctrl+C: the selection, or the caret line (with its
-    /// newline) when nothing is selected - familiar-editor behaviour.
+    /// newline) when nothing is selected.
     pub fn text_for_clipboard(&self) -> String {
         if let Some(sel) = self.selected_text() {
             return sel;

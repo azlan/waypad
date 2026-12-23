@@ -63,7 +63,7 @@ pub struct Tab {
     /// Geometry of the last draw (key scrolling for preview tabs).
     pub line_h: f64,
     pub view_h: f64,
-    /// Bookmarked lines (Familiar-editor F2 navigation).
+    /// Bookmarked lines (F2 navigation).
     pub bookmarks: std::collections::BTreeSet<usize>,
 }
 
@@ -1692,7 +1692,7 @@ impl App {
     fn open_find(&mut self, replace: bool) {
         self.find.open = true;
         self.find.replace = replace;
-        // Prefill with the selection, like familiar editors.
+        // Prefill with the selection.
         if let Some(sel) = self.active_doc().and_then(|d| d.selected_text()) {
             self.find.query = sel;
         }
@@ -3979,7 +3979,7 @@ enum ToolIcon {
 }
 
 impl App {
-    ///  icon toolbar under the menu bar. Returns the
+    /// Icon toolbar under the menu bar. Returns the
     /// hovered button (label, rect) for a tooltip drawn later.
     fn draw_toolbar(
         &self,
@@ -4973,7 +4973,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
             ui.text(
                 r.x + 20.0,
                 r.y + 48.0,
-                "A fast, small editor for Wayland.",
+                "A fast and small text editor for Wayland.",
                 FontKind::Sans,
                 13.0,
                 ui.st.palette.text,
@@ -4981,7 +4981,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
             ui.text(
                 r.x + 20.0,
                 r.y + 68.0,
-                "Cairo + raw Wayland, persistent buffers,",
+                "Raw Wayland, persistent buffers,",
                 FontKind::Sans,
                 13.0,
                 ui.st.palette.text_dim,
@@ -5530,7 +5530,7 @@ mod tests {
         let mut app = App::new(store, false, true, &[]);
         {
             let doc = app.active_doc_mut().unwrap();
-            let mut src = String::from("// waypad - a fast, small text editor for Wayland\n");
+            let mut src = String::from("// Waypad - a fast and small text editor for Wayland\n");
             src.push_str(
                 "// This is a deliberately long comment line that must wrap across several visual rows when word wrap is enabled, demonstrating the wrapped view mode without a horizontal scrollbar.\n",
             );

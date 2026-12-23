@@ -1,11 +1,11 @@
-//! Minimal immediate-mode widget toolkit drawn with Cairo.
+//! Minimal immediate-mode widget toolkit.
 //!
 //! Vendored from the hhd project (`crates/hhd-wayland/src/ui.rs`,
 //! MIT), reused as-is for waypad; local additions are marked
 //! "waypad:" in comments (modal press gating, `focus_field`,
 //! `text_height`).
 //!
-//! Widgets drawn directly with Cairo (raw Wayland + Cairo):
+//! Widgets drawn directly on the surface (raw Wayland):
 //! buttons, text fields,
 //! combos, checkboxes/radios, menu bar with submenus, tabs,
 //! dialogs, splitters and scroll regions. Input routing model:
@@ -183,7 +183,7 @@ pub struct UiState {
     /// when set instead of the toy family name.
     pub font_face: Option<cairo::FontFace>,
     /// Cached scaled fonts per (kind, size bits). Recreating the scaled
-    /// font on every text call invalidates Cairo's gstate cache and
+    /// font on every text call invalidates the graphics state cache and
     /// forces glyph re-shaping; reusing one object keeps the glyph
     /// cache warm.
     font_cache: std::cell::RefCell<HashMap<(u8, u64), cairo::ScaledFont>>,
@@ -432,7 +432,7 @@ impl<'a> Ui<'a> {
                 self.ctx.set_font_size(sz);
                 if let Some(face) = &self.st.font_face {
                     // Single face from the file; no synthetic bold
-                    // in Cairo's FT backend.
+                    // in the FreeType font backend.
                     self.ctx.set_font_face(face);
                 } else {
                     let fam: &str = if self.st.font_family.is_empty() {

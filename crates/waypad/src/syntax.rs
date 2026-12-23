@@ -1,5 +1,5 @@
 //! Lightweight syntax highlighting: a line-oriented, stateful lexer
-//! for the languages a text editor commonly opens.
+//! for the languages a plain-text editor commonly opens.
 //!
 //! The lexer is deliberately small (no parsing, no grammar): per line
 //! it emits non-overlapping `(char_start, char_end, kind)` spans and

@@ -31,7 +31,7 @@ cat > "$APP_DIR/waypad.desktop" <<EOF
 Type=Application
 Name=Waypad
 GenericName=Text Editor
-Comment= text editor for Wayland
+Comment=Fast and small text editor for Wayland
 Exec=$BIN_DIR/waypad %F
 Icon=waypad
 Terminal=false

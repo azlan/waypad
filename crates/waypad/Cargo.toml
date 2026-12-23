@@ -3,7 +3,7 @@ name = "waypad"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "waypad text editor frontend (direct Wayland + Cairo)"
+description = "Waypad text editor frontend (direct Wayland)"
 
 [dependencies]
 waypad-core.workspace = true

@@ -1,9 +1,8 @@
 # Waypad
 
-A fast, small text editor for Wayland. Hand-made interface (Cairo
-drawing, no GUI toolkit), fast on large files, and it never loses your
-work: every open buffer - including unsaved changes - survives a
-restart.
+A fast and small text editor for Wayland. Hand-made interface (no GUI
+toolkit), quick on large files, and it never loses your work: every
+open buffer - including unsaved changes - survives a restart.
 
 ## Highlights
 
@@ -56,7 +55,7 @@ cargo build --release -p waypad
 ```
 
 Requires a Wayland compositor and the system libraries `wayland-client`,
-`cairo` and `xkbcommon`.
+`xkbcommon` and a standard 2D graphics stack.
 
 State lives in `~/.config/waypad/` (session) and
 `~/.local/share/waypad/` (buffer backups).

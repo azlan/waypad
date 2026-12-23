@@ -1,4 +1,4 @@
-//! Text editor view: Cairo rendering of the buffer (gutter, text,
+//! Text editor view: rendering of the buffer (gutter, text,
 //! selection, caret), geometric hit testing, scrolling and the
 //! editing keys. All text semantics live in `waypad_core::Document`;
 //! this module only maps pixels <-> positions and keys -> operations.

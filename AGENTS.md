@@ -5,9 +5,9 @@ changing code. Keep it in sync when architecture decisions change.
 
 ## What this is
 
-**Waypad** is a fast, small text editor for Wayland, written in
-Rust with a hand-made GUI: raw Wayland protocol + Cairo (SHM
-painting), no toolkit (no GTK/Qt/egui). The GUI widget toolkit is
+**Waypad** is a fast and small text editor for Wayland, written in
+Rust with a hand-made GUI: raw Wayland protocol (SHM painting), no
+toolkit (no GTK/Qt/egui). The GUI widget toolkit is
 reused from the sibling project **hhd** (`../hhd`,
 `crates/hhd-wayland/src/ui.rs`, MIT) and vendored as
 `crates/waypad/src/ui.rs` with attribution.
@@ -15,8 +15,7 @@ reused from the sibling project **hhd** (`../hhd`,
 Top-priority feature: **persistent buffers**. Every open buffer
 (file-backed or untitled, clean or modified) survives a program
 restart, including unsaved changes, carets, scroll positions, the
-tab order and the pane layout. This mirrors  Sublime Text
-behaviour.
+tab order and the pane layout. This mirrors editors like Sublime Text.
 
 ## Workspace layout (strict backend/frontend split)
 
@@ -30,7 +29,7 @@ crates/waypad-core/   BACKEND, platform-agnostic, zero GUI deps
                       per-pane tabs, caret/scroll, settings
   persist.rs          XDG paths, atomic session.json save, per-buffer
                       backup files, crash-orphan recovery
-crates/waypad/        FRONTEND (Linux/Wayland): raw Wayland + Cairo
+crates/waypad/        FRONTEND (Linux/Wayland): raw Wayland
   ui.rs               VENDORED from hhd: immediate-mode widget toolkit
                       (buttons, fields, combos, menus, dialogs,
                       splitters, scroll regions)
@@ -127,7 +126,7 @@ GNOME/Mutter. Layout per frame:
 
 ```
 menu bar (File Edit View Tabs Encoding Help)
-toolbar (Cairo-drawn icons, hover tooltips)
+toolbar (drawn icons, hover tooltips)
 pane area ── layout tree of panes separated by draggable splitters
   each pane: tab strip (tabs + × + "+" ) over the editor view
 find/replace bar (when open)
