@@ -1875,7 +1875,7 @@ mod tests {
         for (r, painted) in painted_rows.iter().enumerate() {
             assert!(painted, "visual row {r} has no text at the left margin");
         }
-        let mut f = std::fs::File::create("/tmp/waypad-wrap.png").unwrap();
+        let mut f = std::fs::File::create("/tmp/waypad-wrap-test.png").unwrap();
         surf.write_to_png(&mut f).unwrap();
     }
 

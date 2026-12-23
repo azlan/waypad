@@ -3435,12 +3435,7 @@ fn draw_pane(
     let editor_rect = pane.editor_rect;
     // ---- tab strip ----
     ui.fill(strip, ui.st.palette.window);
-    ui.hline(
-        strip.x,
-        strip.right(),
-        strip.bottom() - 0.5,
-        ui.st.palette.border,
-    );
+    let mut active_range: Option<(f64, f64)> = None;
     let widths: Vec<f64> = pane.tabs.iter().map(|t| tab_width(ui, t)).collect();
     let avail = (strip.w - 32.0).max(10.0);
     let total: f64 = widths.iter().map(|w| w + 2.0).sum::<f64>();
@@ -3484,6 +3479,7 @@ fn draw_pane(
             ui.fill_rrect(tr, 4.0, bg);
             if is_active_tab {
                 ui.fill(Rect::new(tr.x, tr.y, tr.w, 2.0), ui.st.palette.accent);
+                active_range = Some((tr.x, tr.right()));
             }
             let dirty = pane.tabs[i].doc.dirty;
             let mut tx = tr.x + 8.0;
@@ -3550,6 +3546,27 @@ fn draw_pane(
             }
         }
         x += tw + 2.0;
+    }
+    // The strip's bottom rule is one continuous line under the tabs,
+    // broken only where the active tab merges with the editor below.
+    // Drawing it after the tabs keeps it from showing as short dashes
+    // in the gaps between them.
+    let (al, ar) = active_range.unwrap_or((strip.x, strip.x));
+    if al > strip.x {
+        ui.hline(
+            strip.x,
+            al.min(strip.right()),
+            strip.bottom() - 0.5,
+            ui.st.palette.border,
+        );
+    }
+    if ar < strip.right() {
+        ui.hline(
+            ar.max(strip.x),
+            strip.right(),
+            strip.bottom() - 0.5,
+            ui.st.palette.border,
+        );
     }
     // Dragging a tab past its neighbours reorders it live.
     if fcx.left_down {
