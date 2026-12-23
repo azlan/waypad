@@ -55,20 +55,54 @@ fn advance(start: Pos, text: &str) -> Pos {
     }
 }
 
-/// Lines per count block.
+/// Lines per count block: blocks hold 1..=2x this many values.
 const COUNT_BLOCK_LINES: usize = 1024;
 
-/// Per-line char counts (`+1` each) in blocks of up to
-/// `2 * COUNT_BLOCK_LINES` values, with a Fenwick tree over block
-/// sums. Storage is 4 bytes per line (the implicit treap this
-/// replaced used 24), which matters for multi-million-line files
-/// opened through a mapped source; edits touch one block plus
-/// O(blocks) only when a block splits or merges.
+/// Fenwick tree over `values` (1-based array, index 0 unused).
+fn fenwick_build(values: impl Iterator<Item = u64>) -> Vec<u64> {
+    let mut bit = vec![0u64];
+    bit.extend(values);
+    for i in 1..bit.len() {
+        let j = i + (i & i.wrapping_neg());
+        if j < bit.len() {
+            let v = bit[i];
+            bit[j] += v;
+        }
+    }
+    bit
+}
+
+/// Largest index `idx` with `prefix(idx) <= target`.
+fn fenwick_find(bit: &[u64], target: u64) -> usize {
+    let mut idx = 0usize;
+    let mut acc = 0u64;
+    let mut mask = 1usize;
+    while mask <= bit.len().saturating_sub(1) {
+        mask <<= 1;
+    }
+    while mask > 0 {
+        let next = idx + mask;
+        if next < bit.len() && acc + bit[next] <= target {
+            acc += bit[next];
+            idx = next;
+        }
+        mask >>= 1;
+    }
+    idx
+}
+
+/// Per-line char counts (`+1` each) in variable-size blocks (split
+/// at 2x `COUNT_BLOCK_LINES`) with Fenwick trees over block char
+/// sums and block line counts. Storage is 4 bytes per line, which
+/// matters for multi-million-line files; edits touch one block plus
+/// O(log blocks) updates (a split or a spanning removal rebuilds).
 #[derive(Clone, Debug)]
 struct LineCounts {
     blocks: Vec<Vec<u32>>,
-    /// Fenwick tree over block sums (1-based; `bit[0]` unused).
+    /// Fenwick over block char sums.
     bit: Vec<u64>,
+    /// Fenwick over block lengths (line offset of each block).
+    sbit: Vec<u64>,
     len: usize,
     total: u64,
 }
@@ -78,6 +112,7 @@ impl LineCounts {
         Self {
             blocks: Vec::new(),
             bit: vec![0],
+            sbit: vec![0],
             len: 0,
             total: 0,
         }
@@ -85,56 +120,56 @@ impl LineCounts {
 
     fn from_values(values: impl Iterator<Item = u32>) -> Self {
         let mut s = Self::new();
-        let mut block: Vec<u32> = Vec::with_capacity(COUNT_BLOCK_LINES);
         for v in values {
-            block.push(v);
             s.len += 1;
             s.total += v as u64;
-            if block.len() == COUNT_BLOCK_LINES {
-                s.blocks.push(std::mem::take(&mut block));
-                block = Vec::with_capacity(COUNT_BLOCK_LINES);
+            match s.blocks.last_mut() {
+                Some(b) if b.len() < COUNT_BLOCK_LINES => b.push(v),
+                _ => s.blocks.push(vec![v]),
             }
         }
-        if !block.is_empty() {
-            s.blocks.push(block);
-        }
-        s.rebuild_bit();
+        s.rebuild();
         s
     }
 
-    fn rebuild_bit(&mut self) {
-        self.bit.clear();
-        self.bit.push(0);
-        for b in &self.blocks {
-            self.bit.push(b.iter().map(|v| *v as u64).sum());
-        }
-        for i in 1..self.bit.len() {
-            let j = i + (i & i.wrapping_neg());
-            if j < self.bit.len() {
-                let v = self.bit[i];
-                self.bit[j] += v;
-            }
-        }
+    fn rebuild(&mut self) {
+        self.bit = fenwick_build(
+            self.blocks
+                .iter()
+                .map(|b| b.iter().map(|v| *v as u64).sum()),
+        );
+        self.sbit = fenwick_build(self.blocks.iter().map(|b| b.len() as u64));
     }
 
-    /// Fenwick point update: block `b`'s sum changed by `delta`.
-    fn bit_add(&mut self, b: usize, delta: i64) {
+    fn tree_add(bit: &mut [u64], b: usize, delta: i64) {
         let mut i = b + 1;
-        while i < self.bit.len() {
-            self.bit[i] = (self.bit[i] as i64 + delta) as u64;
+        while i < bit.len() {
+            bit[i] = (bit[i] as i64 + delta) as u64;
             i += i & i.wrapping_neg();
         }
     }
 
-    /// Sum of block sums for blocks `[0, b)`.
-    fn bit_prefix(&self, b: usize) -> u64 {
+    fn tree_prefix(bit: &[u64], b: usize) -> u64 {
         let mut i = b;
         let mut acc = 0u64;
         while i > 0 {
-            acc += self.bit[i];
+            acc += bit[i];
             i -= i & i.wrapping_neg();
         }
         acc
+    }
+
+    /// First line of block `b`.
+    fn block_line(&self, b: usize) -> usize {
+        Self::tree_prefix(&self.sbit, b) as usize
+    }
+
+    /// Block holding line `i` (the last one when `i == len`).
+    fn block_of_line(&self, i: usize) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        fenwick_find(&self.sbit, i as u64).min(self.blocks.len() - 1)
     }
 
     fn len(&self) -> usize {
@@ -149,19 +184,22 @@ impl LineCounts {
         if i >= self.len {
             return 0;
         }
-        self.blocks[i / COUNT_BLOCK_LINES][i % COUNT_BLOCK_LINES]
+        let b = self.block_of_line(i);
+        let off = i - self.block_line(b);
+        self.blocks[b][off]
     }
 
     fn set(&mut self, i: usize, value: u32) {
         if i >= self.len {
             return;
         }
-        let b = i / COUNT_BLOCK_LINES;
-        let slot = &mut self.blocks[b][i % COUNT_BLOCK_LINES];
+        let b = self.block_of_line(i);
+        let off = i - self.block_line(b);
+        let slot = &mut self.blocks[b][off];
         let delta = value as i64 - *slot as i64;
         *slot = value;
         self.total = (self.total as i64 + delta) as u64;
-        self.bit_add(b, delta);
+        Self::tree_add(&mut self.bit, b, delta);
     }
 
     fn insert_at(&mut self, i: usize, values: impl Iterator<Item = u32>) {
@@ -171,31 +209,26 @@ impl LineCounts {
         }
         let i = i.min(self.len);
         let added: u64 = values.iter().map(|v| *v as u64).sum();
-        let was_empty = self.blocks.is_empty();
-        if was_empty {
+        let empty = self.blocks.is_empty();
+        if empty {
             self.blocks.push(Vec::new());
         }
-        let b = (i / COUNT_BLOCK_LINES).min(self.blocks.len() - 1);
-        let off = if b == self.blocks.len() - 1 {
-            // Appending at/past the last block: offset within it.
-            i - b * COUNT_BLOCK_LINES
-        } else {
-            i % COUNT_BLOCK_LINES
-        };
-        let off = off.min(self.blocks[b].len());
+        let b = self.block_of_line(i);
+        let off = i - self.block_line(b);
         for (j, v) in values.iter().enumerate() {
             self.blocks[b].insert(off + j, *v);
         }
         self.len += values.len();
         self.total += added;
-        if was_empty || self.blocks[b].len() > 2 * COUNT_BLOCK_LINES {
-            if self.blocks[b].len() > 2 * COUNT_BLOCK_LINES {
-                let tail = self.blocks[b].split_off(COUNT_BLOCK_LINES);
-                self.blocks.insert(b + 1, tail);
-            }
-            self.rebuild_bit();
+        if self.blocks[b].len() > 2 * COUNT_BLOCK_LINES {
+            let tail = self.blocks[b].split_off(COUNT_BLOCK_LINES);
+            self.blocks.insert(b + 1, tail);
+            self.rebuild();
+        } else if !empty {
+            Self::tree_add(&mut self.bit, b, added as i64);
+            Self::tree_add(&mut self.sbit, b, values.len() as i64);
         } else {
-            self.bit_add(b, added as i64);
+            self.rebuild();
         }
     }
 
@@ -205,42 +238,38 @@ impl LineCounts {
         if s == e {
             return;
         }
-        let bs = s / COUNT_BLOCK_LINES;
-        let be = (e - 1) / COUNT_BLOCK_LINES;
-        // Gather the surviving values of the touched blocks, then
-        // re-chunk them together with the removal applied.
+        let bs = self.block_of_line(s);
+        let be = self.block_of_line(e - 1);
         let mut vals: Vec<u32> = Vec::new();
-        let mut removed_sum: u64 = 0;
+        let mut removed: u64 = 0;
         for b in bs..=be {
+            let base = self.block_line(b);
             for (j, v) in self.blocks[b].iter().enumerate() {
-                let gi = b * COUNT_BLOCK_LINES + j;
+                let gi = base + j;
                 if gi < s || gi >= e {
                     vals.push(*v);
                 } else {
-                    removed_sum += *v as u64;
+                    removed += *v as u64;
                 }
             }
         }
         self.len -= e - s;
-        self.total -= removed_sum;
+        self.total -= removed;
         let chunks: Vec<Vec<u32>> = vals.chunks(COUNT_BLOCK_LINES).map(|c| c.to_vec()).collect();
         self.blocks.splice(bs..=be, chunks);
-        // Block structure changed: refresh the fenwick tree.
-        self.rebuild_bit();
+        self.rebuild();
     }
 
     /// Sum of values in `[0, i)`.
     fn prefix(&self, i: usize) -> u64 {
         let i = i.min(self.len);
-        let b = i / COUNT_BLOCK_LINES;
-        if b >= self.blocks.len() {
-            return self.total;
+        if i == 0 {
+            return 0;
         }
-        self.bit_prefix(b)
-            + self.blocks[b][..i % COUNT_BLOCK_LINES]
-                .iter()
-                .map(|v| *v as u64)
-                .sum::<u64>()
+        let b = self.block_of_line(i);
+        let off = i - self.block_line(b);
+        Self::tree_prefix(&self.bit, b)
+            + self.blocks[b][..off].iter().map(|v| *v as u64).sum::<u64>()
     }
 
     /// `(index, remainder)` such that `prefix(index) <= target <
@@ -249,34 +278,15 @@ impl LineCounts {
         if target >= self.total {
             return (self.len, target - self.total);
         }
-        // Largest block count with block-prefix <= target.
-        let mut b = 0usize;
-        let mut acc = 0u64;
-        // Binary lifting over the fenwick tree.
-        let mut idx = 0usize;
-        let mut bitmask = 1usize;
-        while bitmask <= self.blocks.len() {
-            bitmask <<= 1;
-        }
-        while bitmask > 0 {
-            let next = idx + bitmask;
-            if next <= self.blocks.len() && acc + self.bit[next] <= target {
-                acc += self.bit[next];
-                idx = next;
+        let b = fenwick_find(&self.bit, target);
+        let mut rem = target - Self::tree_prefix(&self.bit, b);
+        let mut line = self.block_line(b);
+        for &v in &self.blocks[b] {
+            if rem < v as u64 {
+                return (line, rem);
             }
-            bitmask >>= 1;
-        }
-        b = idx; // number of whole blocks before the target block
-        let mut rem = target - acc;
-        let mut line = b * COUNT_BLOCK_LINES;
-        if b < self.blocks.len() {
-            for &v in &self.blocks[b] {
-                if rem < v as u64 {
-                    return (line, rem);
-                }
-                rem -= v as u64;
-                line += 1;
-            }
+            rem -= v as u64;
+            line += 1;
         }
         (line, rem)
     }
@@ -923,6 +933,41 @@ mod tests {
         // Invalid bytes: still splits lines by \n without panicking.
         let bad = TextBuffer::from_source(Arc::new(vec![0xFF, 0xFE, b'a', 0, b'\n', 0xC3]));
         assert_eq!(bad.line_count(), 2);
+    }
+
+    #[test]
+    fn line_counts_multi_block_insert_and_remove() {
+        // A newline inserted into a middle block grows it past the
+        // fixed block size: positions must still map correctly.
+        let n = 5000usize;
+        let mut t = LineCounts::from_values((0..n).map(|_| 2));
+        let mut model: Vec<u32> = vec![2; n];
+        t.insert_at(10, [7, 7].into_iter());
+        model.splice(10..10, [7, 7]);
+        assert_eq!(t.len(), model.len());
+        for i in [
+            0usize, 9, 10, 11, 12, 1023, 1024, 1025, 1026, 2048, 3000, 4999, 5001,
+        ] {
+            assert_eq!(t.get(i), model[i], "get {i}");
+        }
+        for i in [0usize, 10, 1024, 1025, 4000, model.len()] {
+            let want: u64 = model[..i].iter().map(|v| *v as u64).sum();
+            assert_eq!(t.prefix(i), want, "prefix {i}");
+        }
+        let total: u64 = model.iter().map(|v| *v as u64).sum();
+        for off in [0u64, 15, 2049, 4000, total - 1] {
+            let (line, rem) = t.find(off);
+            let base: u64 = model[..line].iter().map(|v| *v as u64).sum();
+            assert_eq!(base + rem, off, "find {off} -> {line}+{rem}");
+        }
+        // Removing a range that spans blocks keeps the rest valid.
+        t.remove_range(1000..3000);
+        model.drain(1000..3000);
+        assert_eq!(t.len(), model.len());
+        for i in [0usize, 999, 1000, 1001, 2000, model.len() - 1] {
+            assert_eq!(t.get(i), model[i], "get after remove {i}");
+        }
+        assert_eq!(t.total(), model.iter().map(|v| *v as u64).sum::<u64>());
     }
 
     #[test]
