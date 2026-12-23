@@ -841,27 +841,37 @@ impl App {
         let Some(path) = dlg.save_file() else {
             return false;
         };
-        let res = self.panes[pane_idx].tabs[tab_idx].doc.save_as(&path);
+        let res = match self.tab_doc_mut(pane_idx, tab_idx) {
+            Some(doc) => Some(doc.save_as(&path)),
+            None => None,
+        };
         match res {
-            Ok(()) => {
-                let backup = self.panes[pane_idx].tabs[tab_idx].backup.take();
+            Some(Ok(())) => {
+                let mut backup = None;
+                if let Some(tab) = self
+                    .panes
+                    .get_mut(pane_idx)
+                    .and_then(|p| p.tabs.get_mut(tab_idx))
+                {
+                    backup = tab.backup.take();
+                    tab.backup_rev = tab.doc.revision;
+                }
                 if let Some(b) = backup {
                     let _ = self.store.remove_backup(&b);
                 }
-                self.panes[pane_idx].tabs[tab_idx].backup_rev =
-                    self.panes[pane_idx].tabs[tab_idx].doc.revision;
                 self.status_msg = Some(format!("Saved {}", path.display()));
                 self.session_dirty = true;
                 self.note_recent(&path);
                 true
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 self.dialog = Some(Dialog::Message {
                     title: "Cannot save file".into(),
                     text: format!("{}: {e}", path.display()),
                 });
                 false
             }
+            None => false,
         }
     }
 
