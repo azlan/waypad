@@ -378,40 +378,25 @@ pub fn bracket_pair(doc: &Document, caret: Pos) -> Option<(Pos, Pos)> {
     }
 }
 
-/// Longest line (display columns) of a document, cached by revision.
+/// Longest *visible* line (display columns) from the last draw.
+/// The horizontal scrollbar is a viewport measurement: it never scans
+/// the whole file, so its cost is independent of document size.
+#[derive(Default)]
 pub struct WidthCache {
-    revision: u64,
-    tab_width: usize,
     max_display: usize,
 }
 
 impl WidthCache {
     pub fn new() -> Self {
-        Self {
-            revision: u64::MAX,
-            tab_width: 0,
-            max_display: 0,
-        }
+        Self::default()
     }
 
-    pub fn ensure(&mut self, doc: &Document, tab_width: usize) -> usize {
-        if self.revision == doc.revision && self.tab_width == tab_width {
-            return self.max_display;
-        }
-        let mut max = 0;
-        for i in 0..doc.len_lines() {
-            max = max.max(display_width(&doc.buffer.line(i), tab_width));
-        }
-        self.revision = doc.revision;
-        self.tab_width = tab_width;
+    pub fn visible_max(&self) -> usize {
+        self.max_display
+    }
+
+    pub fn set_visible_max(&mut self, max: usize) {
         self.max_display = max;
-        max
-    }
-}
-
-impl Default for WidthCache {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -638,7 +623,7 @@ pub fn max_scroll_x(
     width: &mut WidthCache,
 ) -> f64 {
     let m = metrics(ui, doc, rect, style);
-    let content = width.ensure(doc, m.tab_width) as f64 * m.char_w + m.char_w * 2.0;
+    let content = width.visible_max() as f64 * m.char_w + m.char_w * 2.0;
     (content - m.text_w).max(0.0)
 }
 
@@ -772,7 +757,9 @@ pub fn draw(
     ui.ctx.save();
     ui.ctx.rectangle(m.text_x, rect.y, m.text_w, rect.h);
     let _ = ui.ctx.clip();
+    let mut visible_max = 0usize;
     for (line_i, start, end, y, show_number) in rows {
+        visible_max = visible_max.max(end);
         let line = doc.buffer.line(line_i);
         let expanded = expand_tabs(&line, m.tab_width);
         let x_at =
@@ -914,6 +901,7 @@ pub fn draw(
         }
     }
     let _ = ui.ctx.restore();
+    width.set_visible_max(visible_max);
     // Overlay scrollbar (drawn above the text clip).
     let content = if style.word_wrap {
         wrap.total_rows() as f64 * m.line_h
@@ -1483,6 +1471,46 @@ mod tests {
         };
         assert!(distinct.len() > 3, "mapped view should paint text");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn width_cache_only_sees_the_viewport() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 200).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = crate::ui::UiState::new();
+        let mut ui = Ui::new(&ctx, &mut st);
+        let mut text = String::new();
+        for i in 0..1000 {
+            if i == 900 {
+                text.push_str(&"x".repeat(5000));
+            } else {
+                text.push_str("short");
+            }
+            text.push('\n');
+        }
+        let doc = Document::from_text("t", &text, None);
+        let mut wrap = WrapCache::new();
+        let mut width = WidthCache::new();
+        draw(
+            &mut ui,
+            &doc,
+            &[],
+            Rect::new(0.0, 0.0, 400.0, 200.0),
+            0.0,
+            0.0,
+            &EditorStyle::default(),
+            true,
+            true,
+            None,
+            &mut wrap,
+            &mut width,
+            false,
+        );
+        assert!(
+            width.visible_max() <= 10,
+            "off-screen long line leaked into the width: {}",
+            width.visible_max()
+        );
     }
 
     #[test]
