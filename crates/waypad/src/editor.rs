@@ -1090,7 +1090,15 @@ pub fn draw(
             let y = rect.y + row as f64 * m.line_h - scroll;
             // Recorded even while the caret is hidden: the blink
             // band (snapshot + caret overlay) is built from these.
-            ui.st.caret_rects.push(Rect::new(x, y, 1.0, m.line_h));
+            // Only when the caret is actually inside the editor,
+            // though: the overlay repaints these unclipped on top of
+            // the finished frame, so a scrolled-off caret (e.g. a
+            // secondary multi-cursor far above the view) would
+            // otherwise be painted over the gutter/menubar.
+            if y >= rect.y && y < rect.y + rect.h && x >= m.text_x - scroll_x && x < rect.x + rect.w
+            {
+                ui.st.caret_rects.push(Rect::new(x, y, 1.0, m.line_h));
+            }
             if blink {
                 // One pixel, exactly at the insertion point: the mono
                 // font has almost no side bearing, so a wider bar would
@@ -1677,6 +1685,72 @@ mod tests {
         assert_eq!(
             bracket_pair(&d, Pos::new(2, 0)),
             Some((Pos::new(0, 0), Pos::new(2, 0)))
+        );
+    }
+
+    #[test]
+    fn offscreen_caret_not_recorded_for_overlay() {
+        // Regression: recorded caret rects are repainted unclipped
+        // by the blink overlay, so a caret outside the editor (a
+        // secondary multi-cursor far away, or the primary after
+        // scrolling past it) must not be recorded - it was painted
+        // over the menubar/gutter.
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 200).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = crate::ui::UiState::new();
+        let mut ui = Ui::new(&ctx, &mut st);
+        let text: String = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut doc = Document::from_text("t", &text, None);
+        let rect = Rect::new(0.0, 0.0, 400.0, 200.0);
+        let style = EditorStyle::default();
+        let mut wrap = WrapCache::new();
+        let mut width = WidthCache::new();
+        let bookmarks = std::collections::BTreeSet::new();
+        // Primary on line 0 (visible), secondary on line 90 (below).
+        doc.set_caret(Pos::new(0, 0), false);
+        doc.add_cursor(Pos::new(90, 0), None);
+        draw(
+            &mut ui,
+            &doc,
+            &[],
+            rect,
+            0.0,
+            0.0,
+            &style,
+            true,
+            true,
+            None,
+            &mut wrap,
+            &mut width,
+            false,
+            &bookmarks,
+        );
+        assert_eq!(ui.st.caret_rects.len(), 1, "only the visible caret");
+        // Scrolled past both carets: nothing recorded.
+        ui.st.caret_rects.clear();
+        draw(
+            &mut ui,
+            &doc,
+            &[],
+            rect,
+            500.0,
+            0.0,
+            &style,
+            true,
+            true,
+            None,
+            &mut wrap,
+            &mut width,
+            false,
+            &bookmarks,
+        );
+        assert!(
+            ui.st.caret_rects.is_empty(),
+            "off-screen carets recorded: {:?}",
+            ui.st.caret_rects
         );
     }
 
