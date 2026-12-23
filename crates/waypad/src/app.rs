@@ -2044,13 +2044,16 @@ impl App {
         }
         let tw = self.settings.tab_width;
         let tab = &mut pane.tabs[pane.active];
-        let carets = tab.doc(&self.docs).all_carets();
-        if carets.len() <= 1 {
+        let cursors = tab.doc(&self.docs).all_cursors();
+        if cursors.len() <= 1 {
             return false;
         }
-        let mut targets = Vec::with_capacity(carets.len());
-        for c in &carets {
-            match tab.wrap.visual_move_cached(tab.doc(&self.docs), *c, up, tw) {
+        let mut targets = Vec::with_capacity(cursors.len());
+        for c in &cursors {
+            match tab
+                .wrap
+                .visual_move_cached(tab.doc(&self.docs), c.caret, up, tw, c.goal)
+            {
                 Some(t) => targets.push(t),
                 None => return false,
             }
@@ -2316,13 +2319,17 @@ impl App {
             }
             let tw = self.settings.tab_width;
             let tab = &mut pane.tabs[pane.active];
-            if let Some(target) = tab.wrap.visual_move_cached(
+            if let Some((target, goal)) = tab.wrap.visual_move_cached(
                 tab.doc(&self.docs),
                 tab.doc(&self.docs).caret,
                 sym == KEY_Up,
                 tw,
+                tab.doc(&self.docs).goal_col(),
             ) {
-                tab.doc_mut(&mut self.docs).click_caret(target, shift);
+                let doc = tab.doc_mut(&mut self.docs);
+                doc.click_caret(target, shift);
+                // click_caret resets the goal; a vertical move keeps it.
+                doc.set_goal_col(goal);
                 self.pending_ensure = true;
                 self.reset_blink();
                 return;
@@ -4800,7 +4807,10 @@ fn draw_pane(
             if ui.st.wheel_x != 0 {
                 let m = editor::metrics(ui, tab.doc(&docs), editor_rect, style);
                 tab.scroll_x += ui.st.wheel_x as f64 * m.char_w * 4.0;
-                tab.scroll_x = tab.scroll_x.max(0.0);
+                // Never scroll past the widest visible line.
+                let max =
+                    editor::max_scroll_x(ui, tab.doc(&docs), editor_rect, style, &mut tab.width);
+                tab.scroll_x = tab.scroll_x.clamp(0.0, max);
                 ui.st.wheel_x = 0;
             }
         }
@@ -4881,12 +4891,20 @@ fn draw_pane(
                         ui.st.press_claimed = true;
                         if thumb.contains(px, py) {
                             *fcx.sb_drag = Some((pane_idx, i, true, px - thumb.x));
-                        } else if px < thumb.x {
-                            tab.scroll_x -= editor_rect.w;
                         } else {
-                            tab.scroll_x += editor_rect.w;
+                            let max = editor::max_scroll_x(
+                                ui,
+                                tab.doc(&docs),
+                                editor_rect,
+                                style,
+                                &mut tab.width,
+                            );
+                            if px < thumb.x {
+                                tab.scroll_x = (tab.scroll_x - editor_rect.w).max(0.0);
+                            } else {
+                                tab.scroll_x = (tab.scroll_x + editor_rect.w).min(max);
+                            }
                         }
-                        tab.scroll_x = tab.scroll_x.max(0.0);
                     }
                 }
                 if fcx.left_down {

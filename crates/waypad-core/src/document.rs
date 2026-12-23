@@ -1105,6 +1105,18 @@ impl Document {
         self.set_caret(pos, select);
     }
 
+    /// Preferred column kept by vertical movement.
+    pub fn goal_col(&self) -> Option<usize> {
+        self.goal_col
+    }
+
+    /// Set the preferred column (wrapped-line movement in the frontend
+    /// computes its visual targets itself, but the goal must survive
+    /// across short rows like it does for logical moves).
+    pub fn set_goal_col(&mut self, goal: Option<usize>) {
+        self.goal_col = goal;
+    }
+
     // ---- editing ----
 
     pub fn insert(&mut self, text: &str) {

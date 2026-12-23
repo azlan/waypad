@@ -312,11 +312,12 @@ impl Document {
     /// Move every cursor to a computed target (word-wrap visual
     /// movement computes targets per cursor in the frontend):
     /// `targets[0]` is the primary, the rest follow `all_cursors`
-    /// order. Without `select` each cursor's selection clears;
+    /// order; each target carries the goal column to keep for the next
+    /// vertical move. Without `select` each cursor's selection clears;
     /// with it, a missing anchor starts at the old caret.
     /// Cursors landing on an earlier caret are dropped.
-    pub fn apply_cursor_targets(&mut self, targets: &[Pos], select: bool) {
-        if let Some(&t) = targets.first() {
+    pub fn apply_cursor_targets(&mut self, targets: &[(Pos, Option<usize>)], select: bool) {
+        if let Some(&(t, goal)) = targets.first() {
             if select {
                 if self.anchor.is_none() {
                     self.anchor = Some(self.caret);
@@ -325,11 +326,11 @@ impl Document {
                 self.anchor = None;
             }
             self.caret = t;
+            self.goal_col = goal;
         }
-        self.goal_col = None;
         let mut seen = vec![self.caret];
         let mut kept = Vec::new();
-        for (cur, &t) in self.extra_cursors.iter_mut().zip(targets.iter().skip(1)) {
+        for (cur, &(t, goal)) in self.extra_cursors.iter_mut().zip(targets.iter().skip(1)) {
             if select {
                 if cur.anchor.is_none() {
                     cur.anchor = Some(cur.caret);
@@ -338,7 +339,7 @@ impl Document {
                 cur.anchor = None;
             }
             cur.caret = t;
-            cur.goal = None;
+            cur.goal = goal;
             if !seen.contains(&t) {
                 seen.push(t);
                 kept.push(*cur);

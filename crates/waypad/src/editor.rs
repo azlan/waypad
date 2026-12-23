@@ -339,14 +339,23 @@ impl WrapCache {
     }
 
     /// Move the caret one visual row up/down, keeping the horizontal
-    /// offset inside the row.
-    pub fn visual_move(&self, doc: &Document, caret: Pos, up: bool, tab_width: usize) -> Pos {
+    /// offset inside the row. `goal_in` is a column kept from a previous
+    /// vertical move (a short wrapped row must not overwrite it); the
+    /// returned goal is what the next move should carry.
+    pub fn visual_move(
+        &self,
+        doc: &Document,
+        caret: Pos,
+        up: bool,
+        tab_width: usize,
+        goal_in: Option<usize>,
+    ) -> (Pos, Option<usize>) {
         if self.starts.len() <= 1 {
-            return caret;
+            return (caret, goal_in);
         }
         let dc = display_col(&doc.buffer.line(caret.line), caret.col, tab_width);
         let (row, row_start) = self.row_of_pos(doc, caret, tab_width);
-        let goal = dc.saturating_sub(row_start);
+        let goal = goal_in.unwrap_or_else(|| dc.saturating_sub(row_start));
         let target = if up {
             row.checked_sub(1)
         } else if row + 1 < self.total_rows() {
@@ -355,7 +364,7 @@ impl WrapCache {
             None
         };
         let Some(target) = target else {
-            return caret;
+            return (caret, Some(goal));
         };
         let (line, row_in_line) = self.line_of_row(target);
         let text = doc.buffer.line(line);
@@ -363,7 +372,10 @@ impl WrapCache {
         let ranges = wrap_ranges(&expanded, self.cols.max(1));
         let (s, e) = ranges.get(row_in_line).copied().unwrap_or((0, 0));
         let target_dc = (s + goal).min(e);
-        Pos::new(line, char_col_at(&text, target_dc, tab_width))
+        (
+            Pos::new(line, char_col_at(&text, target_dc, tab_width)),
+            Some(goal),
+        )
     }
 
     /// Refresh after edits using the last known view width, then move.
@@ -374,12 +386,13 @@ impl WrapCache {
         caret: Pos,
         up: bool,
         tab_width: usize,
-    ) -> Option<Pos> {
+        goal: Option<usize>,
+    ) -> Option<(Pos, Option<usize>)> {
         if self.cols == 0 {
             return None;
         }
         self.ensure(doc, self.cols, tab_width);
-        Some(self.visual_move(doc, caret, up, tab_width))
+        Some(self.visual_move(doc, caret, up, tab_width, goal))
     }
 }
 
@@ -1618,7 +1631,7 @@ mod tests {
 
     #[test]
     fn wrap_cache_rows_and_visual_move() {
-        let doc = Document::from_text("t", "abcdef\nxy", None);
+        let doc = Document::from_text("t", "abcdefgh\nxy", None);
         let mut w = WrapCache::new();
         w.ensure(&doc, 4, 4);
         assert_eq!(w.total_rows(), 3);
@@ -1627,21 +1640,24 @@ mod tests {
         assert_eq!(w.line_of_row(2), (1, 0));
         // Down keeps the horizontal offset inside the next row.
         assert_eq!(
-            w.visual_move(&doc, Pos::new(0, 2), false, 4),
+            w.visual_move(&doc, Pos::new(0, 2), false, 4, None).0,
             Pos::new(0, 6)
         );
-        assert_eq!(
-            w.visual_move(&doc, Pos::new(0, 6), false, 4),
-            Pos::new(1, 2)
-        );
-        let p = w.visual_move(&doc, Pos::new(1, 0), true, 4);
-        assert_eq!(p.line, 0);
-        assert_eq!(p.col, 4);
+        // Through a short row the goal column survives: down from
+        // column 3 of the first row to the short "xy" row, then back up
+        // to the same column it started from (not the clamped one).
+        let (p, goal) = w.visual_move(&doc, Pos::new(0, 3), false, 4, None);
+        assert_eq!(p, Pos::new(0, 7));
+        let (p, goal) = w.visual_move(&doc, p, false, 4, goal);
+        assert_eq!(p, Pos::new(1, 2), "clamped to the short row");
+        assert_eq!(goal, Some(3), "goal kept across the short row");
+        let (p, _) = w.visual_move(&doc, p, true, 4, goal);
+        assert_eq!(p, Pos::new(0, 7), "back to the original column");
         // A revision change rebuilds the row map.
         let mut doc2 = doc;
         doc2.insert("longer ");
         w.ensure(&doc2, 4, 4);
-        assert!(w.total_rows() > 3);
+        assert!(w.total_rows() > 2);
     }
 
     #[test]

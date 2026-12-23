@@ -146,10 +146,11 @@ are fixed; each fix keeps the suite green.
   max over them) instead of whichever wl_output reported last.
 - [x] The SHM buffer generation no longer wraps at 1024 (a stale
   release can never clear a live buffer's busy flag).
-- [ ] Editor/lexer, remaining: does not clamp `scroll_x`; `visual_move`
-  loses the goal column across short wrapped rows; several separate
-  undo steps between two frames only leave the last one's span for the
-  caches.
+- [x] `scroll_x` is clamped to the widest visible line on wheel and
+  scrollbar page clicks; `visual_move` keeps the goal column across
+  short wrapped rows (per cursor, via the cursor goals).
+- [ ] Editor/lexer, remaining: several separate undo steps between two
+  frames only leave the last one's span for the caches.
 - [ ] Model/persistence, remaining: `process_alive` can be fooled by
   PID reuse; `atomic_write_with` temp names collide for the same path
   from one process.
