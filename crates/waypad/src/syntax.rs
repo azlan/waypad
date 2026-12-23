@@ -235,6 +235,35 @@ impl LexCache {
         }
     }
 
+    /// Like [`LexCache::prepare`], but with the host document's edit
+    /// spans: when several edits (or undo steps) happened since the
+    /// last frame, checkpoints up to the earliest affected line are
+    /// kept. `None` means the history cannot be trusted: re-lex from
+    /// line 0.
+    pub fn prepare_doc(&mut self, lang: Lang, doc: &waypad_core::Document) {
+        if self.lang == lang && self.revision != doc.revision && self.revision != u64::MAX {
+            match doc.spans_since(self.revision) {
+                Some(spans) => {
+                    let keep = spans.iter().map(|s| s.line).min().unwrap_or(0);
+                    self.checkpoints.retain(|(l, _)| *l <= keep);
+                    if self.checkpoints.is_empty() {
+                        self.checkpoints.push((0, LexState::default()));
+                    }
+                    self.window_start = 0;
+                    self.window.clear();
+                }
+                None => {
+                    self.checkpoints = vec![(0, LexState::default())];
+                    self.window_start = 0;
+                    self.window.clear();
+                }
+            }
+            self.revision = doc.revision;
+            return;
+        }
+        self.prepare(lang, doc.revision, doc.last_edit);
+    }
+
     fn checkpoint_before(&self, line: usize) -> (usize, LexState) {
         self.checkpoints
             .iter()

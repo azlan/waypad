@@ -394,8 +394,14 @@ impl App {
         {
             self.blink_visible = !self.blink_visible;
             self.blink_last = Instant::now();
-            self.dirty = true;
-            self.blink_only = true;
+            // Only ask for a band-only patch when nothing else is
+            // waiting to be painted: a full repaint triggered by an
+            // event in this same batch must not be swallowed by a
+            // blink patch (the event's change would never be drawn).
+            if !self.dirty {
+                self.dirty = true;
+                self.blink_only = true;
+            }
         }
         let mut fired = false;
         if let Some(r) = &mut self.repeat {
@@ -698,10 +704,14 @@ impl App {
     /// one is stale outside the band (first blink after a full frame)
     /// it is refreshed with one full copy of the front buffer first.
     fn patch_caret(&mut self, bw: u32, bh: u32, scale: u32) -> bool {
-        self.dirty = false;
         let Some((band, snap)) = self.caret_snap.take() else {
+            // No snapshot to patch from (no caret drawn): paint a
+            // full frame instead of dropping the repaint.
+            self.dirty = true;
+            self.blink_only = false;
             return false;
         };
+        self.dirty = false;
         if band.x + band.w > bw as f64 || band.y + band.h > bh as f64 {
             // Snapshot no longer fits this buffer size: repaint fully.
             self.caret_snap = Some((band, snap));

@@ -367,6 +367,9 @@ pub struct Document {
     /// transition in the direction just applied (undo swaps old/new),
     /// so an undo deep in a large file invalidates only from its line.
     pub last_edit: Option<EditSpan>,
+    /// Recent `(revision, span)` pairs so a view cache that missed
+    /// several edits between two frames can still splice all of them.
+    edit_history: std::collections::VecDeque<(u64, Option<EditSpan>)>,
     /// Secondary cursors captured before a multi-cursor edit, stored
     /// into its undo step (see `UndoStep::extras_before`).
     pub(crate) undo_extras: Vec<crate::multicursor::Cursor>,
@@ -397,6 +400,7 @@ impl Document {
             multi_pattern: None,
             multi_skip: None,
             last_edit: None,
+            edit_history: std::collections::VecDeque::new(),
             undo_extras: Vec::new(),
         }
     }
@@ -847,7 +851,7 @@ impl Document {
         self.mergeable = false;
         self.dirty = false;
         self.revision += 1;
-        self.last_edit = None;
+        self.note_span(None);
         Ok(())
     }
 
@@ -1218,7 +1222,8 @@ impl Document {
                         // The merged step covers more than the first
                         // keystroke did: recompute the span, never keep
                         // a stale (too small) one.
-                        self.last_edit = Self::span_of_step(step);
+                        let span = Self::span_of_step(step);
+                        self.note_span(span);
                         self.mergeable = true;
                         return;
                     }
@@ -1240,7 +1245,43 @@ impl Document {
         }
         self.mergeable = true;
         self.anchor = None;
-        self.last_edit = self.undo.last().and_then(Self::span_of_step);
+        let span = self.undo.last().and_then(Self::span_of_step);
+        self.note_span(span);
+    }
+
+    /// Record the span of the revision just entered (see `last_edit`).
+    fn note_span(&mut self, span: Option<EditSpan>) {
+        self.last_edit = span;
+        self.edit_history.push_back((self.revision, span));
+        while self.edit_history.len() > 64 {
+            self.edit_history.pop_front();
+        }
+    }
+
+    /// Edit spans of every revision after `since`, in order. `None`
+    /// when the history cannot describe the change (too old, a reload,
+    /// or a revision bump without a span): view caches rebuild then.
+    pub fn spans_since(&self, since: u64) -> Option<Vec<EditSpan>> {
+        if since == self.revision {
+            return Some(Vec::new());
+        }
+        if since > self.revision {
+            return None;
+        }
+        let pos = self.edit_history.iter().position(|(r, _)| *r > since)?;
+        let mut out = Vec::new();
+        let mut expect = since + 1;
+        for &(r, span) in self.edit_history.iter().skip(pos) {
+            if r != expect {
+                return None;
+            }
+            out.push(span?);
+            expect += 1;
+        }
+        if expect != self.revision + 1 {
+            return None;
+        }
+        Some(out)
     }
 
     /// Line span covered by the edits of one undo step, or None when
@@ -1286,11 +1327,12 @@ impl Document {
         self.revision += 1;
         // The step's span in the undo direction (new -> old): the view
         // caches splice it instead of rebuilding from line 0.
-        self.last_edit = Self::span_of_step(&step).map(|s| EditSpan {
+        let span = Self::span_of_step(&step).map(|s| EditSpan {
             line: s.line,
             old_lines: s.new_lines,
             new_lines: s.old_lines,
         });
+        self.note_span(span);
         self.redo.push(step);
         true
     }
@@ -1311,7 +1353,8 @@ impl Document {
         self.mergeable = false;
         self.dirty = step.dirty_after;
         self.revision += 1;
-        self.last_edit = Self::span_of_step(&step);
+        let span = Self::span_of_step(&step);
+        self.note_span(span);
         self.undo.push(step);
         true
     }
@@ -2195,6 +2238,23 @@ mod tests {
             .file_type()
             .is_symlink());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spans_since_lists_every_step_or_none() {
+        let mut d = doc("a\nb\nc\nd");
+        let rev = d.revision;
+        assert_eq!(d.spans_since(rev), Some(vec![]));
+        d.set_caret(Pos::new(2, 0), false);
+        d.delete_lines();
+        d.set_caret(Pos::new(0, 0), false);
+        d.insert("X");
+        // Two separate steps between two observations.
+        let spans = d.spans_since(rev).expect("history covers both edits");
+        assert_eq!(spans.len(), 2);
+        // A reload has no span: a cache must rebuild.
+        d.revision += 1;
+        assert_eq!(d.spans_since(rev), None);
     }
 
     #[test]

@@ -126,9 +126,14 @@ are fixed; each fix keeps the suite green.
   the future-tense `docstore.rs`/`piece_table.rs` docs, `app.rs`'s
   "each tab owns a Document", `new_for_window`'s session-id claim, and
   AGENTS.md's 4-col tab claim.
-- [x] Undo/redo now report the step's span (swapped for undo) and a
-  merged step recomputes its span: the lexer keeps its checkpoints and
-  the wrap cache splices instead of rebuilding from line 0.
+- [x] Undo/redo now report the step's span (swapped for undo), a
+  merged step recomputes its span, and `Document` keeps a short span
+  history (`spans_since`) so the lexer keeps its checkpoints and the
+  wrap cache splices every step since the last frame, even when a
+  multi-action command made several edits in one batch.
+- [x] Blink tick only asks for a band-only patch when nothing else is
+  dirty (an event's full repaint is no longer swallowed), and a patch
+  without a caret snapshot falls back to a full repaint.
 - [x] Wrapped view no longer draws the inert horizontal scrollbar; the
   mapped view no longer paints raw CR/control bytes; HTML consumes a
   multi-line attribute string; `lex_html` emits non-overlapping spans;
@@ -149,8 +154,6 @@ are fixed; each fix keeps the suite green.
 - [x] `scroll_x` is clamped to the widest visible line on wheel and
   scrollbar page clicks; `visual_move` keeps the goal column across
   short wrapped rows (per cursor, via the cursor goals).
-- [ ] Editor/lexer, remaining: several separate undo steps between two
-  frames only leave the last one's span for the caches.
 - [x] `process_alive` checks the process name (a recycled pid is not a
   live window); `atomic_write_with` temp names carry a counter so two
   writes cannot collide; a drag-and-drop `wl_data_offer` is destroyed on

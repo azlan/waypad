@@ -281,17 +281,28 @@ impl WrapCache {
         let same_width = self.cols == cols && self.tab_width == tab_width;
         let mut applied = false;
         if same_width && self.revision != u64::MAX {
-            if let Some(span) = doc.last_edit {
-                let old_end = span.line + span.old_lines;
-                let new_end = span.line + span.new_lines;
-                let expected =
-                    self.rows.len() + span.new_lines - span.old_lines.min(self.rows.len());
-                if old_end <= self.rows.len() && new_end <= lines && expected == lines {
+            // Every edit (or undo step) since the last frame, in order:
+            // a multi-action command is several steps, and each one
+            // splices its own line range.
+            if let Some(spans) = doc.spans_since(self.revision) {
+                let mut ok = !spans.is_empty();
+                for span in &spans {
+                    let old_end = span.line + span.old_lines;
+                    let new_end = span.line + span.new_lines;
+                    if old_end > self.rows.len() || new_end > lines {
+                        ok = false;
+                        break;
+                    }
                     let fresh: Vec<usize> = (span.line..new_end)
                         .map(|l| Self::rows_for(doc, l, cols, tab_width))
                         .collect();
                     self.rows.splice(span.line..old_end, fresh);
-                    self.rebuild_starts_from(span.line);
+                }
+                if ok && self.rows.len() == lines {
+                    // One prefix-sum rebuild for all the splices,
+                    // from the earliest affected line.
+                    let from = spans.iter().map(|s| s.line).min().unwrap_or(0);
+                    self.rebuild_starts_from(from);
                     applied = true;
                 }
             }
@@ -1015,7 +1026,7 @@ pub fn draw(
         }
         let text_y = y + (m.line_h - m.text_h) / 2.0;
         if let Some(cache) = syn_cache.as_mut() {
-            cache.prepare(syn_lang, doc.revision, doc.last_edit);
+            cache.prepare_doc(syn_lang, doc);
             cache.ensure_upto(&doc.buffer, line_i);
             let mut st = cache.start_state(line_i);
             for (s, e, kind) in crate::syntax::lex_line(syn_lang, &line, &mut st) {
@@ -1627,6 +1638,25 @@ mod tests {
         // A space at the row start must not produce empty rows.
         let r = wrap_ranges(" abcdefgh", 4);
         assert!(r.iter().all(|(s, e)| e > s));
+    }
+
+    #[test]
+    fn wrap_cache_catches_up_on_several_edits_at_once() {
+        let mut doc = Document::from_text("t", "one\ntwo\nthree\nfour\nfive", None);
+        let mut w = WrapCache::new();
+        w.ensure(&doc, 8, 4);
+        // Two edits before the cache looks again (e.g. a multi-action
+        // command such as remove-empty-lines).
+        doc.remove_empty_lines();
+        doc.set_caret(Pos::new(0, 0), false);
+        doc.insert("X\nY\n");
+        w.ensure(&doc, 8, 4);
+        let mut fresh = WrapCache::new();
+        fresh.ensure(&doc, 8, 4);
+        assert_eq!(w.total_rows(), fresh.total_rows());
+        for r in 0..fresh.total_rows() {
+            assert_eq!(w.line_of_row(r), fresh.line_of_row(r), "row {r}");
+        }
     }
 
     #[test]
