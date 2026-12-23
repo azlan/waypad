@@ -173,6 +173,10 @@ cargo run -p waypad -- file1.txt          # needs a Wayland session
 
 GUI testing: see the `vm-gui-testing` skill; on Linux prefer a
 headless sway (grim + wtype) so the user's desktop is not disturbed.
+Long randomized GUI batches must be monitorable: have the driver
+append one progress line per run (seed, steps, crash flag) to a log
+file on the VM, readable any time over ssh. (First batch relied on
+buffered ssh output and showed nothing until the end.)
 Assert persistence by editing, killing the app, restarting and
 comparing buffer content.
 
