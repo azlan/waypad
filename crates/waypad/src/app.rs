@@ -299,6 +299,8 @@ pub enum Action {
     SortAsc,
     SortDesc,
     TrimWhitespace,
+    IndentToTabs,
+    IndentToSpaces,
     InsertDateTime,
     NextOccurrence,
     ToggleBookmark,
@@ -1998,6 +2000,20 @@ impl App {
                 }
                 self.backup_due = true;
             }
+            Action::IndentToTabs => {
+                let tw = self.settings.tab_width;
+                if let Some(d) = self.active_doc_mut() {
+                    d.convert_indentation(tw, true);
+                }
+                self.backup_due = true;
+            }
+            Action::IndentToSpaces => {
+                let tw = self.settings.tab_width;
+                if let Some(d) = self.active_doc_mut() {
+                    d.convert_indentation(tw, false);
+                }
+                self.backup_due = true;
+            }
             Action::TrimWhitespace => {
                 if let Some(d) = self.active_doc_mut() {
                     d.trim_trailing_whitespace();
@@ -2755,6 +2771,8 @@ impl App {
                     MenuItem::action("Sort Lines Ascending", ""),
                     MenuItem::action("Sort Lines Descending", ""),
                     MenuItem::action("Trim Trailing Whitespace", ""),
+                    MenuItem::action("Tabs to Spaces (Indent)", ""),
+                    MenuItem::action("Spaces to Tabs (Indent)", ""),
                     MenuItem::sub(
                         "EOL Conversion",
                         vec![
@@ -4417,6 +4435,8 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Sort Lines Ascending") => Action::SortAsc,
         ("Edit", "Sort Lines Descending") => Action::SortDesc,
         ("Edit", "Trim Trailing Whitespace") => Action::TrimWhitespace,
+        ("Edit", "Tabs to Spaces (Indent)") => Action::IndentToSpaces,
+        ("Edit", "Spaces to Tabs (Indent)") => Action::IndentToTabs,
         ("Edit", "Insert Date/Time") => Action::InsertDateTime,
         ("Edit", "Document Statistics") => Action::DocStats,
         ("Edit", "Find...") => Action::Find,

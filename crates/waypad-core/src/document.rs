@@ -1185,6 +1185,50 @@ impl Document {
         self.mergeable = false;
     }
 
+    /// Lines touched by an operation: the selection's lines, or the
+    /// whole document when there is no selection.
+    fn op_lines(&self) -> (usize, usize) {
+        match self.selection_range() {
+            Some(_) => self.affected_lines(),
+            None => (0, self.buffer.line_count().saturating_sub(1)),
+        }
+    }
+
+    /// Convert leading indentation to spaces (`to_tabs = false`) or
+    /// tabs, using `tab_width` columns per tab.
+    pub fn convert_indentation(&mut self, tab_width: usize, to_tabs: bool) {
+        let tw = tab_width.max(1);
+        let (lo, hi) = self.op_lines();
+        let caret = self.caret;
+        for line in (lo..=hi).rev() {
+            let text = self.buffer.line(line).to_string();
+            let mut width = 0usize;
+            let mut chars = 0usize;
+            for c in text.chars() {
+                match c {
+                    ' ' => width += 1,
+                    '\t' => width += tw - (width % tw),
+                    _ => break,
+                }
+                chars += 1;
+            }
+            if chars == 0 {
+                continue;
+            }
+            let desired = if to_tabs {
+                "\t".repeat(width / tw) + &" ".repeat(width % tw)
+            } else {
+                " ".repeat(width)
+            };
+            if desired != text[..text.char_indices().nth(chars).map(|(b, _)| b).unwrap_or(0)] {
+                self.replace_range(Pos::new(line, 0), Pos::new(line, chars), &desired);
+            }
+        }
+        self.caret = self.buffer.clamp(caret);
+        self.anchor = None;
+        self.mergeable = false;
+    }
+
     /// Sort the selected lines (or the whole document).
     pub fn sort_lines(&mut self, ascending: bool) {
         let (lo, hi) = match self.selection_range() {
@@ -1747,6 +1791,27 @@ mod tests {
             d.undo();
         }
         assert_eq!(d.text(), "a\nb\na\nc\nb");
+    }
+
+    #[test]
+    fn indentation_conversion() {
+        let mut d = doc("    a\n\tb\n  c\nd");
+        d.convert_indentation(4, true);
+        assert_eq!(d.text(), "\ta\n\tb\n  c\nd");
+        d.convert_indentation(4, false);
+        assert_eq!(d.text(), "    a\n    b\n  c\nd");
+        // Selection-limited: only lines 1..2.
+        let mut d = doc("  a\n  b\n  c");
+        d.set_caret(Pos::new(1, 0), false);
+        d.set_caret(Pos::new(2, 1), true);
+        d.convert_indentation(4, true);
+        // Line 1 converts to nothing (2 spaces stay), line 2 too: still spaces.
+        assert_eq!(d.text(), "  a\n  b\n  c");
+        let mut d = doc("    x\n    y");
+        d.set_caret(Pos::new(1, 0), false);
+        d.set_caret(Pos::new(1, 4), true);
+        d.convert_indentation(4, true);
+        assert_eq!(d.text(), "    x\n\ty");
     }
 
     #[test]
