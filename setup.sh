@@ -38,6 +38,7 @@ Terminal=false
 Categories=Utility;TextEditor;
 MimeType=text/plain;
 Keywords=text;editor;wayland;
+StartupWMClass=waypad
 StartupNotify=true
 EOF
 chmod 644 "$APP_DIR/waypad.desktop"
@@ -48,6 +49,16 @@ if command -v update-desktop-database >/dev/null; then
 fi
 if command -v gtk-update-icon-cache >/dev/null; then
     gtk-update-icon-cache -f -t "$DATA_DIR/icons/hicolor" >/dev/null 2>&1 || true
+fi
+# KDE keeps its own service database: without a refresh Plasma cannot
+# match the window (app_id "waypad") to the desktop entry, so the
+# taskbar and titlebar show no icon.
+if [ "${XDG_CURRENT_DESKTOP:-}" = "KDE" ] || [ -n "${KDE_FULL_SESSION:-}" ]; then
+    if command -v kbuildsycoca6 >/dev/null; then
+        kbuildsycoca6 >/dev/null 2>&1 || true
+    elif command -v kbuildsycoca5 >/dev/null; then
+        kbuildsycoca5 >/dev/null 2>&1 || true
+    fi
 fi
 
 echo "==> done"
