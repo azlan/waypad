@@ -27,16 +27,17 @@ pub struct Paths {
 
 impl Paths {
     pub fn discover() -> Self {
-        let config_dir = std::env::var_os("WAYPAD_CONFIG_DIR")
+        let env_nonempty = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+        let config_dir = env_nonempty("WAYPAD_CONFIG_DIR")
             .map(PathBuf::from)
             .or_else(|| {
-                std::env::var_os("XDG_CONFIG_HOME").map(|x| PathBuf::from(x).join("waypad"))
+                env_nonempty("XDG_CONFIG_HOME").map(|x| PathBuf::from(x).join("waypad"))
             })
             .or_else(|| home().map(|h| h.join(".config").join("waypad")))
             .unwrap_or_else(|| PathBuf::from(".waypad-config"));
-        let data_dir = std::env::var_os("WAYPAD_DATA_DIR")
+        let data_dir = env_nonempty("WAYPAD_DATA_DIR")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("XDG_DATA_HOME").map(|x| PathBuf::from(x).join("waypad")))
+            .or_else(|| env_nonempty("XDG_DATA_HOME").map(|x| PathBuf::from(x).join("waypad")))
             .or_else(|| home().map(|h| h.join(".local").join("share").join("waypad")))
             .unwrap_or_else(|| PathBuf::from(".waypad-data"));
         Self {
@@ -88,7 +89,24 @@ fn sanitize_id(id: &str) -> String {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Restrict a waypad-owned state directory to the user.
+#[cfg(unix)]
+fn private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if fs::metadata(path)?.is_dir() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +127,9 @@ pub struct Recovered {
     /// recovered buffer keeps its path, title and encoding instead of
     /// coming back anonymous. A journal needs the path to replay.
     pub tab: Option<crate::session::TabSession>,
+    /// Dead instance namespace this item came from. The caller drops
+    /// the namespace only after every item from it was consumed.
+    pub origin_pid: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +141,9 @@ impl Store {
     pub fn new(paths: Paths) -> io::Result<Self> {
         fs::create_dir_all(&paths.config_dir)?;
         fs::create_dir_all(paths.backup_dir())?;
+        private_dir(&paths.config_dir)?;
+        private_dir(&paths.data_dir)?;
+        private_dir(&paths.backup_dir())?;
         Ok(Self { paths })
     }
 
@@ -187,6 +211,17 @@ impl Store {
         if !dir.exists() {
             return false;
         }
+        // An unreaped zombie still exists and keeps the old comm name:
+        // treat it as dead instead of a live sibling window.
+        if let Ok(stat) = fs::read_to_string(dir.join("stat")) {
+            if let Some(close) = stat.rfind(')') {
+                if let Some(state) = stat[close + 1..].trim_start().chars().next() {
+                    if state == 'Z' || state == 'X' {
+                        return false;
+                    }
+                }
+            }
+        }
         if let Ok(comm) = fs::read_to_string(dir.join("comm")) {
             let comm = comm.trim();
             if comm.starts_with("waypad") {
@@ -208,8 +243,10 @@ impl Store {
     /// Recover buffers left behind by instances that died without a
     /// clean exit (their namespace is still on disk). The instance's
     /// own session tells what each backup was (path, title, journal),
-    /// so its tabs come back with their identity. Dead namespaces are
-    /// removed after reading; live ones are untouched.
+    /// so its tabs come back with their identity. The caller removes
+    /// each returned item's namespace (`cleanup_dead_instance`) only
+    /// once every item from that instance was consumed; a failed read
+    /// leaves the namespace intact and marks items without an origin.
     pub fn recover_dead_instances(&self) -> Vec<Recovered> {
         let mut out = Vec::new();
         for pid in self.instance_pids() {
@@ -219,7 +256,10 @@ impl Store {
             let inst = self.instance(pid);
             let mut known: std::collections::HashMap<String, crate::session::TabSession> =
                 std::collections::HashMap::new();
-            if let Some(s) = inst.load_session() {
+            let had_session = inst.paths.session_file().exists();
+            let session = inst.load_session();
+            let broken_session = had_session && session.is_none();
+            if let Some(s) = &session {
                 for pane in &s.panes {
                     for tab in &pane.tabs {
                         if let Some(b) = &tab.backup {
@@ -228,22 +268,55 @@ impl Store {
                     }
                 }
             }
-            if let Ok(list) = inst.list_backups() {
-                for f in list {
-                    if let Ok(data) = inst.read_backup_bytes(&f.name) {
-                        out.push(Recovered {
+            let list = match inst.list_backups() {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            if list.is_empty() {
+                if !broken_session {
+                    let _ = inst.cleanup_instance();
+                }
+                continue;
+            }
+            let mut items = Vec::new();
+            let mut failed = false;
+            for f in list {
+                match inst.read_backup_bytes(&f.name) {
+                    Ok(data) => {
+                        items.push(Recovered {
                             name: f.name.clone(),
                             data,
                             modified: f.modified,
-                            tab: known.remove(&f.name),
+                            tab: known.get(&f.name).cloned(),
+                            origin_pid: Some(pid),
                         });
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
                     }
                 }
             }
-            let _ = fs::remove_dir_all(&inst.paths.config_dir);
-            let _ = fs::remove_dir_all(&inst.paths.data_dir);
+            if failed {
+                // Keep the whole namespace: a backup could not be read.
+                for r in items.iter_mut() {
+                    r.origin_pid = None;
+                }
+            }
+            out.extend(items);
         }
         out
+    }
+
+    /// Remove a dead instance's namespace after all its recovered
+    /// buffers were successfully turned into tabs.
+    pub fn cleanup_dead_instance(&self, pid: u32) -> io::Result<()> {
+        self.instance(pid).cleanup_instance()
+    }
+
+    /// Drop one consumed backup from a dead instance namespace.
+    pub fn remove_dead_backup(&self, pid: u32, name: &str) -> io::Result<()> {
+        self.instance(pid).remove_backup(name)
     }
 
     /// Remove this namespace (called on a clean exit of an instance).
@@ -304,6 +377,8 @@ impl Store {
     pub fn save_window_state(&self, state: &WindowState) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(state)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let _ = fs::create_dir_all(self.paths.windows_dir());
+        let _ = private_dir(&self.paths.windows_dir());
         atomic_write(&self.window_state_path(&state.id), &json)
     }
 
@@ -346,6 +421,8 @@ impl Store {
     /// can find (and, on Exit, signal) each other, and a relauncher
     /// can tell a still-running window from one that needs restoring.
     pub fn write_window_pid(&self, id: &str, pid: u32) -> io::Result<()> {
+        let _ = fs::create_dir_all(self.paths.windows_dir());
+        let _ = private_dir(&self.paths.windows_dir());
         atomic_write(&self.window_pid_path(id), format!("{pid}\n").as_bytes())
     }
 
@@ -393,6 +470,26 @@ impl Store {
         self.paths.backup_dir().join(name)
     }
 
+    /// A backup name from a session/JSON file must stay a plain file
+    /// name inside the backup directory (no traversal or absolute
+    /// path) and end in `.bak`.
+    fn checked_backup_path(&self, name: &str) -> io::Result<PathBuf> {
+        let valid = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name.ends_with(".bak")
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0');
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid backup name",
+            ));
+        }
+        Ok(self.backup_path(name))
+    }
+
     /// Atomically write a buffer's text; returns the backup name.
     pub fn write_backup(&self, id: &str, text: &str) -> io::Result<String> {
         let name = Self::backup_name(id);
@@ -413,17 +510,17 @@ impl Store {
     }
 
     pub fn read_backup(&self, name: &str) -> io::Result<String> {
-        fs::read_to_string(self.backup_path(name))
+        fs::read_to_string(self.checked_backup_path(name)?)
     }
 
     /// Raw backup bytes (journal backups are binary; see
     /// `piece_table::JOURNAL_MAGIC`).
     pub fn read_backup_bytes(&self, name: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.backup_path(name))
+        fs::read(self.checked_backup_path(name)?)
     }
 
     pub fn remove_backup(&self, name: &str) -> io::Result<()> {
-        match fs::remove_file(self.backup_path(name)) {
+        match fs::remove_file(self.checked_backup_path(name)?) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -479,6 +576,7 @@ impl Store {
                         data: bytes,
                         modified: f.modified,
                         tab: None,
+                        origin_pid: None,
                     });
                 }
             }
@@ -523,15 +621,44 @@ pub fn atomic_write_with(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let tmp = dir.join(format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let mut tmp = None;
+    let mut opened = None;
+    for _ in 0..1024 {
+        let candidate = dir.join(format!(
+            ".{name}.tmp-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp = Some(candidate);
+                opened = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = match (tmp, opened) {
+        (Some(t), Some(f)) => (t, f),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cannot create atomic temp file",
+            ))
+        }
+    };
     let res = (|| {
-        let mut f = File::create(&tmp)?;
         fill(&mut f)?;
         f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)
     })();
     if res.is_err() {
@@ -684,6 +811,11 @@ mod tests {
         let tab = rec[0].tab.as_ref().expect("identity from the dead session");
         assert_eq!(tab.path.as_deref(), Some("/tmp/lost.txt"));
         assert_eq!(tab.title, "lost.txt");
+        assert_eq!(rec[0].origin_pid, Some(999_999_999));
+        // The namespace stays until the caller consumed its items.
+        assert!(dead.paths.config_dir.exists());
+        base.cleanup_dead_instance(999_999_999).unwrap();
+        assert!(!dead.paths.config_dir.exists());
         // Namespace removed: nothing left to recover.
         assert!(base.recover_dead_instances().is_empty());
         // A live instance is left alone.
@@ -693,6 +825,145 @@ mod tests {
         assert_eq!(live.read_backup(&Store::backup_name("y")).unwrap(), "live");
         live.cleanup_instance().unwrap();
         assert!(!live.paths.config_dir.exists());
+    }
+
+    #[test]
+    fn backup_names_cannot_escape_the_backup_dir() {
+        let store = Store::new(temp_paths("backupnames")).unwrap();
+        let outside = store.paths.backup_dir().join("..").join("secret.bak");
+        fs::write(&outside, "secret").unwrap();
+        for bad in [
+            "../secret.bak",
+            "/etc/passwd",
+            "..",
+            ".",
+            "a/b.bak",
+            "noext",
+            "",
+        ] {
+            assert!(store.read_backup(bad).is_err(), "read {bad:?}");
+            assert!(store.read_backup_bytes(bad).is_err(), "bytes {bad:?}");
+            assert!(store.remove_backup(bad).is_err(), "remove {bad:?}");
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dirs_and_files_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let store = Store::new(temp_paths("private")).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&store.paths.config_dir), 0o700);
+        assert_eq!(mode(&store.paths.data_dir), 0o700);
+        assert_eq!(mode(&store.paths.backup_dir()), 0o700);
+        store.save_session(&Session::default()).unwrap();
+        assert_eq!(mode(&store.paths.session_file()), 0o600);
+        let b = store.write_backup("b", "secret text").unwrap();
+        assert_eq!(mode(&store.backup_path(&b)), 0o600);
+        store.save_window_state(&WindowState::new("w1")).unwrap();
+        assert_eq!(mode(&store.paths.windows_dir()), 0o700);
+        assert_eq!(mode(&store.window_state_path("w1")), 0o600);
+    }
+
+    #[test]
+    fn empty_env_overrides_fall_back_to_defaults() {
+        let keys = [
+            "WAYPAD_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+            "WAYPAD_DATA_DIR",
+            "XDG_DATA_HOME",
+            "HOME",
+        ];
+        let old: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for k in keys {
+            std::env::set_var(k, "");
+        }
+        std::env::set_var("HOME", "/tmp/waypad-home-check");
+        let p = Paths::discover();
+        assert_eq!(
+            p.config_dir,
+            PathBuf::from("/tmp/waypad-home-check/.config/waypad")
+        );
+        assert_eq!(
+            p.data_dir,
+            PathBuf::from("/tmp/waypad-home-check/.local/share/waypad")
+        );
+        for (k, v) in old {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zombie_waypad_process_is_not_alive() {
+        use std::process::{Command, Stdio};
+        let exe = std::env::current_exe().unwrap();
+        let is_waypad = exe
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("waypad"))
+            .unwrap_or(false);
+        if !is_waypad {
+            return;
+        }
+        let Ok(mut child) = Command::new(&exe)
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let pid = child.id();
+        let mut saw_zombie = false;
+        for _ in 0..200 {
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if let Some(close) = stat.rfind(')') {
+                    if stat[close + 1..].trim_start().starts_with('Z') {
+                        saw_zombie = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let alive = Store::process_alive(pid);
+        let _ = child.wait();
+        assert!(saw_zombie, "child did not become a zombie");
+        assert!(!alive, "zombie waypad treated as live");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_temp_cannot_follow_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("waypad-atomic-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("target.txt");
+        fs::write(&path, b"original").unwrap();
+        // Pre-create the first temp names as symlinks to a victim; the
+        // create_new loop must skip them and leave the victim alone.
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"victim").unwrap();
+        for _ in 0..4 {
+            // Any counter value: create many plausible temp symlinks.
+            let c = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = root.join(format!(
+                ".target.txt.tmp-{}-{}",
+                std::process::id(),
+                c + 1
+            ));
+            let _ = symlink(&victim, tmp);
+        }
+        atomic_write(&path, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

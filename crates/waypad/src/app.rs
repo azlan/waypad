@@ -870,86 +870,120 @@ impl App {
         if !recovered.is_empty() {
             self.session_dirty = true;
         }
-        for r in recovered {
-            let base = r.name.trim_end_matches(".bak").to_string();
-            let collision = self
-                .panes
-                .iter()
-                .flat_map(|p| p.tabs.iter())
-                .any(|t| t.doc(&self.docs).id == base);
-            let id = if collision {
-                // The orphan is a stale copy of a live buffer: give it
-                // a fresh identity and drop the old file so it is not
-                // recovered again.
-                let _ = self.store.remove_backup(&r.name);
-                fresh_id()
-            } else {
-                base
-            };
-            let ts = r.tab.clone();
-            let path = ts
-                .as_ref()
-                .and_then(|t| t.path.clone())
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from);
-            let mut doc = if r
-                .data
-                .starts_with(waypad_core::piece_table::JOURNAL_MAGIC)
-            {
-                // A journal is only meaningful replayed over the file
-                // it was taken against (checked by apply_journal).
-                let Some(p) = path.filter(|p| p.exists()) else {
-                    continue;
-                };
-                let Ok(mut d) = Document::open_mapped(id, &p) else {
-                    continue;
-                };
-                if !d.apply_journal(&r.data) {
-                    continue;
-                }
-                d
-            } else {
-                let Ok(text) = String::from_utf8(r.data.clone()) else {
-                    continue;
-                };
-                Document::from_text(id, &text, path)
-            };
-            if let Some(t) = &ts {
-                doc.line_ending = parse_le(&t.line_ending);
-                doc.encoding = waypad_core::Encoding::from_key(&t.encoding);
-                doc.bom = t.bom;
-                doc.untitled_title = if t.title.is_empty() {
-                    "recovered".to_string()
+        let mut consumed_pids: HashSet<u32> = HashSet::new();
+        let mut failed_pids: HashSet<u32> = HashSet::new();
+        for r in &recovered {
+            let ok = self.restore_recovered(r);
+            if let Some(pid) = r.origin_pid {
+                if ok && self.store.remove_dead_backup(pid, &r.name).is_ok() {
+                    consumed_pids.insert(pid);
                 } else {
-                    t.title.clone()
-                };
-            } else {
-                doc.untitled_title = "recovered".to_string();
+                    failed_pids.insert(pid);
+                }
             }
-            doc.dirty = true;
-            let doc_id = self.docs.add(doc);
-            let tab = Tab {
-                doc_id,
-                transient: false,
-                placeholder: false,
-                scroll: 0.0,
-                scroll_x: 0.0,
-                backup: Some(r.name),
-                backup_rev: 0,
-                lex: crate::syntax::LexCache::new(),
-                wrap: crate::editor::WrapCache::new(),
-                lang: None,
-                width: crate::editor::WidthCache::new(),
-                large: false,
-                last_backup: None,
-                preview: None,
-                line_h: 0.0,
-                view_h: 0.0,
-                bookmarks: Default::default(),
-            };
-            self.panes[0].tabs.push(tab);
-            self.panes[0].active = self.panes[0].tabs.len() - 1;
         }
+        for pid in consumed_pids {
+            if !failed_pids.contains(&pid) {
+                let _ = self.store.cleanup_dead_instance(pid);
+            }
+        }
+    }
+
+    /// Turn one recovered backup into a tab. Returns false when the
+    /// data could not be restored (so a dead namespace with this
+    /// backup must be kept for a later attempt).
+    fn restore_recovered(&mut self, r: &waypad_core::persist::Recovered) -> bool {
+        let base = r.name.trim_end_matches(".bak").to_string();
+        let collision = self
+            .panes
+            .iter()
+            .flat_map(|p| p.tabs.iter())
+            .any(|t| t.doc(&self.docs).id == base);
+        let id = if collision { fresh_id() } else { base };
+        let ts = r.tab.as_ref();
+        let path = ts
+            .and_then(|t| t.path.clone())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        let mut doc = if r
+            .data
+            .starts_with(waypad_core::piece_table::JOURNAL_MAGIC)
+        {
+            // A journal is only meaningful replayed over the file
+            // it was taken against (checked by apply_journal).
+            let Some(p) = path.filter(|p| p.exists()) else {
+                return false;
+            };
+            let Ok(mut d) = Document::open_mapped(id.clone(), &p) else {
+                return false;
+            };
+            if !d.apply_journal(&r.data) {
+                return false;
+            }
+            d
+        } else {
+            let Ok(text) = String::from_utf8(r.data.clone()) else {
+                return false;
+            };
+            Document::from_text(id.clone(), &text, path)
+        };
+        if let Some(t) = ts {
+            doc.line_ending = parse_le(&t.line_ending);
+            doc.encoding = waypad_core::Encoding::from_key(&t.encoding);
+            doc.bom = t.bom;
+            doc.untitled_title = if t.title.is_empty() {
+                "recovered".to_string()
+            } else {
+                t.title.clone()
+            };
+        } else {
+            doc.untitled_title = "recovered".to_string();
+        }
+        doc.dirty = true;
+        let rev = doc.revision;
+        let base_name = Store::backup_name(&id);
+        let need_copy = r.origin_pid.is_some() || r.name != base_name;
+        let (backup, backup_rev) = if need_copy {
+            // Make the recovered data durable in the base backup dir
+            // before dropping a dead namespace's copy.
+            let res = self.store.write_backup_with(&id, |f| {
+                std::io::Write::write_all(f, &r.data)
+            });
+            match res {
+                Ok(name) => (Some(name), rev),
+                Err(_) => return false,
+            }
+        } else {
+            (Some(r.name.clone()), 0)
+        };
+        if collision && r.origin_pid.is_none() {
+            // Base orphan colliding with a live buffer's id: its old
+            // unreferenced backup is superseded by the fresh-id copy.
+            let _ = self.store.remove_backup(&r.name);
+        }
+        let doc_id = self.docs.add(doc);
+        let tab = Tab {
+            doc_id,
+            transient: false,
+            placeholder: false,
+            scroll: 0.0,
+            scroll_x: 0.0,
+            backup,
+            backup_rev,
+            lex: crate::syntax::LexCache::new(),
+            wrap: crate::editor::WrapCache::new(),
+            lang: None,
+            width: crate::editor::WidthCache::new(),
+            large: false,
+            last_backup: None,
+            preview: None,
+            line_h: 0.0,
+            view_h: 0.0,
+            bookmarks: Default::default(),
+        };
+        self.panes[0].tabs.push(tab);
+        self.panes[0].active = self.panes[0].tabs.len() - 1;
+        true
     }
 
     // ---- active document ----

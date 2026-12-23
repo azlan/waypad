@@ -204,3 +204,15 @@ invariants plus exact undo/redo restoration. Findings fixed so far:
   target (preserving the link), use `O_EXCL` unique temp names (no
   predictable temp symlink redirection), and a failed Save-As leaves
   the document's path and dirty flag unchanged.
+
+- [x] Persistence hardening from the review: unreaped zombie children
+  are no longer treated as live (`/proc/<pid>/stat` state `Z`/`X`);
+  dead-instance namespaces are only removed after every recovered
+  backup was consumed (a failed read or unapplied journal keeps it),
+  and recovered backups are copied into the base backup dir before
+  their dead copy is dropped. Session-supplied backup names are
+  validated as plain `*.bak` filenames (no path traversal), empty
+  XDG/override env vars fall back to defaults, state dirs are 0700,
+  atomic temp state/backup files are 0600 and created with
+  `create_new` (no predictable symlink redirection), and window-state
+  files/dirs get the same private modes.
