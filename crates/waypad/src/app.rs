@@ -3139,6 +3139,24 @@ fn draw_mirror(
         ui.st.wheel = 0;
     }
     mirror.mirror_scroll = mirror.mirror_scroll.clamp(0.0, max);
+    // A click in the mirror moves the one shared caret.
+    if let Some((px, py)) = ui.st.press {
+        if editor_rect.contains(px, py) && !ui.st.press_claimed {
+            ui.st.press_claimed = true;
+            let pos = editor::pos_at_point(
+                ui,
+                &tab.doc,
+                editor_rect,
+                mirror.mirror_scroll,
+                mirror.mirror_scroll_x,
+                style,
+                &mut tab.wrap,
+                px,
+                py,
+            );
+            tab.doc.set_caret(pos, false);
+        }
+    }
     let lang = tab
         .lang
         .unwrap_or_else(|| crate::syntax::detect(tab.doc.path.as_deref()));
@@ -3155,8 +3173,8 @@ fn draw_mirror(
         mirror.mirror_scroll,
         mirror.mirror_scroll_x,
         style,
-        false,
-        false,
+        true,
+        true,
         syn,
         &mut tab.wrap,
         &mut tab.width,
@@ -5206,6 +5224,47 @@ mod tests {
         );
         assert!(max > 2000.0 * tab.line_h - tab.view_h - 0.01);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clicking_the_mirror_moves_the_shared_caret() {
+        let store = temp_store("mirrorclick");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("line one\nline two\nline three\nline four\n");
+        app.split_pane(SplitDir::Row);
+        let src_id = app.panes[0].tabs[0].doc.id.clone();
+        app.panes[1].mirror = Some((0, src_id));
+        app.active_pane = 0;
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 500).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 500.0);
+        }
+        let rect = app.panes[1].editor_rect;
+        // Click in the mirror, on its third visible line.
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = crate::ui::UiState::new();
+        let line_h = {
+            let ui = crate::ui::Ui::new(&ctx, &mut st);
+            crate::editor::metrics(
+                &ui,
+                &app.panes[0].tabs[0].doc,
+                rect,
+                &crate::editor::EditorStyle::default(),
+            )
+            .line_h
+        };
+        let (cx, cy) = (rect.x + 40.0, rect.y + line_h * 2.5);
+        app.ui.on_press(cx, cy);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 500.0);
+        }
+        // The click landed on line 2 of the shared document.
+        assert_eq!(app.panes[0].tabs[0].doc.caret.line, 2);
+        assert!(app.panes[0].tabs[0].doc.caret.col <= 4);
     }
 
     #[test]
