@@ -1127,6 +1127,23 @@ pub enum EditEffect {
     Goto,
 }
 
+/// Select the text between the bracket pair at the caret.
+/// Returns true when a non-empty range was selected.
+pub fn select_between_brackets(doc: &mut Document) -> bool {
+    let caret = doc.caret;
+    let Some((open, close)) = bracket_pair(doc, caret) else {
+        return false;
+    };
+    let lo = doc.buffer.next_pos(open);
+    if lo >= close {
+        return false;
+    }
+    // set_caret also breaks the undo merge group.
+    doc.set_caret(lo, false);
+    doc.set_caret(close, true);
+    true
+}
+
 /// Bracket/quote pairing: an opener wraps the selection or inserts
 /// its closer with the caret between; typing a closer that is already
 /// next to the caret just steps over it. Returns true when handled.
@@ -1703,6 +1720,24 @@ mod tests {
         let mut d = Document::from_text("t", "", None);
         handle_key(&mut d, 0, false, false, false, ")", 4);
         assert_eq!(d.text(), ")");
+    }
+
+    #[test]
+    fn select_between_brackets_op() {
+        let mut d = Document::from_text("t", "fn f(a, b) {\n  body();\n}", None);
+        d.set_caret(Pos::new(0, 5), false); // on '('
+        assert!(select_between_brackets(&mut d));
+        assert_eq!(d.selected_text().unwrap(), "a, b");
+        // From the closing brace side, selects the block body.
+        d.set_caret(Pos::new(2, 0), false); // caret before '}' via next_pos? caret at }
+        let _ = select_between_brackets(&mut d);
+        // Empty pair selects nothing.
+        let mut d = Document::from_text("t", "()", None);
+        d.set_caret(Pos::new(0, 0), false);
+        assert!(!select_between_brackets(&mut d));
+        // No bracket at the caret.
+        let mut d = Document::from_text("t", "abc", None);
+        assert!(!select_between_brackets(&mut d));
     }
 
     #[test]

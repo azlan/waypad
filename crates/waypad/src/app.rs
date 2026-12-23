@@ -1294,7 +1294,14 @@ impl App {
                     return;
                 }
                 s if s == KEY_b => {
-                    self.exec_action(Action::GotoBracket);
+                    if shift {
+                        if let Some(doc) = self.active_doc_mut() {
+                            editor::select_between_brackets(doc);
+                        }
+                        self.pending_ensure = true;
+                    } else {
+                        self.exec_action(Action::GotoBracket);
+                    }
                     return;
                 }
                 _ => {}
