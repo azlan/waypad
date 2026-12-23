@@ -1088,6 +1088,37 @@ pub enum EditEffect {
     Goto,
 }
 
+/// Bracket/quote pairing: an opener wraps the selection or inserts
+/// its closer with the caret between; typing a closer that is already
+/// next to the caret just steps over it. Returns true when handled.
+fn auto_pair(doc: &mut Document, c: char) -> bool {
+    let closer = match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        _ => None,
+    };
+    if let Some(close) = closer {
+        if let Some((lo, hi)) = doc.selection_range() {
+            let sel = doc.buffer.slice(lo, hi);
+            doc.replace_range(lo, hi, &format!("{c}{sel}{close}"));
+            doc.anchor = Some(Pos::new(lo.line, lo.col + 1));
+            doc.caret = Pos::new(hi.line, hi.col + 1);
+        } else {
+            doc.insert(&format!("{c}{close}"));
+            doc.move_caret(Movement::Left, false, 20);
+        }
+        return true;
+    }
+    if matches!(c, ')' | ']' | '}' | '"' | '\'') && doc.buffer.char_at(doc.caret) == Some(c) {
+        doc.move_caret(Movement::Right, false, 20);
+        return true;
+    }
+    false
+}
+
 /// Editing keys for the focused document.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_key(
@@ -1296,7 +1327,9 @@ pub fn handle_key(
                 let c = utf8.chars().next();
                 match c {
                     Some(c) if !c.is_control() => {
-                        doc.insert(utf8);
+                        if !auto_pair(doc, c) {
+                            doc.insert(utf8);
+                        }
                         EditEffect::Handled
                     }
                     _ => EditEffect::NotHandled,
@@ -1587,6 +1620,33 @@ mod tests {
             "off-screen long line leaked into the width: {}",
             width.visible_max()
         );
+    }
+
+    #[test]
+    fn auto_pairs_brackets_and_quotes() {
+        let mut d = Document::from_text("t", "", None);
+        // Opener inserts the pair, caret between.
+        handle_key(&mut d, 0, false, false, false, "(", 4);
+        assert_eq!(d.text(), "()");
+        assert_eq!(d.caret, Pos::new(0, 1));
+        // Typing the closer steps over it instead of duplicating.
+        handle_key(&mut d, 0, false, false, false, ")", 4);
+        assert_eq!(d.text(), "()");
+        assert_eq!(d.caret, Pos::new(0, 2));
+        // Quotes too.
+        handle_key(&mut d, 0, false, false, false, "\"", 4);
+        assert_eq!(d.text(), "()\"\"");
+        // An opener with a selection wraps it.
+        let mut d = Document::from_text("t", "abc", None);
+        d.anchor = Some(Pos::new(0, 0));
+        d.caret = Pos::new(0, 3);
+        handle_key(&mut d, 0, false, false, false, "[", 4);
+        assert_eq!(d.text(), "[abc]");
+        assert_eq!(d.selected_text().unwrap(), "abc");
+        // A closer with no matching next char is inserted normally.
+        let mut d = Document::from_text("t", "", None);
+        handle_key(&mut d, 0, false, false, false, ")", 4);
+        assert_eq!(d.text(), ")");
     }
 
     #[test]
