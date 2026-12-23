@@ -2329,27 +2329,8 @@ impl App {
             self.last_autosave = Instant::now();
             return;
         }
-        for pane in self.panes.iter_mut() {
-            for tab in pane.tabs.iter_mut() {
-                if tab.doc.dirty {
-                    let since = tab.last_backup.map(|t| t.elapsed());
-                    if (tab.backup.is_none() || tab.backup_rev != tab.doc.revision)
-                        && backup_allowed(tab.large, since)
-                    {
-                        if let Ok(name) = self
-                            .store
-                            .write_backup_with(&tab.doc.id, |f| tab.doc.write_text_to(f))
-                        {
-                            tab.backup = Some(name);
-                            tab.backup_rev = tab.doc.revision;
-                            tab.last_backup = Some(Instant::now());
-                        }
-                    }
-                } else if let Some(b) = tab.backup.take() {
-                    let _ = self.store.remove_backup(&b);
-                }
-            }
-        }
+        let mut keep = HashSet::new();
+        sync_tab_backups(&mut self.panes, &self.store, true, &mut keep);
         let snapshot = self.session_snapshot();
         let _ = self.store.save_session(&snapshot);
         self.backup_due = false;
@@ -2364,21 +2345,7 @@ impl App {
             return;
         }
         let mut keep: HashSet<String> = HashSet::new();
-        for pane in self.panes.iter_mut() {
-            for tab in pane.tabs.iter_mut() {
-                if tab.doc.dirty {
-                    if let Ok(name) = self
-                        .store
-                        .write_backup_with(&tab.doc.id, |f| tab.doc.write_text_to(f))
-                    {
-                        tab.backup = Some(name);
-                    }
-                }
-                if let Some(b) = &tab.backup {
-                    keep.insert(b.clone());
-                }
-            }
-        }
+        sync_tab_backups(&mut self.panes, &self.store, false, &mut keep);
         let snapshot = self.session_snapshot();
         let _ = self.store.save_session(&snapshot);
         self.store.cleanup_backups(&keep);
@@ -3145,6 +3112,35 @@ fn layout_walk(
 /// change; large ones at most every [`LARGE_BACKUP_INTERVAL`] so
 /// typing in a 100 MB buffer does not rewrite it 4x per second.
 pub const LARGE_BACKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Write backups for dirty tabs (throttled for the autosave tick,
+/// unthrottled on exit), drop backups of clean tabs and collect the
+/// live backup names. Takes the fields explicitly: the accessors
+/// cannot be used where the document and the store are both needed.
+fn sync_tab_backups(panes: &mut [Pane], store: &Store, throttle: bool, keep: &mut HashSet<String>) {
+    for pane in panes.iter_mut() {
+        for tab in pane.tabs.iter_mut() {
+            if tab.doc.dirty {
+                let since = tab.last_backup.map(|t| t.elapsed());
+                let due = !throttle || backup_allowed(tab.large, since);
+                if due && (tab.backup.is_none() || tab.backup_rev != tab.doc.revision) {
+                    if let Ok(name) =
+                        store.write_backup_with(&tab.doc.id, |f| tab.doc.write_text_to(f))
+                    {
+                        tab.backup = Some(name);
+                        tab.backup_rev = tab.doc.revision;
+                        tab.last_backup = Some(Instant::now());
+                    }
+                }
+                if let Some(b) = &tab.backup {
+                    keep.insert(b.clone());
+                }
+            } else if let Some(b) = tab.backup.take() {
+                let _ = store.remove_backup(&b);
+            }
+        }
+    }
+}
 
 fn backup_allowed(large: bool, since_last: Option<std::time::Duration>) -> bool {
     match since_last {
