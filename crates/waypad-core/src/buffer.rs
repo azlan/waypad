@@ -56,12 +56,75 @@ fn advance(start: Pos, text: &str) -> Pos {
     }
 }
 
+/// Fenwick tree (binary indexed tree) over `char_count + 1` per line:
+/// prefix sums and offset -> line lookup in O(log n). Line insertions
+/// shift indices, which a Fenwick tree cannot do, so it is rebuilt
+/// only when the line count changes (single-line edits stay O(log n)).
+#[derive(Clone, Debug, Default)]
+struct Fenwick {
+    tree: Vec<u64>,
+}
+
+impl Fenwick {
+    fn build(values: &[usize]) -> Self {
+        let n = values.len();
+        let mut tree = vec![0u64; n + 1];
+        for (i, v) in values.iter().enumerate() {
+            tree[i + 1] += *v as u64;
+            let k = i + 1;
+            let parent = k + (k & k.wrapping_neg()); // k + lowbit(k)
+            if parent <= n {
+                tree[parent] += tree[i + 1];
+            }
+        }
+        Self { tree }
+    }
+
+    fn add(&mut self, index: usize, delta: i64) {
+        let mut i = index + 1;
+        while i < self.tree.len() {
+            self.tree[i] = (self.tree[i] as i64 + delta).max(0) as u64;
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    /// Sum of values in `[0, index)`.
+    fn prefix(&self, index: usize) -> u64 {
+        let mut i = index.min(self.tree.len().saturating_sub(1));
+        let mut sum = 0u64;
+        while i > 0 {
+            sum += self.tree[i];
+            i &= i - 1;
+        }
+        sum
+    }
+
+    /// `(index, remainder)` such that `prefix(index) <= target <
+    /// prefix(index + 1)`.
+    fn find(&self, target: u64) -> (usize, u64) {
+        let mut idx = 0usize;
+        let mut rem = target;
+        let mut bit = self.tree.len().next_power_of_two() >> 1;
+        while bit > 0 {
+            let next = idx + bit;
+            if next < self.tree.len() && self.tree[next] <= rem {
+                idx = next;
+                rem -= self.tree[next];
+            }
+            bit >>= 1;
+        }
+        (idx, rem)
+    }
+}
+
 pub struct TextBuffer {
     table: PieceTable,
     lines: PieceLines,
     /// Char count per line (parallel to `lines`), maintained
     /// incrementally so line_len/offset/pos_at never materialize text.
     char_counts: Vec<usize>,
+    /// Prefix sums of `char_counts[i] + 1` for O(log n) offsets.
+    fen: Fenwick,
 }
 
 impl Default for TextBuffer {
@@ -78,18 +141,30 @@ impl TextBuffer {
     pub fn from_text(text: &str) -> Self {
         let table = PieceTable::new(Arc::new(text.as_bytes().to_vec()));
         let lines = table.lines();
-        let char_counts = (0..lines.line_count())
+        let char_counts: Vec<usize> = (0..lines.line_count())
             .map(|i| {
                 String::from_utf8_lossy(&lines.line(&table, i))
                     .chars()
                     .count()
             })
             .collect();
+        let fen = Fenwick::build(&char_counts.iter().map(|c| c + 1).collect::<Vec<_>>());
         Self {
             table,
             lines,
             char_counts,
+            fen,
         }
+    }
+
+    /// Rebuild the prefix structure after the line count changed.
+    fn rebuild_fen(&mut self) {
+        self.fen = Fenwick::build(&self.char_counts.iter().map(|c| c + 1).collect::<Vec<_>>());
+    }
+
+    /// Value currently stored for a line in the Fenwick tree.
+    fn fen_line_value(&self, line: usize) -> i64 {
+        (self.fen.prefix(line + 1) - self.fen.prefix(line)) as i64
     }
 
     /// Char count of a line range excluding its trailing newline.
@@ -202,6 +277,7 @@ impl TextBuffer {
         let (ls, _) = self.lines.byte_range(line);
         let (prefix, suffix) = self.prefix_suffix(line, at - ls);
         let parts: Vec<&str> = text.split('\n').collect();
+        let old_count = self.char_counts[line];
         self.char_counts[line] = prefix + char_len(parts[0]);
         if parts.len() > 1 {
             let mut new_counts: Vec<usize> = parts[1..].iter().map(|p| char_len(p)).collect();
@@ -209,9 +285,12 @@ impl TextBuffer {
                 *last += suffix;
             }
             self.char_counts.splice(line + 1..line + 1, new_counts);
+            self.rebuild_fen();
         } else {
             // No newline: the line's suffix stays on the same line.
             self.char_counts[line] += suffix;
+            self.fen
+                .add(line, (self.char_counts[line] - old_count) as i64);
         }
         self.table.insert(at, text);
         self.lines.apply_insert(at, text);
@@ -254,7 +333,14 @@ impl TextBuffer {
         let (prefix, _) = self.prefix_suffix(p, sa - pls);
         let (_, suffix) = self.prefix_suffix(q, sb - qls);
         self.char_counts[p] = prefix + suffix;
-        self.char_counts.drain(p + 1..=q);
+        if p == q {
+            // The tree stores count + 1; the delta is the count change.
+            let old = self.fen_line_value(p) - 1;
+            self.fen.add(p, (prefix + suffix) as i64 - old);
+        } else {
+            self.char_counts.drain(p + 1..=q);
+            self.rebuild_fen();
+        }
         self.table.delete(sa, sb - sa);
         self.lines.apply_delete(sa, sb - sa);
         removed
@@ -263,20 +349,16 @@ impl TextBuffer {
     /// Char offset of `p` from the start of the buffer.
     pub fn offset(&self, p: Pos) -> usize {
         let p = self.clamp(p);
-        let n: usize = self.char_counts[..p.line].iter().map(|c| c + 1).sum();
-        n + p.col
+        self.fen.prefix(p.line) as usize + p.col
     }
 
     /// Inverse of [`TextBuffer::offset`].
     pub fn pos_at(&self, offset: usize) -> Pos {
-        let mut left = offset;
-        for (i, c) in self.char_counts.iter().enumerate() {
-            if left <= *c {
-                return Pos::new(i, left);
-            }
-            left -= c + 1;
+        if offset >= self.char_count() {
+            return self.doc_end();
         }
-        self.doc_end()
+        let (line, rem) = self.fen.find(offset as u64);
+        Pos::new(line.min(self.line_count() - 1), rem as usize)
     }
 
     /// Is the char at `p` part of a word (alnum or underscore)?
@@ -526,6 +608,38 @@ mod tests {
                 assert_eq!(b.line_len(i), line.chars().count(), "line {i} of {text:?}");
             }
             assert_eq!(b.char_count(), text.chars().count());
+        }
+    }
+
+    #[test]
+    fn fenwick_matches_linear_scan() {
+        let mut b = TextBuffer::from_text("abc\ndefgh\nij");
+        let mut seed: u64 = 777;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for _ in 0..80 {
+            if rnd(3) != 0 {
+                let at = b.pos_at(rnd(b.char_count() + 1));
+                b.insert(at, ["x", "\nline", "é\n", "zz"][rnd(4)]);
+            } else if b.char_count() > 0 {
+                let off = rnd(b.char_count());
+                let n = rnd(b.char_count() - off) + 1;
+                let (a, e) = (b.pos_at(off), b.pos_at(off + n));
+                b.delete(a, e);
+            }
+            // Prefix sums equal a linear scan over the line counts.
+            let mut acc = 0u64;
+            assert_eq!(b.fen.prefix(0), 0);
+            for i in 0..b.line_count() {
+                acc += (b.line_len(i) + 1) as u64;
+                assert_eq!(b.fen.prefix(i + 1), acc, "line {i}");
+            }
+            // offset and pos_at stay inverses.
+            for off in 0..=b.char_count() {
+                assert_eq!(b.offset(b.pos_at(off)), off, "offset {off}");
+            }
         }
     }
 
