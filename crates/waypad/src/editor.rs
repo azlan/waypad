@@ -457,20 +457,45 @@ pub fn ensure_visible(
     wrap: &mut WrapCache,
 ) {
     let m = metrics(ui, doc, rect, style);
-    let row = if style.word_wrap {
+    // Every caret participates: adding a cursor off-screen (Ctrl+D,
+    // Ctrl+Alt+Down, Ctrl+click) must reveal it, not just the primary.
+    let rows: Vec<usize> = if style.word_wrap {
         let cols = text_cols(ui, doc, rect, style);
         wrap.ensure(doc, cols, style.tab_width);
-        wrap.row_of_pos(doc, doc.caret, style.tab_width).0
+        doc.all_carets()
+            .iter()
+            .map(|p| wrap.row_of_pos(doc, *p, style.tab_width).0)
+            .collect()
     } else {
-        doc.caret.line
+        doc.all_carets().iter().map(|p| p.line).collect()
     };
-    let y0 = row as f64 * m.line_h;
-    let y1 = y0 + m.line_h;
-    if y0 < *scroll {
-        *scroll = y0;
-    }
-    if y1 > *scroll + m.view_h {
-        *scroll = y1 - m.view_h;
+    let row_lo = rows.iter().copied().min().unwrap_or(0);
+    let row_hi = rows.iter().copied().max().unwrap_or(0);
+    if (row_hi - row_lo + 1) as f64 * m.line_h <= m.view_h {
+        // The whole cursor set fits: scroll to its bounding box.
+        let y0 = row_lo as f64 * m.line_h;
+        let y1 = (row_hi + 1) as f64 * m.line_h;
+        if y0 < *scroll {
+            *scroll = y0;
+        }
+        if y1 > *scroll + m.view_h {
+            *scroll = y1 - m.view_h;
+        }
+    } else {
+        // Spread wider than the view: follow the primary caret.
+        let row = if style.word_wrap {
+            wrap.row_of_pos(doc, doc.caret, style.tab_width).0
+        } else {
+            doc.caret.line
+        };
+        let y0 = row as f64 * m.line_h;
+        let y1 = y0 + m.line_h;
+        if y0 < *scroll {
+            *scroll = y0;
+        }
+        if y1 > *scroll + m.view_h {
+            *scroll = y1 - m.view_h;
+        }
     }
     clamp_scroll(ui, doc, rect, scroll, style, wrap);
     if style.word_wrap {
@@ -1232,6 +1257,55 @@ mod tests {
         // Unmatched.
         let d = Document::from_text("t", "(((", None);
         assert_eq!(bracket_pair(&d, Pos::new(0, 0)), None);
+    }
+
+    #[test]
+    fn ensure_visible_tracks_all_carets() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 200).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = crate::ui::UiState::new();
+        let ui = Ui::new(&ctx, &mut st);
+        let text: String = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut doc = Document::from_text("t", &text, None);
+        let rect = Rect::new(0.0, 0.0, 400.0, 200.0);
+        let style = EditorStyle::default();
+        let lh = metrics(&ui, &doc, rect, &style).line_h;
+        let mut scroll = 0.0;
+        let mut scroll_x = 0.0;
+        let mut wrap = WrapCache::new();
+        // Two carets that both fit in view: scroll to their box.
+        doc.set_caret(Pos::new(20, 0), false);
+        doc.add_cursor(Pos::new(22, 0), None);
+        ensure_visible(
+            &ui,
+            &doc,
+            rect,
+            &mut scroll,
+            &mut scroll_x,
+            &style,
+            &mut wrap,
+        );
+        assert!(scroll <= 20.0 * lh + 0.01, "scroll {scroll}");
+        assert!(scroll + rect.h >= 23.0 * lh - 0.01, "scroll {scroll}");
+        // A caret far below the view: the set no longer fits, the
+        // primary caret is followed.
+        doc.add_cursor(Pos::new(90, 0), None);
+        doc.set_caret(Pos::new(5, 0), false);
+        scroll = 0.0;
+        ensure_visible(
+            &ui,
+            &doc,
+            rect,
+            &mut scroll,
+            &mut scroll_x,
+            &style,
+            &mut wrap,
+        );
+        assert!(scroll <= 5.0 * lh + 0.01);
+        assert!(scroll + rect.h >= 6.0 * lh - 0.01);
     }
 
     #[test]

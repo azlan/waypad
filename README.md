@@ -65,8 +65,8 @@ middle-drag: one cursor per row, typing edits every row.
 
 Ctrl+U removes the most recently added cursor; the Ctrl+K chord has
 Ctrl+D (skip occurrence), Ctrl+U / Ctrl+L (uppercase / lowercase) and
-Ctrl+K / Ctrl+Backspace (kill to line end / start). Not implemented
-yet: per-cursor independent scrolling.
+Ctrl+K / Ctrl+Backspace (kill to line end / start). The viewport
+tracks every caret, so a newly added cursor is scrolled into view.
 
 ## Keyboard shortcuts
 
