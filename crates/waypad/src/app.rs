@@ -5727,13 +5727,18 @@ mod tests {
     fn tiny_window_renders_without_panic() {
         let store = temp_store("tiny");
         let mut app = App::new(store, false, true, &[]);
-        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 120).unwrap();
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
         let ctx = cairo::Context::new(&surf).unwrap();
-        // Shorter than the scrollbar's 24px minimum grab and than the
-        // fixed chrome: must lay out without panicking.
-        app.draw_frame(&ctx, 300.0, 120.0);
-        app.ui.open_menu = Some("Encoding".into());
-        app.draw_frame(&ctx, 300.0, 120.0);
+        // Sizes below the scrollbar's 24px minimum grab and below the
+        // fixed chrome must lay out without panicking.
+        for w in [40.0, 100.0, 300.0, 800.0] {
+            for h in [30.0, 60.0, 120.0, 600.0] {
+                app.ui.open_menu = None;
+                app.draw_frame(&ctx, w, h);
+                app.ui.open_menu = Some("Encoding".into());
+                app.draw_frame(&ctx, w, h);
+            }
+        }
     }
 
     #[test]
