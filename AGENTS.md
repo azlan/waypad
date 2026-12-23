@@ -193,9 +193,9 @@ comparing buffer content.
 Known gaps / next: full multi-gigabyte editing (needs the editor to
 render from a virtualized view; core now has `probe_file`, the mmap
 byte source + line index, and the windowed `LineView`, with a 512 MB
-preview threshold and a read-only preview path). Syntax highlighting is a hand-written lexer; the user
-suggested tree-sitter as a possible future replacement for accurate,
-incremental highlighting.
+preview threshold and a read-only preview path). Syntax
+highlighting stays a hand-written lexer: accurate enough, and it
+keeps the binary small and startup fast.
 
 ## Shared documents (Tab.doc_id -> DocumentStore)
 
