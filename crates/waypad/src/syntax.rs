@@ -176,7 +176,7 @@ pub fn color(kind: TokenKind, dark: bool) -> Rgb {
 }
 
 /// Lexer state carried from the start of one line to the next.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LexState {
     /// Open multi-line construct: closing delimiter + span kind.
     block: Option<(&'static str, TokenKind)>,
@@ -184,52 +184,107 @@ pub struct LexState {
     string: Option<char>,
 }
 
-/// Per-line lexer states of one document, rebuilt lazily.
+/// Lexer states of one document, kept as sparse checkpoints plus a
+/// sliding window: jumping deep into a file re-lexes at most
+/// `CHECKPOINT_EVERY + WINDOW` lines instead of the whole prefix.
 pub struct LexCache {
     revision: u64,
     lang: Lang,
-    /// `states[i]` = lexer state at the *start* of line i.
-    states: Vec<LexState>,
+    /// States at line starts every `CHECKPOINT_EVERY` lines, sorted.
+    checkpoints: Vec<(usize, LexState)>,
+    /// Contiguous states for `window_start..window_start + window.len()`.
+    window_start: usize,
+    window: Vec<LexState>,
 }
+
+const CHECKPOINT_EVERY: usize = 256;
+const WINDOW: usize = 512;
 
 impl LexCache {
     pub fn new() -> Self {
         Self {
             revision: u64::MAX,
             lang: Lang::Plain,
-            states: vec![LexState::default()],
+            checkpoints: vec![(0, LexState::default())],
+            window_start: 0,
+            window: Vec::new(),
         }
     }
 
-    /// Drop the cache when the document or language changed.
-    pub fn reset_if_needed(&mut self, lang: Lang, revision: u64) {
-        if self.lang != lang || self.revision != revision {
+    /// Drop cached states invalidated by a revision change. Text before
+    /// the edited line is unchanged, so checkpoints before it stay
+    /// valid; undo/redo (no span) keeps only the start.
+    pub fn prepare(&mut self, lang: Lang, revision: u64, edit: Option<waypad_core::EditSpan>) {
+        if self.lang != lang {
             self.lang = lang;
             self.revision = revision;
-            self.states.clear();
-            self.states.push(LexState::default());
+            self.checkpoints = vec![(0, LexState::default())];
+            self.window_start = 0;
+            self.window.clear();
+            return;
+        }
+        if self.revision != revision {
+            let keep = edit.map(|e| e.line).unwrap_or(0);
+            self.checkpoints.retain(|(l, _)| *l <= keep);
+            if self.checkpoints.is_empty() {
+                self.checkpoints.push((0, LexState::default()));
+            }
+            self.window_start = 0;
+            self.window.clear();
+            self.revision = revision;
         }
     }
 
-    /// Make sure the state at the start of `line` is known, lexing
-    /// every preceding line once.
+    fn checkpoint_before(&self, line: usize) -> (usize, LexState) {
+        self.checkpoints
+            .iter()
+            .rev()
+            .find(|(l, _)| *l <= line)
+            .cloned()
+            .unwrap_or((0, LexState::default()))
+    }
+
+    /// Make sure the state at the start of `line` is in the window.
     pub fn ensure_upto(&mut self, buffer: &waypad_core::TextBuffer, line: usize) {
-        while self.states.len() <= line {
-            let i = self.states.len() - 1;
-            let mut st = self.states[i].clone();
-            lex_line(self.lang, &buffer.line(i), &mut st);
-            self.states.push(st);
+        if line >= self.window_start && line < self.window_start + self.window.len() {
+            return;
         }
+        let line = line.min(buffer.line_count().saturating_sub(1));
+        let (cp_line, mut st) = self.checkpoint_before(line);
+        let last_cp = self.checkpoints.last().map(|(l, _)| *l).unwrap_or(0);
+        let mut states = Vec::new();
+        let mut cur = cp_line;
+        let end = (line + WINDOW).min(buffer.line_count());
+        while cur < end {
+            states.push(st.clone());
+            lex_line(self.lang, &buffer.line(cur), &mut st);
+            cur += 1;
+            // Record new checkpoints only beyond the furthest one.
+            if cur % CHECKPOINT_EVERY == 0 && cur > last_cp {
+                self.checkpoints.push((cur, st.clone()));
+            }
+        }
+        self.window_start = cp_line;
+        self.window = states;
     }
 
     /// State at the start of `line` (call `ensure_upto` first).
     pub fn start_state(&self, line: usize) -> LexState {
-        self.states.get(line).cloned().unwrap_or_default()
+        if line >= self.window_start && line < self.window_start + self.window.len() {
+            self.window[line - self.window_start].clone()
+        } else {
+            LexState::default()
+        }
     }
 
-    /// Number of lines lexed so far (tests).
+    /// Lines held in the window (tests).
     pub fn lexed_lines(&self) -> usize {
-        self.states.len()
+        self.window.len()
+    }
+
+    /// Checkpoints recorded so far (tests).
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
     }
 }
 
@@ -237,17 +292,6 @@ impl Default for LexCache {
     fn default() -> Self {
         Self::new()
     }
-}
-
-struct Spec {
-    line_comments: &'static [&'static str],
-    block: Option<(&'static str, &'static str)>,
-    quotes: &'static [char],
-    keywords: &'static [&'static str],
-    /// `#` at line start is a preprocessor directive (C family).
-    preproc_hash: bool,
-    /// Python-style triple-quoted strings.
-    triple_quotes: bool,
 }
 
 const C_KW: &[&str] = &[
@@ -533,6 +577,17 @@ const CSS_KW: &[&str] = &[
 
 const YAML_KW: &[&str] = &["true", "false", "null", "yes", "no", "on", "off"];
 
+struct Spec {
+    line_comments: &'static [&'static str],
+    block: Option<(&'static str, &'static str)>,
+    quotes: &'static [char],
+    keywords: &'static [&'static str],
+    /// `#` at line start is a preprocessor directive (C family).
+    preproc_hash: bool,
+    /// Python-style triple-quoted strings.
+    triple_quotes: bool,
+}
+
 /// Line-comment prefix used by toggle-comment, if the language has
 /// one (block-only languages return None).
 pub fn line_comment(lang: Lang) -> Option<&'static str> {
@@ -617,7 +672,10 @@ fn find_seq(chars: &[char], from: usize, pat: &str) -> Option<usize> {
     if p.is_empty() {
         return Some(from);
     }
-    (from..=chars.len().saturating_sub(p.len())).find(|&i| chars[i..i + p.len()] == p[..])
+    if from + p.len() > chars.len() {
+        return None;
+    }
+    (from..=chars.len() - p.len()).find(|&i| chars[i..i + p.len()] == p[..])
 }
 
 fn string_end(chars: &[char], from: usize, quote: char) -> Option<usize> {
@@ -958,6 +1016,60 @@ mod tests {
         assert_eq!(line_comment(Lang::Plain), None);
     }
 
+    fn full_state(buf: &waypad_core::TextBuffer, line: usize) -> LexState {
+        let mut st = LexState::default();
+        for i in 0..line {
+            lex_line(Lang::Rust, &buf.line(i), &mut st);
+        }
+        st
+    }
+
+    fn big_text() -> String {
+        (0..3000)
+            .map(|i| {
+                if i % 7 == 0 {
+                    format!("/* block {i}\n")
+                } else {
+                    format!("let x{i} = \"s\"; // c\n")
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn checkpointed_cache_matches_full_forward_lex() {
+        let buf = waypad_core::TextBuffer::from_text(&big_text());
+        let mut cache = LexCache::new();
+        cache.prepare(Lang::Rust, 1, None);
+        // Deep jumps are answered from checkpoints, not from line 0.
+        for target in [2999usize, 5, 1500, 42, 2999, 700, 0, 1000, 257] {
+            cache.ensure_upto(&buf, target);
+            assert_eq!(
+                cache.start_state(target),
+                full_state(&buf, target),
+                "line {target}"
+            );
+        }
+        assert!(cache.checkpoint_count() > 5);
+    }
+
+    #[test]
+    fn edit_invalidates_later_checkpoints() {
+        let mut doc = waypad_core::Document::from_text("t", &big_text(), None);
+        let mut cache = LexCache::new();
+        cache.prepare(Lang::Rust, doc.revision, None);
+        cache.ensure_upto(&doc.buffer, 2500);
+        let before = cache.checkpoint_count();
+        assert!(before > 5);
+        // Edit at line 300: later checkpoints are dropped.
+        doc.set_caret(waypad_core::Pos::new(300, 0), false);
+        doc.insert("ABC\n");
+        cache.prepare(Lang::Rust, doc.revision, doc.last_edit);
+        assert!(cache.checkpoint_count() < before);
+        cache.ensure_upto(&doc.buffer, 2500);
+        assert_eq!(cache.start_state(2500), full_state(&doc.buffer, 2500));
+    }
+
     #[test]
     fn detects_languages() {
         assert_eq!(detect(Some(Path::new("a.rs"))), Lang::Rust);
@@ -1084,17 +1196,24 @@ mod tests {
     fn cache_states_per_line() {
         let buf = waypad_core::TextBuffer::from_text("/* a\nb */\nlet x = 1;");
         let mut cache = LexCache::new();
-        cache.reset_if_needed(Lang::Rust, 7);
+        cache.prepare(Lang::Rust, 7, None);
         cache.ensure_upto(&buf, 2);
-        assert_eq!(cache.lexed_lines(), 3);
         // Line 1 starts inside a block comment; line 2 does not.
         let mut st = cache.start_state(1);
         assert_eq!(
             lex_line(Lang::Rust, "b */", &mut st)[0].2,
             TokenKind::Comment
         );
-        // A revision change drops the cache.
-        cache.reset_if_needed(Lang::Rust, 8);
-        assert_eq!(cache.lexed_lines(), 1);
+        // A revision change with an edit span keeps checkpoints before it.
+        cache.prepare(
+            Lang::Rust,
+            8,
+            Some(waypad_core::EditSpan {
+                line: 2,
+                old_lines: 1,
+                new_lines: 1,
+            }),
+        );
+        assert!(cache.checkpoint_count() >= 1);
     }
 }

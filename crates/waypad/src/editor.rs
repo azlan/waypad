@@ -886,7 +886,7 @@ pub fn draw(
         }
         let text_y = y + (m.line_h - m.text_h) / 2.0;
         if let Some(cache) = syn_cache.as_mut() {
-            cache.reset_if_needed(syn_lang, doc.revision);
+            cache.prepare(syn_lang, doc.revision, doc.last_edit);
             cache.ensure_upto(&doc.buffer, line_i);
             let mut st = cache.start_state(line_i);
             for (s, e, kind) in crate::syntax::lex_line(syn_lang, &line, &mut st) {
