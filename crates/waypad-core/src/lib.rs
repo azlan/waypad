@@ -8,6 +8,7 @@
 //! - [`multicursor`]: Sublime-style multiple carets and selections
 
 pub mod buffer;
+pub mod docstore;
 pub mod document;
 pub mod findfiles;
 pub mod largefile;
@@ -19,6 +20,7 @@ pub mod search;
 pub mod session;
 
 pub use buffer::{Pos, TextBuffer};
+pub use docstore::{DocId, DocumentStore};
 pub use document::{
     text_stats, CaseMode, Document, EditSpan, Encoding, LineEnding, Movement, TextStats,
 };
