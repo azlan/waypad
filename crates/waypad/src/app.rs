@@ -2851,9 +2851,13 @@ impl App {
                 if let Some(sb) = self.sidebar.as_mut() {
                     sb.toggle(&d);
                 }
+                // Applied after this frame was drawn: present the new
+                // tree immediately instead of waiting for the release.
+                self.mark_dirty();
             }
             if let Some(p) = open_path {
                 self.open_path(&p);
+                self.mark_dirty();
             }
 
             // ---- layout ----
