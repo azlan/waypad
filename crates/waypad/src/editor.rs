@@ -41,11 +41,16 @@ pub struct Metrics {
 }
 
 pub fn metrics(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> Metrics {
+    metrics_for(ui, doc.len_lines(), rect, style)
+}
+
+/// Metrics for a view that is not backed by a `Document` (mapped file).
+pub fn metrics_for(ui: &Ui, line_count: usize, rect: Rect, style: &EditorStyle) -> Metrics {
     let font_size = style.font_size;
     let text_h = ui.text_height(FontKind::Mono, font_size);
     let line_h = (text_h + 3.0).max(font_size * 1.35);
     let char_w = ui.measure("M", FontKind::Mono, font_size).max(1.0);
-    let digits = doc.len_lines().max(1).to_string().len().max(3);
+    let digits = line_count.max(1).to_string().len().max(3);
     let gutter_w = if style.show_line_numbers {
         digits as f64 * char_w + 16.0
     } else {
@@ -945,6 +950,91 @@ pub fn draw(
     }
 }
 
+/// What a view renders from: an editable document or a mapped
+/// large file (read-only). The renderer below is the first consumer;
+/// the editable path still uses `Document` directly.
+pub enum ViewSource<'a> {
+    Document(&'a Document),
+    Mapped(&'a waypad_core::LineView),
+}
+
+impl ViewSource<'_> {
+    pub fn line_count(&self) -> usize {
+        match self {
+            ViewSource::Document(d) => d.len_lines(),
+            ViewSource::Mapped(v) => v.line_count(),
+        }
+    }
+
+    /// Line text (lossy for mapped raw bytes).
+    pub fn line(&self, i: usize) -> String {
+        match self {
+            ViewSource::Document(d) => d.buffer.line(i).to_string(),
+            ViewSource::Mapped(v) => String::from_utf8_lossy(v.file.line(i)).into_owned(),
+        }
+    }
+}
+
+/// Read-only rendering of a mapped file window: gutter, text and
+/// scrollbar, decoding only the visible lines.
+pub fn draw_mapped(
+    ui: &mut Ui,
+    view: &waypad_core::LineView,
+    rect: Rect,
+    scroll: f64,
+    style: &EditorStyle,
+) {
+    let m = metrics_for(ui, view.line_count(), rect, style);
+    let pal = ui.st.palette;
+    ui.fill(rect, pal.field_bg);
+    ui.fill(Rect::new(rect.x, rect.y, m.gutter_w, rect.h), pal.window);
+    ui.fill(Rect::new(m.text_x - 1.0, rect.y, 1.0, rect.h), pal.border);
+    let content_h = view.line_count() as f64 * m.line_h;
+    let scroll = scroll.clamp(0.0, (content_h - rect.h).max(0.0));
+    let first = (scroll / m.line_h).floor().max(0.0) as usize;
+    let count = (rect.h / m.line_h).ceil() as usize + 1;
+    let _ = ui.ctx.save();
+    ui.ctx.rectangle(m.text_x, rect.y, m.text_w, rect.h);
+    let _ = ui.ctx.clip();
+    for line_i in first..(first + count).min(view.line_count()) {
+        let y = rect.y + line_i as f64 * m.line_h - scroll;
+        let text = expand_tabs(
+            &String::from_utf8_lossy(view.file.line(line_i)),
+            m.tab_width,
+        );
+        ui.text(
+            m.text_x,
+            y + (m.line_h - m.text_h) / 2.0,
+            &text,
+            FontKind::Mono,
+            m.font_size,
+            pal.text,
+        );
+        if style.show_line_numbers {
+            let num = (line_i + 1).to_string();
+            let nw = ui.measure(&num, FontKind::Sans, 12.0);
+            ui.text(
+                m.text_x - 8.0 - nw,
+                y + (m.line_h - 15.0) / 2.0,
+                &num,
+                FontKind::Sans,
+                12.0,
+                pal.text_dim,
+            );
+        }
+    }
+    let _ = ui.ctx.restore();
+    let track = Rect::new(
+        rect.right() - 10.0,
+        rect.y + 2.0,
+        10.0,
+        (rect.h - 4.0).max(1.0),
+    );
+    if let Some(thumb) = thumb_rect(track, rect.h, content_h, scroll) {
+        ui.fill_rrect_rgba(thumb, 3.0, rgba(pal.border_strong, 0.55));
+    }
+}
+
 /// Effect of an editing key the app must perform (needs Wayland or
 /// file dialogs): everything else is handled inside this module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1358,6 +1448,41 @@ mod tests {
         }
         assert_eq!(d.text(), "abc");
         assert_eq!(d.caret, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn mapped_view_renders_offscreen() {
+        let dir = std::env::temp_dir().join(format!("waypad-mapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        let text: String = (0..500).map(|i| format!("mapped line {i}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        let view = waypad_core::LineView::open(&path, 30).unwrap();
+        // ViewSource sees the whole file, not just the window.
+        let src = ViewSource::Mapped(&view);
+        assert_eq!(src.line_count(), 501);
+        assert_eq!(src.line(7), "mapped line 7");
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 500, 300).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let mut st = crate::ui::UiState::new();
+            let mut ui = Ui::new(&ctx, &mut st);
+            draw_mapped(
+                &mut ui,
+                &view,
+                Rect::new(0.0, 0.0, 500.0, 300.0),
+                0.0,
+                &EditorStyle::default(),
+            );
+        }
+        let distinct = {
+            let data = surf.data().unwrap();
+            data.chunks_exact(4)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect::<std::collections::HashSet<_>>()
+        };
+        assert!(distinct.len() > 3, "mapped view should paint text");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
