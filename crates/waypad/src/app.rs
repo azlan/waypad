@@ -6761,7 +6761,13 @@ mod tests {
         let tabs = app.panes[0].tabs.len();
         app.complete_file_choice(moved.clone(), FileMode::SaveAs, Some(at), true);
         assert_eq!(std::fs::read_to_string(&moved).unwrap(), "hi");
-        assert_eq!(app.panes[0].tabs.len(), tabs - 1, "closed after save");
+        // The saved tab closed; a fresh untitled tab takes over when
+        // the pane would otherwise be empty.
+        assert_eq!(
+            app.panes[0].tabs.len(),
+            (tabs - 1).max(1),
+            "closed after save"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7943,12 +7949,13 @@ mod tests {
         let mut app = App::new(store, false, true, &[]);
         let tabs = |app: &App| app.panes[0].tabs.len();
         let start = tabs(&app);
-        // Single (transient) opens reuse one tab.
+        // Single (transient) opens reuse one tab (and the first open
+        // replaces the pristine untitled placeholder).
         app.open_path_as(&dir.join("a.txt"), true);
-        assert_eq!(tabs(&app), start + 1);
+        assert_eq!(tabs(&app), start);
         assert!(app.panes[0].tabs[app.panes[0].active].transient);
         app.open_path_as(&dir.join("b.txt"), true);
-        assert_eq!(tabs(&app), start + 1, "preview tab reused, not stacked");
+        assert_eq!(tabs(&app), start, "preview tab reused, not stacked");
         assert_eq!(
             app.active_doc().unwrap().path.as_deref(),
             Some(dir.join("b.txt").as_path())
@@ -7957,11 +7964,11 @@ mod tests {
         app.open_path_as(&dir.join("b.txt"), false);
         assert!(!app.panes[0].tabs[app.panes[0].active].transient);
         app.open_path_as(&dir.join("a.txt"), true);
-        assert_eq!(tabs(&app), start + 2, "pinned tab is not reused");
+        assert_eq!(tabs(&app), start + 1, "pinned tab is not reused");
         // A dirty preview is never discarded by the next one.
         app.active_doc_mut().unwrap().insert("edit");
         app.open_path_as(&dir.join("c.txt"), true);
-        assert_eq!(tabs(&app), start + 3);
+        assert_eq!(tabs(&app), start + 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
