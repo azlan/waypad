@@ -5370,28 +5370,34 @@ fn draw_find_bar(
             Action::FindNext
         });
     }
+    // Size each checkbox from its measured label (box at +1, text
+    // at +20): fixed widths let "Match case"/"Whole word" overflow
+    // into the next checkbox.
     let mut x = f.right() + 8.0;
+    let w_case = 20.0 + ui.measure("Match case", FontKind::Sans, 13.0);
     ui.checkbox(
         "find_case",
-        Rect::new(x, y, 90.0, 24.0),
+        Rect::new(x, y, w_case, 24.0),
         "Match case",
         &mut find.match_case,
     );
-    x += 92.0;
+    x += w_case + 10.0;
+    let w_word = 20.0 + ui.measure("Whole word", FontKind::Sans, 13.0);
     ui.checkbox(
         "find_word",
-        Rect::new(x, y, 90.0, 24.0),
+        Rect::new(x, y, w_word, 24.0),
         "Whole word",
         &mut find.whole_word,
     );
-    x += 92.0;
+    x += w_word + 10.0;
+    let w_files = 20.0 + ui.measure("In files", FontKind::Sans, 13.0);
     ui.checkbox(
         "find_in_files",
-        Rect::new(x, y, 74.0, 24.0),
+        Rect::new(x, y, w_files, 24.0),
         "In files",
         &mut find.in_files,
     );
-    x += 78.0;
+    x += w_files + 10.0;
     if ui.button("find_prev", Rect::new(x, y, 72.0, 24.0), "Previous", true) {
         actions.push(Action::FindPrev);
     }
@@ -6694,6 +6700,80 @@ mod tests {
         surf.write_to_png(&mut f).unwrap();
         // The find highlights must be in the cache after the draw.
         assert!(!app.find_matches.is_empty(), "expected find highlights");
+    }
+
+    /// Find-bar checkboxes are sized from their measured labels:
+    /// with fixed widths, "Match case"/"Whole word" overflowed into
+    /// the next checkbox (boxes touching the preceding label).
+    /// Pixel check: each box's left edge must clear the previous
+    /// label's measured width plus a gap.
+    #[test]
+    fn find_bar_controls_do_not_overlap() {
+        let store = temp_store("findbar");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("alpha beta\n");
+        app.find.open = true;
+        // Label widths as the draw code measures them.
+        let widths = {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).unwrap();
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let mut st = crate::ui::UiState::new();
+            let ui = Ui::new(&ctx, &mut st);
+            ["Match case", "Whole word"]
+                .iter()
+                .map(|l| ui.measure(l, FontKind::Sans, 13.0))
+                .collect::<Vec<_>>()
+        };
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        surf.flush();
+        // Checkbox squares sit in the find-bar row just below the
+        // editor: rows top+10..top+26 (16px box in a 24px row at +6).
+        let top = app.panes[0].editor_rect.bottom() as i32;
+        let (y0, y1) = (top + 10, top + 26);
+        let data = surf.data().unwrap();
+        let bs = crate::ui::PALETTE_LIGHT.border_strong;
+        let (br, bg, bb) = (
+            (bs.0 * 255.0) as i32,
+            (bs.1 * 255.0) as i32,
+            (bs.2 * 255.0) as i32,
+        );
+        let is_border = |x: i32, y: i32| {
+            let i = ((y * 900 + x) * 4) as usize;
+            (data[i + 2] as i32 - br).abs() < 25
+                && (data[i + 1] as i32 - bg).abs() < 25
+                && (data[i] as i32 - bb).abs() < 25
+        };
+        // Columns whose vertical border run matches a box edge
+        // (rounded corners leave ~10 full-color rows). Cluster
+        // consecutive columns; a new cluster >=20px after the last
+        // box start is the next box (its right edge clusters too).
+        let mut boxes: Vec<i32> = Vec::new();
+        let mut prev = false;
+        for x in 260..750 {
+            let count = (y0..y1).filter(|&y| is_border(x, y)).count();
+            let hit = count >= 9;
+            if hit && !prev && boxes.last().map_or(true, |&b| x - b >= 20) {
+                boxes.push(x);
+            }
+            prev = hit;
+        }
+        assert!(boxes.len() >= 3, "checkbox edges not found: {boxes:?}");
+        for i in 0..2 {
+            let needed = boxes[i] + 19 + widths[i] as i32 + 6;
+            assert!(
+                boxes[i + 1] >= needed,
+                "label {} ({:.0}px) crowds next box: box {} at {}, need >= {}",
+                ["Match case", "Whole word"][i],
+                widths[i],
+                i + 1,
+                boxes[i + 1],
+                needed
+            );
+        }
     }
 
     /// The caret overlay is painted after the whole frame, so it
