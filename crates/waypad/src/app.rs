@@ -2171,29 +2171,24 @@ impl App {
         }
         let case = self.find.match_case;
         let whole = self.find.whole_word;
-        let Some(pane) = self.panes.get_mut(self.active_pane) else {
+        let Some(from) = self
+            .active_doc()
+            .map(|d| match (backwards, d.selection_range()) {
+                (true, Some((lo, _))) => lo,
+                (false, Some((_, hi))) => hi,
+                _ => d.caret,
+            })
+        else {
             return;
         };
-        let ti = pane.active;
-        let Some(tab) = pane.tabs.get_mut(ti) else {
-            return;
-        };
-        let from = if backwards {
-            match tab.doc.selection_range() {
-                Some((lo, _)) => lo,
-                None => tab.doc.caret,
+        let found = self
+            .active_doc()
+            .and_then(|d| waypad_core::search::find(d, &query, case, whole, from, backwards));
+        if let Some((lo, hi)) = found {
+            if let Some(doc) = self.active_doc_mut() {
+                doc.anchor = Some(lo);
+                doc.caret = hi;
             }
-        } else {
-            match tab.doc.selection_range() {
-                Some((_, hi)) => hi,
-                None => tab.doc.caret,
-            }
-        };
-        if let Some((lo, hi)) =
-            waypad_core::search::find(&tab.doc, &query, case, whole, from, backwards)
-        {
-            tab.doc.anchor = Some(lo);
-            tab.doc.caret = hi;
         }
         self.pending_ensure = true;
     }
