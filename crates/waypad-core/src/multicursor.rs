@@ -440,6 +440,9 @@ impl Document {
 
     /// Apply one operation at every cursor as a single undo step.
     pub(crate) fn edit_all(&mut self, kind: EditKind) -> bool {
+        // Undo restores the whole multi-cursor set, not just the
+        // primary caret.
+        self.undo_extras = self.extra_cursors.clone();
         let mut raw: Vec<(bool, Pos, Option<Pos>)> = vec![(true, self.caret, self.anchor)];
         for c in &self.extra_cursors {
             raw.push((false, c.caret, c.anchor));
@@ -555,10 +558,11 @@ mod tests {
         let mut carets = d.all_carets();
         carets.sort();
         assert_eq!(carets, vec![p(0, 2), p(1, 2), p(2, 2)]);
-        // One undo restores everything (and collapses extras).
+        // One undo restores the text and the whole cursor set.
         d.undo();
         assert_eq!(d.text(), "aaa\nbbb\nccc");
-        assert_eq!(d.cursor_count(), 1);
+        assert_eq!(d.cursor_count(), 3);
+        assert_eq!(d.all_carets(), vec![p(0, 1), p(1, 1), p(2, 1)]);
     }
 
     #[test]
@@ -609,6 +613,26 @@ mod tests {
         let mut d = Document::from_text("t", "bar baz bar", None);
         d.set_caret(p(0, 5), false); // inside baz... col 5 = 'a'
         assert!(d.add_next_occurrence() || d.cursor_count() >= 1);
+    }
+
+    #[test]
+    fn undo_restores_multi_cursors() {
+        let mut d = Document::from_text("t", "a a a", None);
+        d.add_cursor(p(0, 2), None);
+        assert_eq!(d.cursor_count(), 2);
+        d.insert("X");
+        assert_eq!(d.text(), "Xa Xa a");
+        assert_eq!(d.cursor_count(), 2);
+        // Undo restores both the text and the cursor set.
+        assert!(d.undo());
+        assert_eq!(d.text(), "a a a");
+        assert_eq!(d.cursor_count(), 2, "multi-cursor preserved on undo");
+        assert_eq!(d.all_carets(), vec![p(0, 0), p(0, 2)]);
+        // Redo puts them back at their post-edit positions.
+        assert!(d.redo());
+        assert_eq!(d.cursor_count(), 2);
+        assert_eq!(d.text(), "Xa Xa a");
+        assert_eq!(d.all_carets(), vec![p(0, 1), p(0, 3)]);
     }
 
     #[test]

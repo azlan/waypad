@@ -299,6 +299,10 @@ struct UndoStep {
     caret_before: Pos,
     anchor_before: Option<Pos>,
     caret_after: Pos,
+    /// Secondary cursors before/after the edit: undo and redo restore
+    /// the multi-cursor set instead of collapsing to one cursor.
+    extras_before: Vec<crate::multicursor::Cursor>,
+    extras_after: Vec<crate::multicursor::Cursor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +360,9 @@ pub struct Document {
     pub(crate) multi_skip: Option<Pos>,
     /// Line span of the last edit (None after undo/redo or load).
     pub last_edit: Option<EditSpan>,
+    /// Secondary cursors captured before a multi-cursor edit, stored
+    /// into its undo step (see `UndoStep::extras_before`).
+    pub(crate) undo_extras: Vec<crate::multicursor::Cursor>,
 }
 
 impl Document {
@@ -383,6 +390,7 @@ impl Document {
             multi_pattern: None,
             multi_skip: None,
             last_edit: None,
+            undo_extras: Vec::new(),
         }
     }
 
@@ -930,6 +938,7 @@ impl Document {
         anchor_before: Option<Pos>,
         edits: Vec<Edit>,
     ) {
+        let extras_before = std::mem::take(&mut self.undo_extras);
         self.dirty = true;
         self.revision += 1;
         self.goal_col = None;
@@ -959,6 +968,7 @@ impl Document {
                             last.removed.push_str(&e.removed);
                         }
                         step.caret_after = self.caret;
+                        step.extras_after = self.extra_cursors.clone();
                         self.mergeable = true;
                         return;
                     }
@@ -970,6 +980,8 @@ impl Document {
             caret_before,
             anchor_before,
             caret_after: self.caret,
+            extras_before,
+            extras_after: self.extra_cursors.clone(),
         });
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
@@ -1016,7 +1028,7 @@ impl Document {
         }
         self.caret = step.caret_before;
         self.anchor = step.anchor_before;
-        self.extra_cursors.clear();
+        self.extra_cursors = step.extras_before.clone();
         self.goal_col = None;
         self.mergeable = false;
         self.dirty = true;
@@ -1037,7 +1049,7 @@ impl Document {
         }
         self.caret = step.caret_after;
         self.anchor = None;
-        self.extra_cursors.clear();
+        self.extra_cursors = step.extras_after.clone();
         self.goal_col = None;
         self.mergeable = false;
         self.dirty = true;
