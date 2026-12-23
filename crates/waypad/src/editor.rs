@@ -692,6 +692,7 @@ pub fn draw(
     syntax: Option<(crate::syntax::Lang, &mut crate::syntax::LexCache)>,
     wrap: &mut WrapCache,
     width: &mut WidthCache,
+    large: bool,
 ) {
     use crate::ui::Rgb;
     let m = metrics(ui, doc, rect, style);
@@ -717,7 +718,7 @@ pub fn draw(
     let all_sel = doc.all_selections();
     let caret_lines: Vec<usize> = doc.all_carets().iter().map(|p| p.line).collect();
     let dark = pal.field_bg.0 + pal.field_bg.1 + pal.field_bg.2 < 1.5;
-    let brackets = if active {
+    let brackets = if active && !large {
         bracket_pair(doc, doc.caret)
     } else {
         None

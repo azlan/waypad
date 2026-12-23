@@ -12,6 +12,10 @@ like familiar editors and Sublime Text.
 
 ## Features
 
+- **Large-file mode** - tabs over 64 MB disable syntax highlighting,
+  bracket matching, word wrap and match collection automatically;
+  above 512 MB files open as a read-only preview that can never be
+  saved over the original.
 - **Persistent buffers** - unsaved edits, carets, selections,
   scroll positions, tab order and the pane layout are all restored
   on the next launch. Backups are written continuously while you

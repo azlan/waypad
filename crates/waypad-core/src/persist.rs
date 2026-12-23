@@ -383,6 +383,7 @@ mod tests {
             id: "buf-1".into(),
             title: "hello".into(),
             caret: (3, 7),
+            readonly: true,
             ..TabSession::default()
         });
         s.recent_files = vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()];
@@ -391,6 +392,7 @@ mod tests {
         assert_eq!(loaded.panes.len(), 2);
         assert_eq!(loaded.layout.leaves(), vec![0, 1]);
         assert_eq!(loaded.panes[1].tabs[0].caret, (3, 7));
+        assert!(loaded.panes[1].tabs[0].readonly);
         assert_eq!(loaded.active_pane, 1);
         assert_eq!(loaded.recent_files.len(), 2);
     }

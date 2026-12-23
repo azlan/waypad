@@ -26,6 +26,9 @@ pub const TAB_H: f64 = 30.0;
 pub const MENU_H: f64 = 26.0;
 pub const TOOLBAR_H: f64 = 30.0;
 pub const TITLE_H: f64 = 32.0;
+/// Above this size a tab runs in "large file" mode: no syntax
+/// highlighting, bracket matching, word wrap or match collection.
+pub const LARGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const STATUS_H: f64 = 24.0;
 pub const SPLIT_GAP: f64 = 8.0;
 
@@ -51,6 +54,8 @@ pub struct Tab {
     pub lang: Option<crate::syntax::Lang>,
     /// Longest line width (horizontal scrollbar).
     pub width: crate::editor::WidthCache,
+    /// Large-file mode (expensive per-frame work disabled).
+    pub large: bool,
 }
 
 impl Tab {
@@ -66,6 +71,7 @@ impl Tab {
             wrap: crate::editor::WrapCache::new(),
             lang: None,
             width: crate::editor::WidthCache::new(),
+            large: false,
         }
     }
 }
@@ -456,6 +462,18 @@ impl App {
             drop_mimes: Vec::new(),
         };
         app.active_pane = app.active_pane.min(app.panes.len() - 1);
+        for pane in &mut app.panes {
+            for tab in &mut pane.tabs {
+                let len = tab
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|md| md.len())
+                    .unwrap_or(0);
+                tab.large = tab.large || len > LARGE_FILE_BYTES || tab.doc.readonly;
+            }
+        }
         // Only the lock owner may reclaim leftovers (base or dead
         // instances); a second instance never touches them.
         if app.session_lock.is_some() {
@@ -510,6 +528,7 @@ impl App {
                 wrap: crate::editor::WrapCache::new(),
                 lang: None,
                 width: crate::editor::WidthCache::new(),
+                large: false,
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -555,9 +574,9 @@ impl App {
         // open a bounded read-only preview instead (see README).
         const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
         const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
-        let preview = std::fs::metadata(path)
-            .map(|m| m.len() > MAX_FILE_BYTES)
-            .unwrap_or(false);
+        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let preview = file_len > MAX_FILE_BYTES;
+        let large = file_len > LARGE_FILE_BYTES;
         let preview_info = if preview {
             waypad_core::probe_file(path).ok()
         } else {
@@ -591,7 +610,9 @@ impl App {
                 let read_only = doc.readonly;
                 let pane = &mut self.panes[self.active_pane];
                 pane.tabs.push(Tab::new(doc));
-                pane.active = pane.tabs.len() - 1;
+                let last = pane.tabs.len() - 1;
+                pane.tabs[last].large = large || read_only;
+                pane.active = last;
                 self.pending_ensure = true;
                 self.session_dirty = true;
                 self.note_recent(path);
@@ -1754,6 +1775,7 @@ impl App {
                             line_ending: le_str(t.doc.line_ending).to_string(),
                             encoding: t.doc.encoding.key().to_string(),
                             language: t.lang.map(|l| l.key().to_string()).unwrap_or_default(),
+                            readonly: t.doc.readonly,
                             bom: t.doc.bom,
                         })
                         .collect(),
@@ -2310,6 +2332,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
     doc.line_ending = parse_le(&ts.line_ending);
     doc.encoding = waypad_core::Encoding::from_key(&ts.encoding);
     doc.bom = ts.bom;
+    doc.readonly = ts.readonly;
     doc.untitled_title = ts.title.clone();
     doc.caret = doc.buffer.clamp(Pos::new(ts.caret.0, ts.caret.1));
     doc.anchor = ts.anchor.map(|(l, c)| doc.buffer.clamp(Pos::new(l, c)));
@@ -2324,6 +2347,7 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         wrap: crate::editor::WrapCache::new(),
         lang: crate::syntax::Lang::from_key(&ts.language),
         width: crate::editor::WidthCache::new(),
+        large: false,
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2344,7 +2368,7 @@ impl App {
             self.find_cache_key = None;
             return;
         };
-        if !self.find.open || self.find.query.is_empty() {
+        if !self.find.open || self.find.query.is_empty() || tab.large {
             self.find_matches.clear();
             self.find_cache_key = None;
             return;
@@ -2634,6 +2658,18 @@ fn draw_pane(
         if !is_current {
             continue;
         }
+        // Large files run without wrap (the row map is O(file) per edit).
+        let large = tab.large;
+        let own_style;
+        let style: &EditorStyle = if large && style.word_wrap {
+            own_style = EditorStyle {
+                word_wrap: false,
+                ..style.clone()
+            };
+            &own_style
+        } else {
+            style
+        };
         editor::clamp_scroll(
             ui,
             &tab.doc,
@@ -2898,9 +2934,12 @@ fn draw_pane(
             }
         }
         let active = is_focused_pane && is_current && !fcx.modal;
-        let lang = tab
-            .lang
-            .unwrap_or_else(|| crate::syntax::detect(tab.doc.path.as_deref()));
+        let lang = if large {
+            crate::syntax::Lang::Plain
+        } else {
+            tab.lang
+                .unwrap_or_else(|| crate::syntax::detect(tab.doc.path.as_deref()))
+        };
         let syn = if lang == crate::syntax::Lang::Plain {
             None
         } else {
@@ -2909,7 +2948,11 @@ fn draw_pane(
         editor::draw(
             ui,
             &tab.doc,
-            if is_focused_pane { find_matches } else { &[] },
+            if is_focused_pane && !large {
+                find_matches
+            } else {
+                &[]
+            },
             editor_rect,
             tab.scroll,
             tab.scroll_x,
@@ -2919,6 +2962,7 @@ fn draw_pane(
             syn,
             &mut tab.wrap,
             &mut tab.width,
+            large,
         );
     }
 }
@@ -3516,6 +3560,9 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     parts.push(doc.line_ending.label().to_string());
     if doc.readonly {
         parts.push("READ-ONLY".to_string());
+    }
+    if tab.large {
+        parts.push("LARGE".to_string());
     }
     let lang = tab
         .lang
@@ -4163,6 +4210,19 @@ mod tests {
         assert_eq!(app.panes[0].tabs[0].doc.text(), "B");
         assert_eq!(app.panes[0].tabs[1].doc.text(), "A");
         assert_eq!(app.panes[0].active, 0);
+    }
+
+    #[test]
+    fn readonly_large_survives_restart() {
+        let store = temp_store("rolarge");
+        let mut app = App::new(store.clone(), false, true, &[]);
+        app.active_doc_mut().unwrap().readonly = true;
+        app.shutdown();
+        drop(app); // release the session lock like process exit
+        let app2 = App::new(store, true, true, &[]);
+        assert!(app2.active_doc().unwrap().readonly);
+        // Read-only tabs always run in large-file mode.
+        assert!(app2.panes[0].tabs[0].large);
     }
 
     #[test]

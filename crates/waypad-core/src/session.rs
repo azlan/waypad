@@ -164,6 +164,8 @@ pub struct TabSession {
     pub encoding: String,
     /// Syntax override ("" = auto detect from the file name).
     pub language: String,
+    /// Bounded preview of a huge file: never editable/saveable.
+    pub readonly: bool,
     pub bom: bool,
 }
 
@@ -182,6 +184,7 @@ impl Default for TabSession {
             line_ending: "lf".into(),
             encoding: "utf-8".into(),
             language: String::new(),
+            readonly: false,
             bom: false,
         }
     }
