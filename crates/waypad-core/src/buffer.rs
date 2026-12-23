@@ -59,6 +59,9 @@ fn advance(start: Pos, text: &str) -> Pos {
 pub struct TextBuffer {
     table: PieceTable,
     lines: PieceLines,
+    /// Char count per line (parallel to `lines`), maintained
+    /// incrementally so line_len/offset/pos_at never materialize text.
+    char_counts: Vec<usize>,
 }
 
 impl Default for TextBuffer {
@@ -75,7 +78,30 @@ impl TextBuffer {
     pub fn from_text(text: &str) -> Self {
         let table = PieceTable::new(Arc::new(text.as_bytes().to_vec()));
         let lines = table.lines();
-        Self { table, lines }
+        let char_counts = (0..lines.line_count())
+            .map(|i| {
+                String::from_utf8_lossy(&lines.line(&table, i))
+                    .chars()
+                    .count()
+            })
+            .collect();
+        Self {
+            table,
+            lines,
+            char_counts,
+        }
+    }
+
+    /// Char count of a line range excluding its trailing newline.
+    fn chars_of(&self, line: usize) -> usize {
+        self.char_counts.get(line).copied().unwrap_or(0)
+    }
+
+    fn prefix_suffix(&self, line: usize, local: usize) -> (usize, usize) {
+        let (ls, le) = self.lines.byte_range(line);
+        let bytes = self.table.range_bytes(ls, le.min(ls + local.max(0)));
+        let prefix = char_len(&String::from_utf8_lossy(&bytes));
+        (prefix, self.chars_of(line).saturating_sub(prefix))
     }
 
     pub fn to_text(&self) -> String {
@@ -95,12 +121,12 @@ impl TextBuffer {
 
     /// Length of a line in chars.
     pub fn line_len(&self, line: usize) -> usize {
-        char_len(&self.line(line))
+        self.chars_of(line)
     }
 
     /// Total number of chars, newlines included.
     pub fn char_count(&self) -> usize {
-        let n: usize = (0..self.line_count()).map(|l| self.line_len(l) + 1).sum();
+        let n: usize = self.char_counts.iter().map(|c| c + 1).sum();
         n.saturating_sub(1)
     }
 
@@ -171,6 +197,22 @@ impl TextBuffer {
             return p;
         }
         let at = self.pos_byte(p);
+        // Char-count bookkeeping for the affected line(s).
+        let line = self.lines.line_at_byte(at);
+        let (ls, _) = self.lines.byte_range(line);
+        let (prefix, suffix) = self.prefix_suffix(line, at - ls);
+        let parts: Vec<&str> = text.split('\n').collect();
+        self.char_counts[line] = prefix + char_len(parts[0]);
+        if parts.len() > 1 {
+            let mut new_counts: Vec<usize> = parts[1..].iter().map(|p| char_len(p)).collect();
+            if let Some(last) = new_counts.last_mut() {
+                *last += suffix;
+            }
+            self.char_counts.splice(line + 1..line + 1, new_counts);
+        } else {
+            // No newline: the line's suffix stays on the same line.
+            self.char_counts[line] += suffix;
+        }
         self.table.insert(at, text);
         self.lines.apply_insert(at, text);
         self.clamp(advance(p, text))
@@ -205,6 +247,14 @@ impl TextBuffer {
         }
         let removed = self.slice(a, b);
         let (sa, sb) = (self.pos_byte(a), self.pos_byte(b));
+        let p = self.lines.line_at_byte(sa);
+        let q = self.lines.line_at_byte(sb);
+        let (pls, _) = self.lines.byte_range(p);
+        let (qls, _) = self.lines.byte_range(q);
+        let (prefix, _) = self.prefix_suffix(p, sa - pls);
+        let (_, suffix) = self.prefix_suffix(q, sb - qls);
+        self.char_counts[p] = prefix + suffix;
+        self.char_counts.drain(p + 1..=q);
         self.table.delete(sa, sb - sa);
         self.lines.apply_delete(sa, sb - sa);
         removed
@@ -213,22 +263,18 @@ impl TextBuffer {
     /// Char offset of `p` from the start of the buffer.
     pub fn offset(&self, p: Pos) -> usize {
         let p = self.clamp(p);
-        let mut n = 0;
-        for i in 0..p.line {
-            n += self.line_len(i) + 1;
-        }
+        let n: usize = self.char_counts[..p.line].iter().map(|c| c + 1).sum();
         n + p.col
     }
 
     /// Inverse of [`TextBuffer::offset`].
     pub fn pos_at(&self, offset: usize) -> Pos {
         let mut left = offset;
-        for i in 0..self.line_count() {
-            let n = self.line_len(i);
-            if left <= n {
+        for (i, c) in self.char_counts.iter().enumerate() {
+            if left <= *c {
                 return Pos::new(i, left);
             }
-            left -= n + 1;
+            left -= c + 1;
         }
         self.doc_end()
     }
@@ -452,6 +498,34 @@ mod tests {
                 model.replace_range(s..e, "");
             }
             assert_eq!(b.to_text(), model);
+        }
+    }
+
+    #[test]
+    fn char_counts_match_materialized_lines() {
+        let mut b = TextBuffer::from_text("héllo\nwörld\n");
+        let mut seed: u64 = 424242;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for _ in 0..120 {
+            if rnd(3) != 0 {
+                let at = b.pos_at(rnd(b.char_count() + 1));
+                b.insert(at, ["é", "x\ny", "\n", "ok"][rnd(4)]);
+            } else if b.char_count() > 0 {
+                let off = rnd(b.char_count());
+                let n = rnd(b.char_count() - off) + 1;
+                let (a, e) = (b.pos_at(off), b.pos_at(off + n));
+                b.delete(a, e);
+            }
+            let text = b.table.text();
+            let expected: Vec<&str> = text.split('\n').collect();
+            assert_eq!(b.line_count(), expected.len());
+            for (i, line) in expected.iter().enumerate() {
+                assert_eq!(b.line_len(i), line.chars().count(), "line {i} of {text:?}");
+            }
+            assert_eq!(b.char_count(), text.chars().count());
         }
     }
 

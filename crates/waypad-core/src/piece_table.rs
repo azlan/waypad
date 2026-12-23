@@ -299,6 +299,11 @@ impl PieceLines {
         self.starts.len()
     }
 
+    /// Index of the line containing byte offset `at`.
+    pub fn line_at_byte(&self, at: usize) -> usize {
+        self.starts.partition_point(|s| *s <= at).saturating_sub(1)
+    }
+
     /// Byte range of a line including its newline (if any).
     pub fn byte_range(&self, line: usize) -> (usize, usize) {
         let s = self.starts.get(line).copied().unwrap_or(self.len);
