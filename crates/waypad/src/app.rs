@@ -4039,8 +4039,9 @@ fn draw_tool_icon(ui: &Ui, icon: ToolIcon, r: Rect, rgb: crate::ui::Rgb) {
     use std::f64::consts::{FRAC_PI_2, TAU};
     let ctx = &ui.ctx;
     let _ = ctx.save();
+    ctx.new_path();
     ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
-    ctx.set_line_width(1.4);
+    ctx.set_line_width(1.25);
     ctx.set_line_cap(cairo::LineCap::Round);
     ctx.set_line_join(cairo::LineJoin::Round);
     let cx = r.x + r.w / 2.0;
@@ -4135,10 +4136,12 @@ fn draw_tool_icon(ui: &Ui, icon: ToolIcon, r: Rect, rgb: crate::ui::Rgb) {
             let _ = ctx.stroke();
         }
         ToolIcon::Find | ToolIcon::Replace => {
-            ctx.arc(cx - 1.0, cy - 1.0, 4.8, 0.0, TAU);
+            ctx.arc(cx - 1.0, cy - 1.0, 4.3, 0.0, TAU);
             let _ = ctx.stroke();
-            ctx.move_to(cx + 2.5, cy + 2.5);
-            ctx.line_to(cx + 6.5, cy + 6.5);
+            // Start outside the rim so the round cap does not poke
+            // through the glass.
+            ctx.move_to(cx + 2.6, cy + 2.6);
+            ctx.line_to(cx + 6.2, cy + 6.2);
             let _ = ctx.stroke();
             if icon == ToolIcon::Replace {
                 // A small right arrow inside the glass: "search and
@@ -4153,10 +4156,10 @@ fn draw_tool_icon(ui: &Ui, icon: ToolIcon, r: Rect, rgb: crate::ui::Rgb) {
             }
         }
         ToolIcon::ZoomIn | ToolIcon::ZoomOut => {
-            ctx.arc(cx - 1.0, cy - 1.0, 4.8, 0.0, TAU);
+            ctx.arc(cx - 1.0, cy - 1.0, 4.3, 0.0, TAU);
             let _ = ctx.stroke();
-            ctx.move_to(cx + 2.5, cy + 2.5);
-            ctx.line_to(cx + 6.5, cy + 6.5);
+            ctx.move_to(cx + 2.6, cy + 2.6);
+            ctx.line_to(cx + 6.2, cy + 6.2);
             let _ = ctx.stroke();
             ctx.move_to(cx - 3.5, cy - 1.0);
             ctx.line_to(cx + 1.5, cy - 1.0);
