@@ -22,7 +22,8 @@ pub mod session;
 pub use buffer::{Pos, TextBuffer};
 pub use docstore::{DocId, DocumentStore};
 pub use document::{
-    text_stats, CaseMode, Document, EditSpan, Encoding, LineEnding, Movement, TextStats,
+    text_stats, CaseMode, Document, EditSpan, Encoding, LineEnding, LineEndingInfo, Movement,
+    TextStats,
 };
 pub use findfiles::{find_in_files, Hit, SearchOptions};
 pub use largefile::{LargeFile, LineIndex, LineView, MappedFile};

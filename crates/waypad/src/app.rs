@@ -171,6 +171,13 @@ pub enum Dialog {
         tab: usize,
         title: String,
     },
+    /// A file was opened with mixed line endings: offer conversion.
+    MixedEndings {
+        pane: usize,
+        tab: usize,
+        info: waypad_core::LineEndingInfo,
+        target: LineEnding,
+    },
 }
 
 /// Floating right-click menu over the editor.
@@ -225,6 +232,7 @@ enum DialogAction {
     DiscardClose(usize, usize),
     DiscardBulk(Option<(usize, usize)>),
     Reload(usize, usize),
+    ConvertEndings(usize, usize, LineEnding),
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +307,7 @@ pub enum Action {
     UpperCase,
     LowerCase,
     SetEncoding(waypad_core::Encoding),
+    SetLineEnding(LineEnding),
 }
 
 struct FrameCtx<'a> {
@@ -669,7 +678,9 @@ impl App {
         match opened {
             Ok(doc) => {
                 let read_only = doc.readonly;
-                let pane = &mut self.panes[self.active_pane];
+                let mixed = doc.mixed_endings;
+                let pane_idx = self.active_pane;
+                let pane = &mut self.panes[pane_idx];
                 pane.tabs.push(Tab::new(doc));
                 let last = pane.tabs.len() - 1;
                 pane.tabs[last].large = large || read_only;
@@ -677,6 +688,18 @@ impl App {
                     pane.tabs[last].preview = waypad_core::LineView::open(path, 1).ok();
                 }
                 pane.active = last;
+                // Offer conversion only for normal-sized, editable
+                // files: prompting a huge file is noise.
+                if let Some(info) = mixed {
+                    if !large && !read_only {
+                        self.dialog = Some(Dialog::MixedEndings {
+                            pane: pane_idx,
+                            tab: last,
+                            info,
+                            target: info.dominant(),
+                        });
+                    }
+                }
                 self.pending_ensure = true;
                 self.session_dirty = true;
                 self.note_recent(path);
@@ -2021,6 +2044,13 @@ impl App {
                 }
                 self.backup_due = true;
             }
+            Action::SetLineEnding(le) => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.set_line_ending(le);
+                }
+                self.backup_due = true;
+                self.session_dirty = true;
+            }
             Action::SetEncoding(enc) => {
                 if let Some(d) = self.active_doc_mut() {
                     d.set_encoding(enc);
@@ -2585,6 +2615,15 @@ impl App {
                 self.reload_tab(p, t);
                 None
             }
+            DialogAction::ConvertEndings(p, t, le) => {
+                self.ui.focus = None;
+                if let Some(tab) = self.panes.get_mut(p).and_then(|x| x.tabs.get_mut(t)) {
+                    tab.doc.set_line_ending(le);
+                }
+                self.backup_due = true;
+                self.session_dirty = true;
+                None
+            }
         };
         for a in actions {
             self.exec_action(a);
@@ -2676,6 +2715,14 @@ impl App {
                     MenuItem::action("Sort Lines Ascending", ""),
                     MenuItem::action("Sort Lines Descending", ""),
                     MenuItem::action("Trim Trailing Whitespace", ""),
+                    MenuItem::sub(
+                        "EOL Conversion",
+                        vec![
+                            MenuItem::action("Unix (LF)", ""),
+                            MenuItem::action("Windows (CRLF)", ""),
+                            MenuItem::action("Macintosh (CR)", ""),
+                        ],
+                    ),
                     MenuItem::sep(),
                     MenuItem::action("Insert Date/Time", "F5"),
                     MenuItem::sep(),
@@ -4349,6 +4396,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
         Dialog::ConfirmClose { title, .. } => (160.0, format!("Save changes to \"{title}\"?")),
         Dialog::ConfirmDiscard { .. } => (160.0, "Discard unsaved changes?".into()),
         Dialog::ConfirmReload { title, .. } => (160.0, format!("Reload \"{title}\"?")),
+        Dialog::MixedEndings { .. } => (170.0, "Mixed line endings detected".into()),
     };
     let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     ui.panel_shadow(r, 8.0);
@@ -4480,6 +4528,43 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
                 "dlg_cancel",
                 Rect::new(r.right() - 100.0, r.bottom() - 42.0, 80.0, 26.0),
                 "Cancel",
+                true,
+            ) {
+                close = true;
+            }
+        }
+        Dialog::MixedEndings {
+            pane,
+            tab,
+            info,
+            target,
+        } => {
+            let mut y = r.y + 18.0;
+            for line in wrap_text(
+                ui,
+                &format!(
+                    "This file mixes line endings: {} Windows (CRLF), {} Unix (LF), {} Macintosh (CR).",
+                    info.crlf, info.lf, info.cr
+                ),
+                FontKind::Sans,
+                13.0,
+                dw - 40.0,
+            ) {
+                ui.text(r.x + 20.0, y, &line, FontKind::Sans, 13.0, ui.st.palette.text_dim);
+                y += 20.0;
+            }
+            if ui.button(
+                "dlg_convert",
+                Rect::new(r.right() - 300.0, r.bottom() - 42.0, 160.0, 26.0),
+                &format!("Convert to {}", target.label()),
+                true,
+            ) {
+                action = DialogAction::ConvertEndings(*pane, *tab, *target);
+            }
+            if ui.button(
+                "dlg_keep",
+                Rect::new(r.right() - 130.0, r.bottom() - 42.0, 110.0, 26.0),
+                "Keep as is",
                 true,
             ) {
                 close = true;

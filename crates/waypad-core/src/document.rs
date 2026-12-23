@@ -198,6 +198,47 @@ impl LineEnding {
     }
 }
 
+/// Counts of each line-ending style found in a text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineEndingInfo {
+    pub lf: usize,
+    pub crlf: usize,
+    pub cr: usize,
+}
+
+impl LineEndingInfo {
+    pub fn analyze(text: &str) -> Self {
+        let crlf = text.matches("\r\n").count();
+        let cr = text.matches('\r').count().saturating_sub(crlf);
+        let lf = text.matches('\n').count().saturating_sub(crlf);
+        Self { lf, crlf, cr }
+    }
+
+    /// More than one style present.
+    pub fn is_mixed(&self) -> bool {
+        [self.lf, self.crlf, self.cr]
+            .iter()
+            .filter(|n| **n > 0)
+            .count()
+            > 1
+    }
+
+    /// The most frequent style (ties prefer CRLF, then LF).
+    pub fn dominant(&self) -> LineEnding {
+        if self.crlf >= self.lf && self.crlf >= self.cr && self.crlf > 0 {
+            LineEnding::Crlf
+        } else if self.lf >= self.cr && self.lf > 0 {
+            LineEnding::Lf
+        } else {
+            LineEnding::Cr
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.lf + self.crlf + self.cr
+    }
+}
+
 /// Simple document statistics (shown by the Statistics dialog).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextStats {
@@ -294,6 +335,8 @@ pub struct Document {
     pub revision: u64,
     /// Edits are blocked (large-file preview).
     pub readonly: bool,
+    /// Set when the file on disk had mixed line endings at load.
+    pub mixed_endings: Option<LineEndingInfo>,
     /// Preferred column kept by vertical movement.
     goal_col: Option<usize>,
     undo: Vec<UndoStep>,
@@ -326,6 +369,7 @@ impl Document {
             untitled_title: title.into(),
             revision: 0,
             readonly: false,
+            mixed_endings: None,
             goal_col: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -351,12 +395,14 @@ impl Document {
         let (encoding, bom) = Encoding::detect(&bytes);
         let text = encoding.decode(&bytes);
         let le = LineEnding::detect(&text);
+        let info = LineEndingInfo::analyze(&text);
         let mut doc = Self::new_untitled(id, "new");
         doc.buffer = TextBuffer::from_text(&le.normalize(&text));
         doc.path = Some(path.to_path_buf());
         doc.line_ending = le;
         doc.encoding = encoding;
         doc.bom = bom;
+        doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
         Ok(doc)
     }
 
@@ -488,6 +534,7 @@ impl Document {
         let (encoding, bom) = Encoding::detect(&bytes);
         let text = encoding.decode(&bytes);
         let le = LineEnding::detect(&text);
+        let info = LineEndingInfo::analyze(&text);
         let caret = self.caret;
         self.buffer = TextBuffer::from_text(&le.normalize(&text));
         self.encoding = encoding;
@@ -495,6 +542,7 @@ impl Document {
         self.line_ending = le;
         self.caret = self.buffer.clamp(caret);
         self.anchor = None;
+        self.mixed_endings = if info.is_mixed() { Some(info) } else { None };
         self.extra_cursors.clear();
         self.undo.clear();
         self.redo.clear();
@@ -508,6 +556,17 @@ impl Document {
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
         self.path = Some(path.to_path_buf());
         self.save()
+    }
+
+    /// Convert the stored line ending (marks the document modified;
+    /// bytes are rewritten on save).
+    pub fn set_line_ending(&mut self, le: LineEnding) {
+        if self.line_ending != le {
+            self.line_ending = le;
+            self.mixed_endings = None;
+            self.dirty = true;
+            self.revision += 1;
+        }
     }
 
     /// Re-encode the document (the text stays the same; bytes on disk
@@ -1405,6 +1464,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "x");
         assert_eq!(d.path.as_deref(), Some(orig.as_path()));
         assert!(d.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_line_endings() {
+        let info = LineEndingInfo::analyze("a\r\nb\nc\r\nd\re");
+        assert_eq!(
+            info,
+            LineEndingInfo {
+                lf: 1,
+                crlf: 2,
+                cr: 1
+            }
+        );
+        assert!(info.is_mixed());
+        assert_eq!(info.dominant(), LineEnding::Crlf);
+        assert_eq!(info.total(), 4);
+        let pure = LineEndingInfo::analyze("a\nb\nc");
+        assert!(!pure.is_mixed());
+        assert_eq!(pure.dominant(), LineEnding::Lf);
+        let cr = LineEndingInfo::analyze("a\rb");
+        assert_eq!(cr.dominant(), LineEnding::Cr);
+        // A document opened from a mixed file reports it and can convert.
+        let dir = std::env::temp_dir().join(format!("waypad-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.txt");
+        std::fs::write(&path, "a\r\nb\nc\r\n").unwrap();
+        let mut d = Document::open("m", &path).unwrap();
+        assert!(d.mixed_endings.is_some());
+        assert_eq!(d.line_ending, LineEnding::Crlf);
+        d.set_line_ending(LineEnding::Lf);
+        assert!(d.mixed_endings.is_none());
+        assert!(d.dirty);
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\nc\n");
+        let d2 = Document::open("m2", &path).unwrap();
+        assert!(d2.mixed_endings.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
