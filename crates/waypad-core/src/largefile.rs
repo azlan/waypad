@@ -82,6 +82,18 @@ impl Drop for MappedFile {
     }
 }
 
+impl crate::piece_table::ByteSource for MappedFile {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn slice(&self, start: usize, end: usize) -> &[u8] {
+        let s = start.min(self.len);
+        let e = end.min(self.len).max(s);
+        &self[s..e]
+    }
+}
+
 /// Byte offset of every line start (`starts[0] == 0`).
 #[derive(Clone, Debug, Default)]
 pub struct LineIndex {

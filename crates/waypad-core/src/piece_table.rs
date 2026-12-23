@@ -1,0 +1,299 @@
+//! Piece table: editable text over an immutable byte source.
+//!
+//! The original bytes are never copied or mutated (a memory-mapped
+//! large file plugs in as a [`ByteSource`]); edits append to a small
+//! in-memory buffer and are represented as pieces pointing into
+//! either buffer. This is the storage model that will let a
+//! multi-gigabyte document be edited without loading it into RAM.
+
+use std::sync::Arc;
+
+/// Random-access immutable bytes (a mapped file, a vec, ...).
+pub trait ByteSource: Send + Sync {
+    fn len(&self) -> usize;
+    fn slice(&self, start: usize, end: usize) -> &[u8];
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl ByteSource for Vec<u8> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn slice(&self, start: usize, end: usize) -> &[u8] {
+        &self[start.min(self.len())..end.min(self.len())]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Buf {
+    Original,
+    Add,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    buf: Buf,
+    start: usize,
+    len: usize,
+}
+
+pub struct PieceTable {
+    original: Arc<dyn ByteSource>,
+    add: Vec<u8>,
+    pieces: Vec<Piece>,
+    len: usize,
+}
+
+impl PieceTable {
+    pub fn new(original: Arc<dyn ByteSource>) -> Self {
+        let n = original.len();
+        let pieces = if n == 0 {
+            Vec::new()
+        } else {
+            vec![Piece {
+                buf: Buf::Original,
+                start: 0,
+                len: n,
+            }]
+        };
+        Self {
+            original,
+            add: Vec::new(),
+            pieces,
+            len: n,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of pieces (fragmentation; tests and diagnostics).
+    pub fn piece_count(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn piece_bytes(&self, p: &Piece) -> &[u8] {
+        match p.buf {
+            Buf::Original => self.original.slice(p.start, p.start + p.len),
+            Buf::Add => &self.add[p.start..p.start + p.len],
+        }
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        for p in &self.pieces {
+            out.extend_from_slice(self.piece_bytes(p));
+        }
+        out
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes()).into_owned()
+    }
+
+    /// `(piece index, offset inside it)` for a global offset.
+    fn locate(&self, at: usize) -> (usize, usize) {
+        let mut rem = at;
+        for (i, p) in self.pieces.iter().enumerate() {
+            if rem <= p.len {
+                return (i, rem);
+            }
+            rem -= p.len;
+        }
+        (
+            self.pieces.len().saturating_sub(1),
+            self.pieces.last().map(|p| p.len).unwrap_or(0),
+        )
+    }
+
+    /// Index of the piece containing `at` (or `pieces.len()` at the end).
+    fn piece_at(&self, at: usize) -> usize {
+        if at >= self.len {
+            return self.pieces.len();
+        }
+        let mut rem = at;
+        for (i, p) in self.pieces.iter().enumerate() {
+            if rem < p.len {
+                return i;
+            }
+            rem -= p.len;
+        }
+        self.pieces.len()
+    }
+
+    /// Make `at` a piece boundary (splitting a piece if needed).
+    fn split_at(&mut self, at: usize) {
+        if at == 0 || at >= self.len {
+            return;
+        }
+        let (i, off) = self.locate(at);
+        let p = self.pieces[i];
+        if off == 0 || off == p.len {
+            return;
+        }
+        self.pieces[i].len = off;
+        self.pieces.insert(
+            i + 1,
+            Piece {
+                buf: p.buf,
+                start: p.start + off,
+                len: p.len - off,
+            },
+        );
+    }
+
+    pub fn insert(&mut self, at: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let at = at.min(self.len);
+        self.split_at(at);
+        let start = self.add.len();
+        self.add.extend_from_slice(text.as_bytes());
+        let idx = self.piece_at(at);
+        self.pieces.insert(
+            idx,
+            Piece {
+                buf: Buf::Add,
+                start,
+                len: text.len(),
+            },
+        );
+        self.len += text.len();
+        self.coalesce(idx);
+    }
+
+    pub fn delete(&mut self, at: usize, len: usize) {
+        let at = at.min(self.len);
+        let len = len.min(self.len - at);
+        if len == 0 {
+            return;
+        }
+        self.split_at(at);
+        self.split_at(at + len);
+        let mut i = self.piece_at(at);
+        let mut rem = len;
+        while rem > 0 && i < self.pieces.len() {
+            let plen = self.pieces[i].len;
+            if plen <= rem {
+                self.pieces.remove(i);
+                rem -= plen;
+            } else {
+                self.pieces[i].start += rem;
+                self.pieces[i].len -= rem;
+                rem = 0;
+            }
+        }
+        self.len -= len;
+        if self.pieces.is_empty() {
+            self.pieces.clear();
+        }
+    }
+
+    pub fn insert_str(&mut self, at: usize, text: &str) {
+        self.insert(at, text);
+    }
+
+    /// Merge adjacent pieces from the same buffer when contiguous.
+    fn coalesce(&mut self, at: usize) {
+        if at > 0 && at < self.pieces.len() {
+            let (a, b) = (self.pieces[at - 1], self.pieces[at]);
+            if a.buf == b.buf && a.start + a.len == b.start {
+                self.pieces[at - 1].len += b.len;
+                self.pieces.remove(at);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(text: &str) -> PieceTable {
+        PieceTable::new(Arc::new(text.as_bytes().to_vec()))
+    }
+
+    #[test]
+    fn insert_and_delete() {
+        let mut t = table("hello world");
+        assert_eq!(t.len(), 11);
+        t.insert(5, ",");
+        assert_eq!(t.text(), "hello, world");
+        t.delete(0, 7);
+        assert_eq!(t.text(), "world");
+        t.insert(0, "big ");
+        assert_eq!(t.text(), "big world");
+        t.delete(0, t.len());
+        assert!(t.is_empty());
+        t.insert(0, "back");
+        assert_eq!(t.text(), "back");
+    }
+
+    #[test]
+    fn empty_source() {
+        let mut t = table("");
+        assert!(t.is_empty());
+        t.insert(0, "abc");
+        assert_eq!(t.text(), "abc");
+        assert_eq!(t.piece_count(), 1);
+    }
+
+    #[test]
+    fn random_ops_match_string_model() {
+        let base = "the quick brown fox jumps over the lazy dog";
+        let mut t = table(base);
+        let mut model = base.to_string();
+        let mut seed: u64 = 0x2545F4914F6CDD1D;
+        let mut rnd = |n: usize| -> usize {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for step in 0..300 {
+            if model.is_empty() || rnd(3) != 0 {
+                let at = rnd(model.len() + 1);
+                let word = ["a", "XY", "hello", " ", "\\n", "zz"][rnd(6)];
+                t.insert(at, word);
+                model.insert_str(at, word);
+            } else {
+                let at = rnd(model.len());
+                let n = rnd(model.len() - at) + 1;
+                t.delete(at, n);
+                model.replace_range(at..at + n, "");
+            }
+            assert_eq!(t.text(), model, "step {step}");
+            assert_eq!(t.len(), model.len(), "step {step}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_over_a_mapped_file() {
+        let dir = std::env::temp_dir().join(format!("waypad-pt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("src.txt");
+        std::fs::write(&path, "mapped content\\nsecond line\\n").unwrap();
+        let map = crate::largefile::MappedFile::open(&path).unwrap();
+        let mut t = PieceTable::new(Arc::new(map));
+        assert_eq!(t.text(), "mapped content\\nsecond line\\n");
+        t.insert(14, " EDITED");
+        assert_eq!(t.text(), "mapped content EDITED\\nsecond line\\n");
+        t.delete(0, 7);
+        assert_eq!(t.text(), "content EDITED\\nsecond line\\n");
+        // The original mapping is untouched.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "mapped content\\nsecond line\\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
