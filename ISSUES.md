@@ -278,3 +278,9 @@ invariants plus exact undo/redo restoration. Findings fixed so far:
     seed 36 undo fuzzing). Added `tests/fuzz_formats.rs` (encodings,
     BOM, mixed endings, mapped vs normal open/save equivalence) and
     expanded `tests/fuzz_ops.rs` seeds.
+
+- [x] Tab/Shift+Tab on a line selection no longer drops the selection
+  or leaves the caret at the start of the last edited line: indent
+  shifts every affected endpoint by a tab stop, unindent subtracts the
+  removed whitespace per line and keeps the selected range, with undo
+  redo state synced.

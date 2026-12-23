@@ -1779,12 +1779,29 @@ impl Document {
         }
         let tw = tab_width.max(1);
         let (lo, hi) = self.affected_lines();
+        let caret = self.caret;
+        let anchor = self.anchor;
+        let mut changed = false;
+        let pad = " ".repeat(tw);
         for line in (lo..=hi).rev() {
             if self.buffer.line(line).trim().is_empty() {
                 continue;
             }
             let at = Pos::new(line, 0);
-            self.replace_range(at, at, &" ".repeat(tw));
+            self.replace_range(at, at, &pad);
+            changed = true;
+        }
+        if changed {
+            let adjust = |p: Pos, buf: &TextBuffer| {
+                if p.line >= lo && p.line <= hi && !buf.line(p.line).trim().is_empty() {
+                    Pos::new(p.line, p.col + tw).min(buf.line_end(p.line))
+                } else {
+                    p
+                }
+            };
+            self.caret = adjust(caret, &self.buffer);
+            self.anchor = anchor.map(|a| adjust(a, &self.buffer));
+            self.sync_last_undo_after();
         }
         self.mergeable = false;
     }
@@ -1798,7 +1815,8 @@ impl Document {
         let tw = tab_width.max(1);
         let (lo, hi) = self.affected_lines();
         let caret = self.caret;
-        let mut caret_removed = 0usize;
+        let anchor = self.anchor;
+        let mut removed = vec![0usize; hi.saturating_sub(lo) + 1];
         let mut changed = false;
         for line in (lo..=hi).rev() {
             let text = self.buffer.line(line).to_string();
@@ -1814,17 +1832,23 @@ impl Document {
                 }
             }
             if n > 0 {
-                if line == caret.line {
-                    caret_removed = n;
-                }
+                removed[line - lo] = n;
                 self.replace_range(Pos::new(line, 0), Pos::new(line, n), "");
                 changed = true;
             }
         }
-        self.caret = self
-            .buffer
-            .clamp(Pos::new(caret.line, caret.col.saturating_sub(caret_removed)));
         if changed {
+            let adjust = |p: Pos| {
+                let rem = if p.line >= lo && p.line <= hi {
+                    removed.get(p.line - lo).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                self.buffer
+                    .clamp(Pos::new(p.line, p.col.saturating_sub(rem)))
+            };
+            self.caret = adjust(caret);
+            self.anchor = anchor.map(adjust);
             self.sync_last_undo_after();
         }
         self.mergeable = false;
@@ -3291,10 +3315,20 @@ mod tests {
         d.set_caret(Pos::new(1, 1), true);
         d.indent_lines(4);
         assert_eq!(d.text(), "    a\n    b\nc");
+        assert_eq!(
+            d.selection_range(),
+            Some((Pos::new(0, 4), Pos::new(1, 5))),
+            "indent keeps the selection over the indented lines"
+        );
         d.set_caret(Pos::new(0, 0), false);
         d.set_caret(Pos::new(1, 1), true);
         d.unindent_lines(4);
         assert_eq!(d.text(), "a\nb\nc");
+        assert_eq!(
+            d.selection_range(),
+            Some((Pos::new(0, 0), Pos::new(1, 0))),
+            "unindent keeps the selection adjusted"
+        );
         // A selection ending at column 0 does not include that line
         // (same rule as comment toggling).
         let mut d = doc("a\nb");
