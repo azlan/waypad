@@ -48,13 +48,26 @@ use waypad_core::{Paths, Pos, Store};
 // ---------------------------------------------------------------- SHM pool
 
 struct PoolData {
-    file: File,
+    /// Both buffers, mapped: frames are drawn straight into the
+    /// shared memory (no per-frame surface clear or row copies).
+    map: *mut u8,
+    map_len: usize,
     pool: wl_shm_pool::WlShmPool,
     buffers: [wl_buffer::WlBuffer; 2],
     busy: [bool; 2],
     w: u32,
     h: u32,
     gen: usize,
+}
+
+impl Drop for PoolData {
+    fn drop(&mut self) {
+        // The cairo surfaces over this mapping are short-lived
+        // locals, so nothing references it by the time the pool goes.
+        unsafe {
+            libc::munmap(self.map as *mut libc::c_void, self.map_len);
+        }
+    }
 }
 
 struct Kbd {
@@ -169,6 +182,10 @@ pub struct App {
     pub last_click: Option<(Instant, f64, f64)>,
     pub blink_visible: bool,
     pub blink_last: Instant,
+    /// Keyboard activation (xdg-toplevel "activated" state). The
+    /// caret blinks only while the window is active, so an unfocused
+    /// or minimized window sleeps instead of repainting twice a second.
+    pub activated: bool,
     pub repeat: Option<KeyRepeat>,
     pub file_counter: usize,
     // editor/app state shared with app.rs
@@ -220,7 +237,7 @@ impl App {
     /// autosave) or -1 when nothing is pending.
     pub fn next_timeout_ms(&self) -> i32 {
         let mut t: i64 = 1_000_000;
-        if self.ui.focus.is_none() && self.dialog.is_none() {
+        if self.activated && self.ui.focus.is_none() && self.dialog.is_none() {
             let elapsed = self.blink_last.elapsed().as_millis() as i64;
             t = t.min((530 - elapsed).clamp(0, 530));
         }
@@ -241,7 +258,8 @@ impl App {
 
     /// Run due timer work: caret blink toggle, key repeat, autosave.
     pub fn tick(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
-        if self.ui.focus.is_none()
+        if self.activated
+            && self.ui.focus.is_none()
             && self.dialog.is_none()
             && self.blink_last.elapsed() >= Duration::from_millis(530)
         {
@@ -418,8 +436,27 @@ impl App {
                 1
             }
         };
-        let mut img = match cairo::ImageSurface::create(cairo::Format::ARgb32, bw as i32, bh as i32)
-        {
+        let (base, buffer) = {
+            let Some(pool) = self.pool.as_ref() else {
+                return false;
+            };
+            let one = (bw * bh * 4) as usize;
+            (
+                unsafe { pool.map.add(idx * one) },
+                pool.buffers[idx].clone(),
+            )
+        };
+        // Draw straight into the released SHM buffer: no full-window
+        // clear and no copy into the pool afterwards.
+        let img = match unsafe {
+            cairo::ImageSurface::create_for_data_unsafe(
+                base,
+                cairo::Format::ARgb32,
+                bw as i32,
+                bh as i32,
+                (bw * 4) as i32,
+            )
+        } {
             Ok(s) => s,
             Err(_) => return false,
         };
@@ -431,20 +468,10 @@ impl App {
             self.dirty = false;
             self.draw_frame(&ctx, self.size.0 as f64, self.size.1 as f64);
         }
+        drop(img);
         let Some(pool) = self.pool.as_mut() else {
             return false;
         };
-        let stride = img.stride() as usize;
-        let row_bytes = bw as usize * 4;
-        if let Ok(data) = img.data() {
-            for yy in 0..bh as usize {
-                let off = (idx * bw as usize * bh as usize * 4 + yy * row_bytes) as u64;
-                let _ = pool
-                    .file
-                    .write_all_at(&data[yy * stride..yy * stride + row_bytes], off);
-            }
-        }
-        let buffer = pool.buffers[idx].clone();
         pool.busy[idx] = true;
         let surface = self.surface.as_ref().unwrap().clone();
         if self.applied_scale != self.scale {
@@ -482,6 +509,20 @@ impl App {
         if file.set_len(one * 2).is_err() {
             return;
         }
+        let map_len = (one * 2) as usize;
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                0,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            return;
+        }
         let pool = shm.create_pool(file.as_fd(), (one * 2) as i32, qh, ());
         let gen = self.next_pool_gen;
         self.next_pool_gen = (self.next_pool_gen + 1) % 1024;
@@ -498,7 +539,8 @@ impl App {
         };
         let buffers = [mk(qh, 0, gen * 2), mk(qh, one as i32, gen * 2 + 1)];
         self.pool = Some(PoolData {
-            file,
+            map: map as *mut u8,
+            map_len,
             pool,
             buffers,
             busy: [false, false],
@@ -960,6 +1002,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 height,
                 states,
             } => {
+                // 4 = activated (the caret only blinks while active).
+                let activated = states.iter().any(|s| *s == 4);
+                if activated != state.activated {
+                    state.activated = activated;
+                    // Steady caret while inactive; the switch itself
+                    // needs one repaint.
+                    state.blink_visible = true;
+                    state.blink_last = Instant::now();
+                    state.dirty = true;
+                }
                 let maximized = states.iter().any(|s| *s == 1);
                 if width > 0 && height > 0 {
                     state.size = (width as u32, height as u32);

@@ -534,6 +534,7 @@ impl App {
             last_click: None,
             blink_visible: true,
             blink_last: Instant::now(),
+            activated: true,
             repeat: None,
             file_counter: 0,
             normal_size,
