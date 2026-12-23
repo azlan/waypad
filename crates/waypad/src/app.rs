@@ -263,6 +263,7 @@ pub enum Action {
     ReorderTab(usize, usize, usize),
     OpenRecent(usize),
     Reload,
+    ReopenClosedTab,
     CloseOthers(usize, usize),
     CloseAllTabs,
     MoveTabFrom(usize, usize),
@@ -489,6 +490,8 @@ impl App {
             sb_drag: None,
             ctx_menu: None,
             recent_files,
+            closed_tabs: Vec::new(),
+            closed_cap: 20,
             find_matches: Vec::new(),
             find_cache_key: None,
             drop_offer: None,
@@ -815,8 +818,13 @@ impl App {
             return;
         }
         let tab = self.panes[pane_idx].tabs.remove(tab_idx);
-        if let Some(b) = tab.backup {
-            let _ = self.store.remove_backup(&b);
+        // Keep it for Ctrl+Shift+T (its backup file stays until the
+        // entry is evicted from the history).
+        self.closed_tabs.push(tab);
+        while self.closed_tabs.len() > self.closed_cap {
+            if let Some(b) = self.closed_tabs.remove(0).backup {
+                let _ = self.store.remove_backup(&b);
+            }
         }
         self.session_dirty = true;
         let pane = &mut self.panes[pane_idx];
@@ -1187,6 +1195,10 @@ impl App {
                 s if s == KEY_w => {
                     let t = self.panes[self.active_pane].active;
                     self.request_close_tab(self.active_pane, t);
+                    return;
+                }
+                s if s == KEY_t && shift => {
+                    self.exec_action(Action::ReopenClosedTab);
                     return;
                 }
                 s if s == KEY_q => {
@@ -1672,6 +1684,16 @@ impl App {
                             text: p,
                         });
                     }
+                }
+            }
+            Action::ReopenClosedTab => {
+                if let Some(tab) = self.closed_tabs.pop() {
+                    let pane = &mut self.panes[self.active_pane];
+                    pane.tabs.push(tab);
+                    pane.active = pane.tabs.len() - 1;
+                    self.pending_ensure = true;
+                    self.session_dirty = true;
+                    self.backup_due = true;
                 }
             }
             Action::Reload => {
@@ -2450,6 +2472,7 @@ impl App {
                         MenuItem::action("Reload from Disk", ""),
                         MenuItem::sep(),
                         MenuItem::action("Close Tab", "Ctrl+W"),
+                        MenuItem::action("Reopen Closed Tab", "Ctrl+Shift+T"),
                     ];
                     if !self.recent_files.is_empty() {
                         items.push(MenuItem::sep());
@@ -4005,6 +4028,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("File", "Save As...") => Action::SaveAs,
         ("File", "Reload from Disk") => Action::Reload,
         ("File", "Close Tab") => Action::CloseActiveTab,
+        ("File", "Reopen Closed Tab") => Action::ReopenClosedTab,
         ("File", "Exit") => Action::Quit,
         ("Edit", "Undo") => Action::Undo,
         ("Edit", "Redo") => Action::Redo,
@@ -4668,6 +4692,24 @@ mod tests {
         assert_eq!(doc.text(), "new content");
         assert!(!doc.dirty);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_closed_tab() {
+        let store = temp_store("reopen");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("keep me");
+        app.close_tab_now(0, 0);
+        // The pane got a fresh buffer, the old one is in the history.
+        assert_eq!(app.panes[0].tabs.len(), 1);
+        assert_ne!(app.active_doc().unwrap().text(), "keep me");
+        app.exec_action(Action::ReopenClosedTab);
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.text(), "keep me");
+        assert!(doc.dirty);
+        // History is consumed.
+        app.exec_action(Action::ReopenClosedTab);
+        assert!(app.closed_tabs.is_empty() || app.panes[0].tabs.len() <= 2);
     }
 
     #[test]

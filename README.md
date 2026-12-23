@@ -81,6 +81,7 @@ tracks every caret, so a newly added cursor is scrolled into view.
 | Ctrl+N / Ctrl+O | new tab / open file |
 | Ctrl+S / Ctrl+Shift+S | save / save as |
 | Ctrl+W | close tab |
+| Ctrl+Shift+T | reopen closed tab |
 | Ctrl+Q | quit |
 | Ctrl+Z / Ctrl+Y | undo / redo |
 | Ctrl+X / Ctrl+C / Ctrl+V | cut / copy / paste |

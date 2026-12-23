@@ -188,6 +188,10 @@ pub struct App {
     pub ctx_menu: Option<CtxMenu>,
     /// Recently opened/saved paths, newest first.
     pub recent_files: Vec<String>,
+    /// Closed tabs, newest last (Ctrl+Shift+T brings them back).
+    pub closed_tabs: Vec<app::Tab>,
+    /// Cap of the reopen history.
+    pub closed_cap: usize,
     /// Drag-and-drop file offer (text/uri-list).
     drop_offer: Option<wl_data_offer::WlDataOffer>,
     drop_mimes: Vec<String>,
