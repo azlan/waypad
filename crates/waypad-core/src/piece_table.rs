@@ -94,6 +94,38 @@ impl PieceTable {
         out
     }
 
+    /// Write the text piece by piece (never materializing it).
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        for p in &self.pieces {
+            w.write_all(self.piece_bytes(p))?;
+        }
+        Ok(())
+    }
+
+    /// Write the text with every `\n` replaced by `nl` (streamed).
+    pub fn write_with_newline(
+        &self,
+        w: &mut impl std::io::Write,
+        nl: &[u8],
+    ) -> std::io::Result<()> {
+        if nl == b"\n" {
+            return self.write_to(w);
+        }
+        for p in &self.pieces {
+            let bytes = self.piece_bytes(p);
+            let mut start = 0;
+            for (i, b) in bytes.iter().enumerate() {
+                if *b == b'\n' {
+                    w.write_all(&bytes[start..i])?;
+                    w.write_all(nl)?;
+                    start = i + 1;
+                }
+            }
+            w.write_all(&bytes[start..])?;
+        }
+        Ok(())
+    }
+
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.bytes()).into_owned()
     }
@@ -386,6 +418,21 @@ mod tests {
             assert_eq!(t.text(), model, "step {step}");
             assert_eq!(t.len(), model.len(), "step {step}");
         }
+    }
+
+    #[test]
+    fn streams_pieces() {
+        let mut t = table("hello\nworld");
+        t.insert(5, ",");
+        let mut out = Vec::new();
+        t.write_to(&mut out).unwrap();
+        assert_eq!(out, t.bytes());
+        let mut crlf = Vec::new();
+        t.write_with_newline(&mut crlf, b"\r\n").unwrap();
+        assert_eq!(String::from_utf8(crlf).unwrap(), "hello,\r\nworld");
+        let mut lf = Vec::new();
+        t.write_with_newline(&mut lf, b"\n").unwrap();
+        assert_eq!(lf, t.bytes());
     }
 
     #[test]

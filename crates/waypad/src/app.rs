@@ -1879,7 +1879,10 @@ impl App {
                     if (tab.backup.is_none() || tab.backup_rev != tab.doc.revision)
                         && backup_allowed(tab.large, since)
                     {
-                        if let Ok(name) = self.store.write_backup(&tab.doc.id, &tab.doc.text()) {
+                        if let Ok(name) = self
+                            .store
+                            .write_backup_with(&tab.doc.id, |f| tab.doc.write_text_to(f))
+                        {
                             tab.backup = Some(name);
                             tab.backup_rev = tab.doc.revision;
                             tab.last_backup = Some(Instant::now());
@@ -1907,7 +1910,10 @@ impl App {
         for pane in self.panes.iter_mut() {
             for tab in pane.tabs.iter_mut() {
                 if tab.doc.dirty {
-                    if let Ok(name) = self.store.write_backup(&tab.doc.id, &tab.doc.text()) {
+                    if let Ok(name) = self
+                        .store
+                        .write_backup_with(&tab.doc.id, |f| tab.doc.write_text_to(f))
+                    {
                         tab.backup = Some(name);
                     }
                 }

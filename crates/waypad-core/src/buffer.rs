@@ -183,6 +183,20 @@ impl TextBuffer {
         self.table.text()
     }
 
+    /// Stream the text to a writer without materializing it.
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.table.write_to(w)
+    }
+
+    /// Stream the text with `\n` replaced by `nl`.
+    pub fn write_with_newline(
+        &self,
+        w: &mut impl std::io::Write,
+        nl: &[u8],
+    ) -> std::io::Result<()> {
+        self.table.write_with_newline(w, nl)
+    }
+
     pub fn line_count(&self) -> usize {
         self.lines.line_count()
     }

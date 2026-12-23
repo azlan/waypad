@@ -248,6 +248,18 @@ impl Store {
         Ok(name)
     }
 
+    /// Atomic streaming backup write (the writer never builds the whole
+    /// document as one buffer).
+    pub fn write_backup_with(
+        &self,
+        id: &str,
+        fill: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<String> {
+        let name = Self::backup_name(id);
+        atomic_write_with(&self.backup_path(&name), fill)?;
+        Ok(name)
+    }
+
     pub fn read_backup(&self, name: &str) -> io::Result<String> {
         fs::read_to_string(self.backup_path(name))
     }
@@ -322,10 +334,18 @@ impl Store {
     }
 }
 
-/// Write `bytes` to a temp file next to `path`, fsync it, then
-/// rename over the target: the file is always either the old or the
-/// new content, never a torn write.
+/// Write `bytes` atomically (see [`atomic_write_with`]).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, |f| f.write_all(bytes))
+}
+
+/// Fill a temp file next to `path` with `fill`, fsync it, then rename
+/// over the target: the file is always either the old or the new
+/// content, never a torn write. Streaming callers write piece by piece.
+pub fn atomic_write_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let name = path
@@ -335,7 +355,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
     let res = (|| {
         let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
+        fill(&mut f)?;
         f.sync_all()?;
         fs::rename(&tmp, path)
     })();

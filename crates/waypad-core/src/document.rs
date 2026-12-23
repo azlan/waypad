@@ -396,12 +396,40 @@ impl Document {
                 "buffer has no file name",
             ));
         };
-        let bytes = self
-            .encoding
-            .encode(&self.text_with_line_ending(), self.bom);
-        std::fs::write(&path, bytes)?;
+        match self.encoding {
+            Encoding::Utf8 => {
+                // Stream piece by piece: a multi-GB document is never
+                // materialized for a plain save.
+                let file = std::fs::File::create(&path)?;
+                let mut w = std::io::BufWriter::new(file);
+                use std::io::Write as _;
+                if self.bom {
+                    w.write_all(&[0xEF, 0xBB, 0xBF])?;
+                }
+                let nl: &[u8] = match self.line_ending {
+                    LineEnding::Lf => b"\n",
+                    LineEnding::Crlf => b"\r\n",
+                    LineEnding::Cr => b"\r",
+                };
+                self.buffer.write_with_newline(&mut w, nl)?;
+                w.flush()?;
+            }
+            _ => {
+                // Rare encodings (UTF-16/Latin-1): one materialization.
+                let bytes = self
+                    .encoding
+                    .encode(&self.text_with_line_ending(), self.bom);
+                std::fs::write(&path, bytes)?;
+            }
+        }
         self.dirty = false;
         Ok(())
+    }
+
+    /// Stream the buffer text (LF-normalized UTF-8) to a writer -
+    /// used for backups so they never materialize the document.
+    pub fn write_text_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.buffer.write_to(w)
     }
 
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
@@ -1235,6 +1263,23 @@ mod tests {
         assert_eq!(Encoding::Latin1.decode(&latin), "héllo");
         // Non-Latin-1 chars degrade to '?'.
         assert_eq!(Encoding::Latin1.encode("→", false), vec![b'?']);
+    }
+
+    #[test]
+    fn save_streams_with_line_endings() {
+        let dir = std::env::temp_dir().join(format!("waypad-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.txt");
+        let mut d = Document::from_text("t", "a\nb\nc", None);
+        d.line_ending = LineEnding::Crlf;
+        d.path = Some(path.clone());
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\r\nb\r\nc");
+        // Backups stream the LF-normalized text.
+        let mut out: Vec<u8> = Vec::new();
+        d.write_text_to(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "a\nb\nc");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
