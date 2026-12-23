@@ -552,7 +552,7 @@ impl App {
         let mut active_pane = 0usize;
         let mut referenced: HashSet<String> = HashSet::new();
         let mut recent_files: Vec<String> = Vec::new();
-        let mut sidebar: Option<Sidebar> = None;
+        let sidebar: Option<Sidebar> = None;
         let mut docs = DocumentStore::new();
         if let Some(s) = &session {
             settings = s.settings.clone();
@@ -563,12 +563,6 @@ impl App {
             active_pane = s.active_pane;
             layout = s.layout.clone();
             recent_files = s.recent_files.clone();
-            if let Some(f) = &s.folder {
-                let p = PathBuf::from(f);
-                if p.is_dir() {
-                    sidebar = Some(Sidebar::new(p));
-                }
-            }
             for ps in &s.panes {
                 let mut pane = Pane::default();
                 for ts in &ps.tabs {
@@ -2706,10 +2700,6 @@ impl App {
             settings: self.settings.clone(),
             untitled_counter: self.untitled_counter,
             recent_files: self.recent_files.clone(),
-            folder: self
-                .sidebar
-                .as_ref()
-                .map(|s| s.root.to_string_lossy().into_owned()),
         }
     }
 
@@ -7746,7 +7736,7 @@ mod tests {
     }
 
     #[test]
-    fn open_folder_sets_sidebar_and_roundtrips_session() {
+    fn open_folder_toggles_within_the_session() {
         let dir = std::env::temp_dir().join(format!(
             "waypad-folder-{}-{:x}",
             std::process::id(),
@@ -7764,29 +7754,22 @@ mod tests {
             dir,
             "sidebar rooted at the chosen folder"
         );
-        // The folder is part of the session snapshot.
-        let snap = app.session_snapshot();
-        assert_eq!(snap.folder.as_deref(), Some(dir.to_str().unwrap()));
+        // Toggling hides it, but the folder stays remembered;
+        // toggling again shows the same tree.
+        app.exec_action(Action::ToggleSidebar);
+        assert!(!app.sidebar.as_ref().unwrap().visible, "hidden");
+        app.exec_action(Action::ToggleSidebar);
+        assert!(app.sidebar.as_ref().unwrap().visible, "shown again");
+        // With nothing open, Show Sidebar asks for a folder instead
+        // of doing nothing.
+        app.sidebar = None;
+        app.exec_action(Action::ToggleSidebar);
+        assert!(matches!(app.dialog, Some(Dialog::FilePicker { .. })));
+        // A fresh instance starts with no folder.
         app.shutdown();
         drop(app);
         let app2 = App::new(store, true, true, &[]);
-        assert_eq!(app2.sidebar.as_ref().unwrap().root, dir, "restored");
-        // Toggling hides it, but the folder stays remembered (and in
-        // the snapshot); toggling again shows the same tree.
-        let mut app2 = app2;
-        app2.exec_action(Action::ToggleSidebar);
-        assert!(!app2.sidebar.as_ref().unwrap().visible, "hidden");
-        assert_eq!(
-            app2.session_snapshot().folder.as_deref(),
-            Some(dir.to_str().unwrap())
-        );
-        app2.exec_action(Action::ToggleSidebar);
-        assert!(app2.sidebar.as_ref().unwrap().visible, "shown again");
-        // With nothing open, Show Sidebar asks for a folder instead
-        // of doing nothing.
-        app2.sidebar = None;
-        app2.exec_action(Action::ToggleSidebar);
-        assert!(matches!(app2.dialog, Some(Dialog::FilePicker { .. })));
+        assert!(app2.sidebar.is_none(), "no folder restored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
