@@ -213,6 +213,83 @@ impl PieceTable {
     }
 }
 
+/// Line starts over a [`PieceTable`] snapshot: one scan of the pieces,
+/// then O(1) line ranges and per-line copies (never the whole text).
+#[derive(Clone, Debug)]
+pub struct PieceLines {
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl PieceTable {
+    pub fn lines(&self) -> PieceLines {
+        let mut starts = vec![0usize];
+        let mut off = 0usize;
+        for p in &self.pieces {
+            for (i, b) in self.piece_bytes(p).iter().enumerate() {
+                if *b == b'\n' {
+                    starts.push(off + i + 1);
+                }
+            }
+            off += p.len;
+        }
+        PieceLines {
+            starts,
+            len: self.len,
+        }
+    }
+
+    /// Copy an arbitrary byte range across pieces.
+    pub fn range_bytes(&self, start: usize, end: usize) -> Vec<u8> {
+        let start = start.min(self.len);
+        let end = end.min(self.len).max(start);
+        let mut out = Vec::with_capacity(end - start);
+        let mut off = 0usize;
+        for p in &self.pieces {
+            let p_end = off + p.len;
+            if p_end <= start {
+                off = p_end;
+                continue;
+            }
+            if off >= end {
+                break;
+            }
+            let s = start.max(off) - off;
+            let e = end.min(p_end) - off;
+            out.extend_from_slice(&self.piece_bytes(p)[s..e]);
+            off = p_end;
+        }
+        out
+    }
+}
+
+impl PieceLines {
+    pub fn line_count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// Byte range of a line including its newline (if any).
+    pub fn byte_range(&self, line: usize) -> (usize, usize) {
+        let s = self.starts.get(line).copied().unwrap_or(self.len);
+        let e = self.starts.get(line + 1).copied().unwrap_or(self.len);
+        (s.min(self.len), e.min(self.len))
+    }
+
+    /// Line text without the trailing newline.
+    pub fn line(&self, table: &PieceTable, line: usize) -> Vec<u8> {
+        let (s, e) = self.byte_range(line);
+        let mut bytes = table.range_bytes(s, e);
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        bytes
+    }
+
+    pub fn line_str(&self, table: &PieceTable, line: usize) -> String {
+        String::from_utf8_lossy(&self.line(table, line)).into_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +349,65 @@ mod tests {
             }
             assert_eq!(t.text(), model, "step {step}");
             assert_eq!(t.len(), model.len(), "step {step}");
+        }
+    }
+
+    #[test]
+    fn lines_over_pieces() {
+        let mut t = table("one\ntwo\nthree");
+        let lines = t.lines();
+        assert_eq!(lines.line_count(), 3);
+        assert_eq!(lines.line_str(&t, 0), "one");
+        assert_eq!(lines.line_str(&t, 1), "two");
+        assert_eq!(lines.line_str(&t, 2), "three");
+        assert_eq!(lines.byte_range(1), (4, 8));
+        // Insert in the middle of line 1: the index is rebuilt from the
+        // pieces and still lines up.
+        t.insert(5, "XY");
+        let lines = t.lines();
+        assert_eq!(lines.line_str(&t, 1), "tXYwo");
+        assert_eq!(lines.line_str(&t, 2), "three");
+        // Delete the first line.
+        t.delete(0, 4);
+        let lines = t.lines();
+        assert_eq!(lines.line_count(), 2);
+        assert_eq!(lines.line_str(&t, 0), "tXYwo");
+        assert_eq!(lines.line_str(&t, 1), "three");
+        // Trailing newline yields a trailing empty line.
+        t.insert(t.len(), "\n");
+        let lines = t.lines();
+        assert_eq!(lines.line_count(), 3);
+        assert_eq!(lines.line_str(&t, 2), "");
+    }
+
+    #[test]
+    fn lines_match_string_model() {
+        let base = "alpha\nbeta\ngamma\ndelta";
+        let mut t = table(base);
+        let mut model = base.to_string();
+        let mut seed: u64 = 12345;
+        let mut rnd = |n: usize| -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for _ in 0..80 {
+            if model.is_empty() || rnd(3) != 0 {
+                let at = rnd(model.len() + 1);
+                let txt = ["x", "\n", "yz\n", " "][rnd(4)];
+                t.insert(at, txt);
+                model.insert_str(at, txt);
+            } else {
+                let at = rnd(model.len());
+                let n = rnd(model.len() - at) + 1;
+                t.delete(at, n);
+                model.replace_range(at..at + n, "");
+            }
+            let lines = t.lines();
+            let expected: Vec<&str> = model.split('\n').collect();
+            assert_eq!(lines.line_count(), expected.len());
+            for (i, e) in expected.iter().enumerate() {
+                assert_eq!(&lines.line_str(&t, i), e, "line {i} of {:?}", model);
+            }
         }
     }
 

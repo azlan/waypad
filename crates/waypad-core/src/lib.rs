@@ -22,6 +22,6 @@ pub use document::{CaseMode, Document, Encoding, LineEnding, Movement};
 pub use largefile::{LargeFile, LineIndex, LineView, MappedFile};
 pub use multicursor::Cursor;
 pub use persist::{Paths, Store};
-pub use piece_table::{ByteSource, PieceTable};
+pub use piece_table::{ByteSource, PieceLines, PieceTable};
 pub use probe::{probe_file, FileProbe};
 pub use session::{EditorSettings, LayoutNode, PaneSession, Session, SplitDir, TabSession};
