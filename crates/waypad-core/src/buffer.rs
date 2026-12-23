@@ -55,299 +55,230 @@ fn advance(start: Pos, text: &str) -> Pos {
     }
 }
 
-const NIL: u32 = u32::MAX;
+/// Lines per count block.
+const COUNT_BLOCK_LINES: usize = 1024;
 
-/// One node of the order-statistic treap: a line's `char_count + 1`
-/// plus subtree aggregates (lines below, chars below), so line lookups
-/// and offsets stay O(log n) while lines are inserted or removed.
-#[derive(Clone, Copy, Debug)]
-struct CountNode {
-    sum: u64,
-    value: u32,
-    size: u32,
-    left: u32,
-    right: u32,
-}
-
-/// Treap priority of a node slot: a fixed pseudorandom value, so it
-/// costs no memory and stays stable across merges (slots keep their
-/// identity until freed).
-fn prio(i: u32) -> u32 {
-    let mut x = (i as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    (x ^ (x >> 31)) as u32
-}
-
-/// Per-line char counts (`+1` each) in an implicit treap keyed by line
-/// order. Unlike a Fenwick tree it can insert and remove lines at an
-/// index without shifting every entry: edits that add or remove lines
-/// cost O(log n), not O(lines).
+/// Per-line char counts (`+1` each) in blocks of up to
+/// `2 * COUNT_BLOCK_LINES` values, with a Fenwick tree over block
+/// sums. Storage is 4 bytes per line (the implicit treap this
+/// replaced used 24), which matters for multi-million-line files
+/// opened through a mapped source; edits touch one block plus
+/// O(blocks) only when a block splits or merges.
 #[derive(Clone, Debug)]
 struct LineCounts {
-    nodes: Vec<CountNode>,
-    free: Vec<u32>,
-    root: u32,
+    blocks: Vec<Vec<u32>>,
+    /// Fenwick tree over block sums (1-based; `bit[0]` unused).
+    bit: Vec<u64>,
+    len: usize,
+    total: u64,
 }
 
 impl LineCounts {
     fn new() -> Self {
         Self {
-            nodes: Vec::new(),
-            free: Vec::new(),
-            root: NIL,
+            blocks: Vec::new(),
+            bit: vec![0],
+            len: 0,
+            total: 0,
         }
     }
 
     fn from_values(values: impl Iterator<Item = u32>) -> Self {
         let mut s = Self::new();
-        s.root = s.build(values);
+        let mut block: Vec<u32> = Vec::with_capacity(COUNT_BLOCK_LINES);
+        for v in values {
+            block.push(v);
+            s.len += 1;
+            s.total += v as u64;
+            if block.len() == COUNT_BLOCK_LINES {
+                s.blocks.push(std::mem::take(&mut block));
+                block = Vec::with_capacity(COUNT_BLOCK_LINES);
+            }
+        }
+        if !block.is_empty() {
+            s.blocks.push(block);
+        }
+        s.rebuild_bit();
         s
     }
 
-    fn alloc(&mut self, value: u32) -> u32 {
-        let node = CountNode {
-            sum: value as u64,
-            value,
-            size: 1,
-            left: NIL,
-            right: NIL,
-        };
-        match self.free.pop() {
-            Some(i) => {
-                self.nodes[i as usize] = node;
-                i
-            }
-            None => {
-                self.nodes.push(node);
-                (self.nodes.len() - 1) as u32
+    fn rebuild_bit(&mut self) {
+        self.bit.clear();
+        self.bit.push(0);
+        for b in &self.blocks {
+            self.bit.push(b.iter().map(|v| *v as u64).sum());
+        }
+        for i in 1..self.bit.len() {
+            let j = i + (i & i.wrapping_neg());
+            if j < self.bit.len() {
+                let v = self.bit[i];
+                self.bit[j] += v;
             }
         }
     }
 
-    fn release(&mut self, t: u32) {
-        let mut stack = vec![t];
-        while let Some(n) = stack.pop() {
-            if n == NIL {
-                continue;
-            }
-            let node = self.nodes[n as usize];
-            stack.push(node.left);
-            stack.push(node.right);
-            self.free.push(n);
+    /// Fenwick point update: block `b`'s sum changed by `delta`.
+    fn bit_add(&mut self, b: usize, delta: i64) {
+        let mut i = b + 1;
+        while i < self.bit.len() {
+            self.bit[i] = (self.bit[i] as i64 + delta) as u64;
+            i += i & i.wrapping_neg();
         }
     }
 
-    fn size(&self, t: u32) -> u32 {
-        if t == NIL {
-            0
-        } else {
-            self.nodes[t as usize].size
-        }
-    }
-
-    fn sum(&self, t: u32) -> u64 {
-        if t == NIL {
-            0
-        } else {
-            self.nodes[t as usize].sum
-        }
-    }
-
-    fn pull(&mut self, t: u32) {
-        let (l, r) = (self.nodes[t as usize].left, self.nodes[t as usize].right);
-        let (ls, rs) = (self.size(l), self.size(r));
-        let (lsum, rsum) = (self.sum(l), self.sum(r));
-        let n = &mut self.nodes[t as usize];
-        n.size = 1 + ls + rs;
-        n.sum = n.value as u64 + lsum + rsum;
-    }
-
-    fn merge(&mut self, a: u32, b: u32) -> u32 {
-        if a == NIL {
-            return b;
-        }
-        if b == NIL {
-            return a;
-        }
-        if prio(a) > prio(b) {
-            let r = self.nodes[a as usize].right;
-            let m = self.merge(r, b);
-            self.nodes[a as usize].right = m;
-            self.pull(a);
-            a
-        } else {
-            let l = self.nodes[b as usize].left;
-            let m = self.merge(a, l);
-            self.nodes[b as usize].left = m;
-            self.pull(b);
-            b
-        }
-    }
-
-    /// Split into (first `k` lines, the rest).
-    fn split(&mut self, t: u32, k: usize) -> (u32, u32) {
-        if t == NIL {
-            return (NIL, NIL);
-        }
-        let left = self.nodes[t as usize].left;
-        let ls = self.size(left) as usize;
-        if k <= ls {
-            let (a, b) = self.split(left, k);
-            self.nodes[t as usize].left = b;
-            self.pull(t);
-            (a, t)
-        } else {
-            let right = self.nodes[t as usize].right;
-            let (a, b) = self.split(right, k - ls - 1);
-            self.nodes[t as usize].right = a;
-            self.pull(t);
-            (t, b)
-        }
-    }
-
-    /// Build a treap from values in order (Cartesian tree by priority).
-    fn build(&mut self, values: impl Iterator<Item = u32>) -> u32 {
-        let mut stack: Vec<u32> = Vec::new();
-        for v in values {
-            let idx = self.alloc(v);
-            let mut last = NIL;
-            while let Some(&top) = stack.last() {
-                if prio(top) < prio(idx) {
-                    last = stack.pop().unwrap();
-                } else {
-                    break;
-                }
-            }
-            self.nodes[idx as usize].left = last;
-            if let Some(&top) = stack.last() {
-                self.nodes[top as usize].right = idx;
-            }
-            stack.push(idx);
-        }
-        let root = stack.first().copied().unwrap_or(NIL);
-        // Pull aggregates bottom-up (post-order).
-        let mut order = Vec::new();
-        let mut todo = vec![root];
-        while let Some(n) = todo.pop() {
-            if n == NIL {
-                continue;
-            }
-            order.push(n);
-            todo.push(self.nodes[n as usize].left);
-            todo.push(self.nodes[n as usize].right);
-        }
-        for n in order.into_iter().rev() {
-            self.pull(n);
-        }
-        root
-    }
-
-    fn len(&self) -> usize {
-        self.size(self.root) as usize
-    }
-
-    fn total(&self) -> u64 {
-        self.sum(self.root)
-    }
-
-    fn get(&self, i: usize) -> u32 {
-        let mut t = self.root;
-        let mut i = i;
-        while t != NIL {
-            let n = &self.nodes[t as usize];
-            let ls = self.size(n.left) as usize;
-            if i < ls {
-                t = n.left;
-            } else if i == ls {
-                return n.value;
-            } else {
-                i -= ls + 1;
-                t = n.right;
-            }
-        }
-        0
-    }
-
-    fn set(&mut self, i: usize, value: u32) {
-        if self.root != NIL {
-            self.set_rec(self.root, i, value);
-        }
-    }
-
-    fn set_rec(&mut self, t: u32, i: usize, value: u32) {
-        let ls = self.size(self.nodes[t as usize].left) as usize;
-        if i < ls {
-            let l = self.nodes[t as usize].left;
-            self.set_rec(l, i, value);
-        } else if i == ls {
-            self.nodes[t as usize].value = value;
-        } else {
-            let r = self.nodes[t as usize].right;
-            self.set_rec(r, i - ls - 1, value);
-        }
-        self.pull(t);
-    }
-
-    fn insert_at(&mut self, i: usize, values: impl Iterator<Item = u32>) {
-        let batch = self.build(values);
-        let (a, b) = self.split(self.root, i);
-        let ab = self.merge(a, batch);
-        self.root = self.merge(ab, b);
-    }
-
-    fn remove_range(&mut self, range: std::ops::Range<usize>) {
-        if range.is_empty() {
-            return;
-        }
-        let (a, rest) = self.split(self.root, range.start);
-        let (mid, b) = self.split(rest, range.len());
-        self.root = self.merge(a, b);
-        self.release(mid);
-    }
-
-    /// Sum of values in `[0, i)`.
-    fn prefix(&self, i: usize) -> u64 {
-        let mut t = self.root;
-        let mut i = i;
-        let mut acc = 0;
-        while t != NIL && i > 0 {
-            let n = &self.nodes[t as usize];
-            let ls = self.size(n.left) as usize;
-            if i <= ls {
-                t = n.left;
-            } else {
-                acc += self.sum(n.left) + n.value as u64;
-                i -= ls + 1;
-                t = n.right;
-            }
+    /// Sum of block sums for blocks `[0, b)`.
+    fn bit_prefix(&self, b: usize) -> u64 {
+        let mut i = b;
+        let mut acc = 0u64;
+        while i > 0 {
+            acc += self.bit[i];
+            i -= i & i.wrapping_neg();
         }
         acc
     }
 
-    /// `(index, remainder)` such that `prefix(index) <= target <
-    /// prefix(index + 1)`.
-    fn find(&self, target: u64) -> (usize, u64) {
-        let mut t = self.root;
-        let mut target = target;
-        let mut idx = 0usize;
-        while t != NIL {
-            let n = &self.nodes[t as usize];
-            let lsum = self.sum(n.left);
-            let ls = self.size(n.left) as usize;
-            if target < lsum {
-                t = n.left;
-            } else {
-                target -= lsum;
-                if target < n.value as u64 {
-                    return (idx + ls, target);
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn total(&self) -> u64 {
+        self.total
+    }
+
+    fn get(&self, i: usize) -> u32 {
+        if i >= self.len {
+            return 0;
+        }
+        self.blocks[i / COUNT_BLOCK_LINES][i % COUNT_BLOCK_LINES]
+    }
+
+    fn set(&mut self, i: usize, value: u32) {
+        if i >= self.len {
+            return;
+        }
+        let b = i / COUNT_BLOCK_LINES;
+        let slot = &mut self.blocks[b][i % COUNT_BLOCK_LINES];
+        let delta = value as i64 - *slot as i64;
+        *slot = value;
+        self.total = (self.total as i64 + delta) as u64;
+        self.bit_add(b, delta);
+    }
+
+    fn insert_at(&mut self, i: usize, values: impl Iterator<Item = u32>) {
+        let values: Vec<u32> = values.collect();
+        if values.is_empty() {
+            return;
+        }
+        let i = i.min(self.len);
+        let added: u64 = values.iter().map(|v| *v as u64).sum();
+        let was_empty = self.blocks.is_empty();
+        if was_empty {
+            self.blocks.push(Vec::new());
+        }
+        let b = (i / COUNT_BLOCK_LINES).min(self.blocks.len() - 1);
+        let off = if b == self.blocks.len() - 1 {
+            // Appending at/past the last block: offset within it.
+            i - b * COUNT_BLOCK_LINES
+        } else {
+            i % COUNT_BLOCK_LINES
+        };
+        let off = off.min(self.blocks[b].len());
+        for (j, v) in values.iter().enumerate() {
+            self.blocks[b].insert(off + j, *v);
+        }
+        self.len += values.len();
+        self.total += added;
+        if was_empty || self.blocks[b].len() > 2 * COUNT_BLOCK_LINES {
+            if self.blocks[b].len() > 2 * COUNT_BLOCK_LINES {
+                let tail = self.blocks[b].split_off(COUNT_BLOCK_LINES);
+                self.blocks.insert(b + 1, tail);
+            }
+            self.rebuild_bit();
+        } else {
+            self.bit_add(b, added as i64);
+        }
+    }
+
+    fn remove_range(&mut self, range: std::ops::Range<usize>) {
+        let s = range.start.min(self.len);
+        let e = range.end.min(self.len).max(s);
+        if s == e {
+            return;
+        }
+        let bs = s / COUNT_BLOCK_LINES;
+        let be = (e - 1) / COUNT_BLOCK_LINES;
+        // Gather the surviving values of the touched blocks, then
+        // re-chunk them together with the removal applied.
+        let mut vals: Vec<u32> = Vec::new();
+        let mut removed_sum: u64 = 0;
+        for b in bs..=be {
+            for (j, v) in self.blocks[b].iter().enumerate() {
+                let gi = b * COUNT_BLOCK_LINES + j;
+                if gi < s || gi >= e {
+                    vals.push(*v);
+                } else {
+                    removed_sum += *v as u64;
                 }
-                target -= n.value as u64;
-                idx += ls + 1;
-                t = n.right;
             }
         }
-        (idx, target)
+        self.len -= e - s;
+        self.total -= removed_sum;
+        let chunks: Vec<Vec<u32>> = vals.chunks(COUNT_BLOCK_LINES).map(|c| c.to_vec()).collect();
+        self.blocks.splice(bs..=be, chunks);
+        // Block structure changed: refresh the fenwick tree.
+        self.rebuild_bit();
+    }
+
+    /// Sum of values in `[0, i)`.
+    fn prefix(&self, i: usize) -> u64 {
+        let i = i.min(self.len);
+        let b = i / COUNT_BLOCK_LINES;
+        if b >= self.blocks.len() {
+            return self.total;
+        }
+        self.bit_prefix(b)
+            + self.blocks[b][..i % COUNT_BLOCK_LINES]
+                .iter()
+                .map(|v| *v as u64)
+                .sum::<u64>()
+    }
+
+    /// `(index, remainder)` such that `prefix(index) <= target <
+    /// prefix(index + 1)`. `find(total) == (len, 0)`.
+    fn find(&self, target: u64) -> (usize, u64) {
+        if target >= self.total {
+            return (self.len, target - self.total);
+        }
+        // Largest block count with block-prefix <= target.
+        let mut b = 0usize;
+        let mut acc = 0u64;
+        // Binary lifting over the fenwick tree.
+        let mut idx = 0usize;
+        let mut bitmask = 1usize;
+        while bitmask <= self.blocks.len() {
+            bitmask <<= 1;
+        }
+        while bitmask > 0 {
+            let next = idx + bitmask;
+            if next <= self.blocks.len() && acc + self.bit[next] <= target {
+                acc += self.bit[next];
+                idx = next;
+            }
+            bitmask >>= 1;
+        }
+        b = idx; // number of whole blocks before the target block
+        let mut rem = target - acc;
+        let mut line = b * COUNT_BLOCK_LINES;
+        if b < self.blocks.len() {
+            for &v in &self.blocks[b] {
+                if rem < v as u64 {
+                    return (line, rem);
+                }
+                rem -= v as u64;
+                line += 1;
+            }
+        }
+        (line, rem)
     }
 }
 
