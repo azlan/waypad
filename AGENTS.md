@@ -180,6 +180,12 @@ buffered ssh output and showed nothing until the end.)
 Assert persistence by editing, killing the app, restarting and
 comparing buffer content.
 
+Diagnosing latency: draw-time probes only measure rendering; a
+delay the user sees may live in the event loop (when the next frame
+is scheduled). Measure event-to-commit latency in the real loop via
+WAYLAND_DEBUG timestamps, and treat an exactly periodic gap (e.g.
+~530 ms) as a timer wakeup, not as noise from your scripting.
+
 ## Plan (stages)
 
 - [x] git init, workspace scaffolding
