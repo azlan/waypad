@@ -851,6 +851,111 @@ impl Document {
         self.mergeable = false;
     }
 
+    /// Lines touched by the selection (a selection ending at column
+    /// 0 does not include that line), or the caret line.
+    fn affected_lines(&self) -> (usize, usize) {
+        match self.selection_range() {
+            Some((lo, hi)) => {
+                let hi_line = if hi.col == 0 && hi.line > lo.line {
+                    hi.line - 1
+                } else {
+                    hi.line
+                };
+                (lo.line, hi_line)
+            }
+            None => (self.caret.line, self.caret.line),
+        }
+    }
+
+    /// Comment or uncomment the affected lines with `prefix`
+    /// ("//", "#", "--" depending on the language).
+    pub fn toggle_comment(&mut self, prefix: &str) {
+        if prefix.is_empty() {
+            return;
+        }
+        let (lo, hi) = self.affected_lines();
+        let plen = char_len(prefix);
+        let all_commented = (lo..=hi).all(|l| {
+            let t = self.buffer.line(l);
+            let trimmed = t.trim_start();
+            trimmed.is_empty() || trimmed.starts_with(prefix)
+        });
+        let caret_before = self.caret;
+        let anchor_before = self.anchor;
+        for line in (lo..=hi).rev() {
+            let text = self.buffer.line(line).to_string();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let indent = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            if all_commented {
+                let start = Pos::new(line, indent);
+                let end = Pos::new(line, (indent + plen).min(char_len(&text)));
+                self.replace_range(start, end, "");
+            } else {
+                let at = Pos::new(line, indent);
+                self.replace_range(at, at, prefix);
+            }
+        }
+        // Keep the selection over the same lines (columns shift by
+        // the prefix length), so a second toggle reverses the first.
+        let delta = if all_commented {
+            -(plen as isize)
+        } else {
+            plen as isize
+        };
+        let adjust = |mut p: Pos, buf: &TextBuffer| {
+            if p.line >= lo && p.line <= hi {
+                p.col = (p.col as isize + delta).max(0) as usize;
+            }
+            p.col = p.col.min(buf.line_len(p.line));
+            p
+        };
+        let caret = adjust(caret_before, &self.buffer);
+        let anchor = anchor_before.map(|a| adjust(a, &self.buffer));
+        self.caret = caret;
+        self.anchor = anchor;
+        self.mergeable = false;
+    }
+
+    /// Sort the selected lines (or the whole document).
+    pub fn sort_lines(&mut self, ascending: bool) {
+        let (lo, hi) = match self.selection_range() {
+            Some(_) => self.affected_lines(),
+            None => (0, self.buffer.line_count().saturating_sub(1)),
+        };
+        if hi <= lo {
+            return;
+        }
+        let mut lines: Vec<String> = (lo..=hi).map(|l| self.buffer.line(l).to_string()).collect();
+        lines.sort();
+        if !ascending {
+            lines.reverse();
+        }
+        let text = lines.join("\n");
+        self.replace_range(Pos::new(lo, 0), self.buffer.line_end(hi), &text);
+        self.caret = Pos::new(lo, 0);
+        self.anchor = None;
+        self.mergeable = false;
+    }
+
+    /// Remove trailing spaces/tabs on every line.
+    pub fn trim_trailing_whitespace(&mut self) {
+        let caret = self.caret;
+        for line in (0..self.buffer.line_count()).rev() {
+            let text = self.buffer.line(line).to_string();
+            let trimmed = text.trim_end();
+            let n = char_len(trimmed);
+            if n < char_len(&text) {
+                self.replace_range(Pos::new(line, n), Pos::new(line, char_len(&text)), "");
+            }
+        }
+        self.caret = self.buffer.clamp(caret);
+        self.anchor = None;
+        self.mergeable = false;
+        self.revision += 1;
+    }
+
     /// Upper-case / lower-case / invert-case the selection or the
     /// current word.
     pub fn transform_case(&mut self, mode: CaseMode) {
@@ -1140,6 +1245,37 @@ mod tests {
         assert_eq!(d2.text(), "abc");
         assert_eq!(d2.encoding, Encoding::Utf16Le);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_comment_op() {
+        let mut d = doc("a\nb\nc");
+        d.set_caret(Pos::new(1, 0), false);
+        d.set_caret(Pos::new(2, 1), true);
+        d.toggle_comment("// ");
+        assert_eq!(d.text(), "a\n// b\n// c");
+        assert_eq!(d.caret.line, 2);
+        d.toggle_comment("// ");
+        assert_eq!(d.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn sort_lines_op() {
+        let mut d = doc("pear\napple\nfig");
+        d.sort_lines(true);
+        assert_eq!(d.text(), "apple\nfig\npear");
+        assert_eq!(d.caret, Pos::new(0, 0));
+        d.sort_lines(false);
+        assert_eq!(d.text(), "pear\nfig\napple");
+    }
+
+    #[test]
+    fn trim_whitespace_op() {
+        let mut d = doc("a  \nb\t\nc ");
+        d.set_caret(Pos::new(1, 1), false);
+        d.trim_trailing_whitespace();
+        assert_eq!(d.text(), "a\nb\nc");
+        assert_eq!(d.caret.line, 1);
     }
 
     #[test]

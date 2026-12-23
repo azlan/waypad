@@ -230,6 +230,12 @@ pub enum Action {
     MoveTabFrom(usize, usize),
     CopyPath(usize, usize),
     SetLanguage(Option<crate::syntax::Lang>),
+    ToggleComment,
+    GotoBracket,
+    SortAsc,
+    SortDesc,
+    TrimWhitespace,
+    InsertDateTime,
     DuplicateLine,
     DeleteLine,
     MoveLineUp,
@@ -264,6 +270,27 @@ fn now_nanos() -> u128 {
 fn fresh_id() -> String {
     let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("buf-{:x}-{n}", now_nanos())
+}
+
+/// Local date/time stamp ("YYYY-MM-DD HH:MM:SS").
+fn local_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&secs, &mut tm);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 fn le_str(le: LineEnding) -> &'static str {
@@ -1031,8 +1058,20 @@ impl App {
                     self.session_dirty = true;
                     return;
                 }
+                s if s == KEY_slash => {
+                    self.exec_action(Action::ToggleComment);
+                    return;
+                }
+                s if s == KEY_b => {
+                    self.exec_action(Action::GotoBracket);
+                    return;
+                }
                 _ => {}
             }
+        }
+        if !ctrl && sym == KEY_F5 {
+            self.exec_action(Action::InsertDateTime);
+            return;
         }
         // Wrapped lines: up/down move by visual row, keeping the
         // column inside the row.
@@ -1329,6 +1368,62 @@ impl App {
                     self.pending_ensure = true;
                     self.session_dirty = true;
                 }
+            }
+            Action::ToggleComment => {
+                let lang = self
+                    .panes
+                    .get(self.active_pane)
+                    .and_then(|p| p.tabs.get(p.active))
+                    .map(|t| {
+                        t.lang
+                            .unwrap_or_else(|| crate::syntax::detect(t.doc.path.as_deref()))
+                    });
+                match lang.and_then(crate::syntax::line_comment) {
+                    Some(prefix) => {
+                        if let Some(d) = self.active_doc_mut() {
+                            d.toggle_comment(prefix);
+                        }
+                        self.backup_due = true;
+                    }
+                    None => {
+                        self.status_msg = Some("No line comment for this language".into());
+                    }
+                }
+            }
+            Action::GotoBracket => {
+                if let Some(doc) = self.active_doc_mut() {
+                    let caret = doc.caret;
+                    if let Some((a, b)) = editor::bracket_pair(doc, caret) {
+                        let prev = doc.buffer.prev_pos(caret);
+                        let target = if a == caret || a == prev { b } else { a };
+                        doc.set_caret(target, false);
+                    }
+                }
+                self.pending_ensure = true;
+            }
+            Action::SortAsc => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.sort_lines(true);
+                }
+                self.backup_due = true;
+            }
+            Action::SortDesc => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.sort_lines(false);
+                }
+                self.backup_due = true;
+            }
+            Action::TrimWhitespace => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.trim_trailing_whitespace();
+                }
+                self.backup_due = true;
+            }
+            Action::InsertDateTime => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.insert(&local_stamp());
+                }
+                self.backup_due = true;
             }
             Action::DuplicateLine => {
                 if let Some(d) = self.active_doc_mut() {
@@ -1921,6 +2016,15 @@ impl App {
                     MenuItem::sep(),
                     MenuItem::action("Uppercase", ""),
                     MenuItem::action("Lowercase", ""),
+                    MenuItem::sep(),
+                    MenuItem::action("Toggle Comment", "Ctrl+/"),
+                    MenuItem::action("Go to Matching Bracket", "Ctrl+B"),
+                    MenuItem::sep(),
+                    MenuItem::action("Sort Lines Ascending", ""),
+                    MenuItem::action("Sort Lines Descending", ""),
+                    MenuItem::action("Trim Trailing Whitespace", ""),
+                    MenuItem::sep(),
+                    MenuItem::action("Insert Date/Time", "F5"),
                     MenuItem::sep(),
                     MenuItem::action("Find...", "Ctrl+F"),
                     MenuItem::action("Replace...", "Ctrl+H"),
@@ -3191,6 +3295,12 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Move Line Down") => Action::MoveLineDown,
         ("Edit", "Uppercase") => Action::UpperCase,
         ("Edit", "Lowercase") => Action::LowerCase,
+        ("Edit", "Toggle Comment") => Action::ToggleComment,
+        ("Edit", "Go to Matching Bracket") => Action::GotoBracket,
+        ("Edit", "Sort Lines Ascending") => Action::SortAsc,
+        ("Edit", "Sort Lines Descending") => Action::SortDesc,
+        ("Edit", "Trim Trailing Whitespace") => Action::TrimWhitespace,
+        ("Edit", "Insert Date/Time") => Action::InsertDateTime,
         ("Edit", "Find...") => Action::Find,
         ("Edit", "Replace...") => Action::Replace,
         ("Edit", "Go to Line...") => Action::Goto,

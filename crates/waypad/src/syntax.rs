@@ -533,6 +533,15 @@ const CSS_KW: &[&str] = &[
 
 const YAML_KW: &[&str] = &["true", "false", "null", "yes", "no", "on", "off"];
 
+/// Line-comment prefix used by toggle-comment, if the language has
+/// one (block-only languages return None).
+pub fn line_comment(lang: Lang) -> Option<&'static str> {
+    match lang {
+        Lang::Markdown | Lang::Html => None,
+        _ => spec(lang).and_then(|s| s.line_comments.first().copied()),
+    }
+}
+
 fn spec(lang: Lang) -> Option<&'static Spec> {
     macro_rules! spec {
         ($lc:expr, $blk:expr, $q:expr, $kw:expr, $pp:expr, $tq:expr) => {
@@ -938,6 +947,16 @@ mod tests {
             assert_eq!(Lang::from_key(l.key()), Some(*l), "{l:?}");
         }
         assert_eq!(Lang::from_key("nope"), None);
+    }
+
+    #[test]
+    fn line_comment_prefixes() {
+        assert_eq!(line_comment(Lang::Rust), Some("//"));
+        assert_eq!(line_comment(Lang::Python), Some("#"));
+        assert_eq!(line_comment(Lang::Sql), Some("--"));
+        assert_eq!(line_comment(Lang::Html), None);
+        assert_eq!(line_comment(Lang::Json), None);
+        assert_eq!(line_comment(Lang::Plain), None);
     }
 
     #[test]
