@@ -332,6 +332,7 @@ struct FrameCtx<'a> {
     middle_down: bool,
     column: &'a mut Option<(Pos, Pos)>,
     tab_drag: &'a mut Option<(usize, usize, f64)>,
+    hint: &'a mut Option<(String, Rect)>,
     blink: bool,
     active_pane: usize,
     modal: bool,
@@ -2457,6 +2458,7 @@ impl App {
             let mut sb_drag = self.sb_drag;
             let mut column_drag = self.column_drag;
             let mut tab_drag = self.tab_drag;
+            let mut hint: Option<(String, Rect)> = None;
             let active_pane = self.active_pane;
             let blink = self.blink_visible;
             let shift = self.shift_down;
@@ -2477,6 +2479,7 @@ impl App {
                     middle_down: self.middle_down,
                     column: &mut column_drag,
                     tab_drag: &mut tab_drag,
+                    hint: &mut hint,
                     blink,
                     active_pane,
                     modal,
@@ -2514,6 +2517,7 @@ impl App {
             self.sb_drag = sb_drag;
             self.column_drag = column_drag;
             self.tab_drag = tab_drag;
+            let tab_hint = hint;
             if ui.st.release.is_some() {
                 self.tab_drag = None;
             }
@@ -2578,8 +2582,8 @@ impl App {
 
             // ---- status bar ----
             draw_status_bar(&mut ui, self, Rect::new(0.0, h - STATUS_H, w, STATUS_H));
-            // Toolbar tooltip above everything except menus/dialogs.
-            if let Some((label, br)) = tool_hint {
+            // Tooltip above everything except menus/dialogs.
+            if let Some((label, br)) = tab_hint.or(tool_hint) {
                 draw_tooltip(&mut ui, &label, br);
             }
             if let Some(msg) = &self.status_msg {
@@ -3314,6 +3318,15 @@ fn draw_pane(
         if tr.right() > strip.x + 1.0 && tr.x < strip.right() - 30.0 {
             let is_active_tab = i == pane.active;
             let hovered = ui.hovered(tr);
+            if hovered {
+                let label = pane.tabs[i]
+                    .doc
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| tab_title(&pane.tabs[i]));
+                *fcx.hint = Some((label, tr));
+            }
             let bg = if is_active_tab {
                 ui.st.palette.surface
             } else if hovered {
