@@ -636,22 +636,73 @@ impl Document {
     /// without changing this document's path or dirty flag - "Save a
     /// Copy".
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        // A mapped document streams from its own file: truncating
-        // that file first would fault the still-live mapping
-        // (SIGBUS). Write a sibling temp file and rename instead.
-        let via_temp = self.mapped && self.same_file(path);
-        let target: PathBuf = if via_temp {
+        if self.readonly {
+            // A bounded preview holds only the first bytes of the
+            // file: writing it anywhere would silently truncate it.
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only large-file preview",
+            ));
+        }
+        // Write a sibling temp file and rename it over the target: a
+        // failed or partial write must never destroy the previous
+        // file. (A mapped document especially must not truncate its
+        // own file under the live mapping - SIGBUS - but every save
+        // benefits: a disk-full or a crash mid-write used to leave the
+        // original truncated.) Existing non-regular targets (symlinks,
+        // devices, FIFOs) keep the direct write so saving through them
+        // still writes instead of replacing them with a regular file.
+        let replace = std::fs::symlink_metadata(path)
+            .map(|md| md.file_type().is_file())
+            .unwrap_or(true);
+        let target = if replace {
             let mut t = path.as_os_str().to_os_string();
-            t.push(".waypad-tmp");
+            t.push(format!(".waypad-tmp-{}", std::process::id()));
             PathBuf::from(t)
         } else {
             path.to_path_buf()
         };
-        let result = match self.encoding {
+        let mut result = self.write_content(&target);
+        if replace {
+            match &result {
+                Ok(()) => {
+                    // The rename keeps the temp file's identity:
+                    // carry the original permissions over so a save
+                    // does not widen a 0600 file to the umask default.
+                    if let Ok(md) = std::fs::metadata(path) {
+                        let _ = std::fs::set_permissions(&target, md.permissions());
+                    }
+                    if let Err(e) = std::fs::rename(&target, path) {
+                        let _ = std::fs::remove_file(&target);
+                        return Err(e);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    // Read-only directory with a writable file: the
+                    // atomic rename is impossible. Write in place,
+                    // except over a mapped document's own file where
+                    // truncating would fault the live mapping.
+                    let _ = std::fs::remove_file(&target);
+                    if self.mapped && self.same_file(path) {
+                        return result;
+                    }
+                    result = self.write_content(path);
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+        }
+        result
+    }
+
+    /// Encode and write the buffer to `target` (see `save_to`).
+    fn write_content(&self, target: &Path) -> io::Result<()> {
+        match self.encoding {
             Encoding::Utf8 => {
                 // Stream piece by piece: a multi-GB document is never
                 // materialized for a plain save.
-                let file = std::fs::File::create(&target)?;
+                let file = std::fs::File::create(target)?;
                 let mut w = std::io::BufWriter::new(file);
                 use std::io::Write as _;
                 if self.bom {
@@ -668,7 +719,7 @@ impl Document {
             Encoding::Utf16Le | Encoding::Utf16Be | Encoding::Latin1 if self.mapped => {
                 // Stream line by line: a multi-GB transcoded document
                 // is never materialized for a save either.
-                let file = std::fs::File::create(&target)?;
+                let file = std::fs::File::create(target)?;
                 let mut w = std::io::BufWriter::new(file);
                 use std::io::Write as _;
                 let enc = self.encoding;
@@ -699,13 +750,9 @@ impl Document {
                 let bytes = self
                     .encoding
                     .encode(&self.text_with_line_ending(), self.bom);
-                std::fs::write(&target, bytes)
+                std::fs::write(target, bytes)
             }
-        };
-        if result.is_ok() && via_temp {
-            std::fs::rename(&target, path)?;
         }
-        result
     }
 
     /// Whether `path` resolves to the same file as this document's.
@@ -754,7 +801,8 @@ impl Document {
 
     /// Re-read the file from disk, keeping the caret (clamped) and
     /// clearing undo/redo/selection. For read-only tabs this refreshes
-    /// the content but keeps the read-only flag.
+    /// the content but keeps the read-only flag. A mapped document
+    /// reopens through the mapping: it must never be pulled into RAM.
     pub fn reload(&mut self) -> io::Result<()> {
         let Some(path) = self.path.clone() else {
             return Err(io::Error::new(
@@ -762,19 +810,27 @@ impl Document {
                 "buffer has no file name",
             ));
         };
-        let bytes = std::fs::read(&path)?;
-        let (encoding, bom) = Encoding::detect(&bytes);
-        let text = encoding.decode(&bytes);
-        let le = LineEnding::detect(&text);
-        let info = LineEndingInfo::analyze(&text);
-        let caret = self.caret;
-        self.buffer = TextBuffer::from_text(&le.normalize(&text));
-        self.encoding = encoding;
-        self.bom = bom;
-        self.line_ending = le;
-        self.caret = self.buffer.clamp(caret);
+        if self.mapped {
+            let fresh = Self::open_mapped(self.id.clone(), &path)?;
+            self.buffer = fresh.buffer;
+            self.encoding = fresh.encoding;
+            self.bom = fresh.bom;
+            self.line_ending = fresh.line_ending;
+            self.mixed_endings = fresh.mixed_endings;
+        } else {
+            let bytes = std::fs::read(&path)?;
+            let (encoding, bom) = Encoding::detect(&bytes);
+            let text = encoding.decode(&bytes);
+            let le = LineEnding::detect(&text);
+            let info = LineEndingInfo::analyze(&text);
+            self.buffer = TextBuffer::from_text(&le.normalize(&text));
+            self.encoding = encoding;
+            self.bom = bom;
+            self.line_ending = le;
+            self.mixed_endings = if info.is_mixed() { Some(info) } else { None };
+        }
+        self.caret = self.buffer.clamp(self.caret);
         self.anchor = None;
-        self.mixed_endings = if info.is_mixed() { Some(info) } else { None };
         self.extra_cursors.clear();
         self.undo.clear();
         self.redo.clear();
@@ -1061,6 +1117,20 @@ impl Document {
     pub fn delete_forward(&mut self) -> bool {
         self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::DeleteForward)
+    }
+
+    /// Ctrl+Backspace: delete the selection or the word before every
+    /// cursor.
+    pub fn delete_word_back(&mut self) -> bool {
+        self.multi_pattern = None;
+        self.edit_all(crate::multicursor::EditKind::DeleteWordBack)
+    }
+
+    /// Ctrl+Delete: delete the selection or the word after every
+    /// cursor.
+    pub fn delete_word_forward(&mut self) -> bool {
+        self.multi_pattern = None;
+        self.edit_all(crate::multicursor::EditKind::DeleteWordForward)
     }
 
     /// Insert a newline keeping the current line's indentation.
@@ -1411,6 +1481,54 @@ impl Document {
         let anchor = anchor_before.map(|a| adjust(a, &self.buffer));
         self.caret = caret;
         self.anchor = anchor;
+        self.mergeable = false;
+    }
+
+    /// Indent every affected line by one tab stop (`tab_width`
+    /// spaces), as Tab on a multi-line selection should.
+    pub fn indent_lines(&mut self, tab_width: usize) {
+        let tw = tab_width.max(1);
+        let (lo, hi) = self.affected_lines();
+        for line in (lo..=hi).rev() {
+            if self.buffer.line(line).trim().is_empty() {
+                continue;
+            }
+            let at = Pos::new(line, 0);
+            self.replace_range(at, at, &" ".repeat(tw));
+        }
+        self.mergeable = false;
+    }
+
+    /// Remove up to one tab stop of leading whitespace from every
+    /// affected line (Shift+Tab), keeping the caret near where it was.
+    pub fn unindent_lines(&mut self, tab_width: usize) {
+        let tw = tab_width.max(1);
+        let (lo, hi) = self.affected_lines();
+        let caret = self.caret;
+        let mut caret_removed = 0usize;
+        for line in (lo..=hi).rev() {
+            let text = self.buffer.line(line).to_string();
+            let mut n = 0;
+            for c in text.chars().take(tw) {
+                match c {
+                    ' ' => n += 1,
+                    '\t' => {
+                        n += 1;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if n > 0 {
+                if line == caret.line {
+                    caret_removed = n;
+                }
+                self.replace_range(Pos::new(line, 0), Pos::new(line, n), "");
+            }
+        }
+        self.caret = self
+            .buffer
+            .clamp(Pos::new(caret.line, caret.col.saturating_sub(caret_removed)));
         self.mergeable = false;
     }
 
@@ -1998,6 +2116,49 @@ mod tests {
     }
 
     #[test]
+    fn save_is_atomic_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("waypad-atomic-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("perm.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut d = doc("");
+        d.path = Some(path.clone());
+        d.insert("new content");
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+        // The rename must not widen the file to the umask default.
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "save keeps the original permissions");
+        // The temp sibling is gone after a successful save.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("waypad-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp left behind: {leftovers:?}");
+        // Saving through a symlink writes the target and keeps the link
+        // (a rename would have replaced the link with a regular file).
+        let real = dir.join("real.txt");
+        std::fs::write(&real, "a").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut d = doc("");
+        d.path = Some(link.clone());
+        d.insert("b");
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "b");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn untitled_title_follows_the_first_line() {
         let mut d = Document::from_text("t", "", None);
         assert_eq!(d.title(), "new", "empty buffer keeps the stored name");
@@ -2026,6 +2187,10 @@ mod tests {
         assert_eq!(doc.text(), "0123456789\n");
         assert_eq!(doc.path.as_deref(), Some(path.as_path()));
         assert!(doc.save().is_err(), "preview must never overwrite");
+        assert!(
+            doc.save_to(&dir.join("copy.txt")).is_err(),
+            "not even a copy: the preview holds only the first bytes"
+        );
         doc.set_caret(Pos::new(1, 0), false);
         assert_eq!(doc.caret, Pos::new(1, 0));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2051,6 +2216,24 @@ mod tests {
             "one\ntXwo\nthree\n"
         );
         assert!(!doc.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mapped_reload_reopens_through_the_mapping() {
+        let dir = std::env::temp_dir().join(format!("waypad-mapped-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let mut doc = Document::open_mapped("m", &path).unwrap();
+        doc.set_caret(Pos::new(1, 2), false);
+        // External change, then Revert.
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        doc.reload().unwrap();
+        assert!(doc.mapped, "reload keeps the mapped mode");
+        assert_eq!(doc.text(), "alpha\nbeta\ngamma\n");
+        assert_eq!(doc.caret, Pos::new(1, 2), "caret kept, clamped");
+        assert!(!doc.dirty && !doc.can_undo());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2461,6 +2644,38 @@ mod tests {
         d.undo();
         d.undo();
         assert_eq!(d.text(), "hello\nsecond");
+    }
+
+    #[test]
+    fn indent_and_unindent_lines() {
+        let mut d = doc("a\nb\nc");
+        d.set_caret(Pos::new(0, 0), false);
+        d.set_caret(Pos::new(1, 1), true);
+        d.indent_lines(4);
+        assert_eq!(d.text(), "    a\n    b\nc");
+        d.set_caret(Pos::new(0, 0), false);
+        d.set_caret(Pos::new(1, 1), true);
+        d.unindent_lines(4);
+        assert_eq!(d.text(), "a\nb\nc");
+        // A selection ending at column 0 does not include that line
+        // (same rule as comment toggling).
+        let mut d = doc("a\nb");
+        d.set_caret(Pos::new(0, 0), false);
+        d.set_caret(Pos::new(1, 0), true);
+        d.indent_lines(2);
+        assert_eq!(d.text(), "  a\nb");
+        // A tab counts as one stop; the caret follows the removed prefix.
+        let mut d = doc("\tabc");
+        d.set_caret(Pos::new(0, 3), false);
+        d.unindent_lines(4);
+        assert_eq!(d.text(), "abc");
+        assert_eq!(d.caret, Pos::new(0, 2));
+        // Empty lines are left alone by indent.
+        let mut d = doc("x\n\ny");
+        d.set_caret(Pos::new(0, 0), false);
+        d.set_caret(Pos::new(2, 1), true);
+        d.indent_lines(2);
+        assert_eq!(d.text(), "  x\n\n  y");
     }
 
     #[test]

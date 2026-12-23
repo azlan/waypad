@@ -26,6 +26,10 @@ pub(crate) enum EditKind<'a> {
     Insert(&'a str),
     Backspace,
     DeleteForward,
+    /// Ctrl+Backspace: delete the word before each cursor.
+    DeleteWordBack,
+    /// Ctrl+Delete: delete the word after each cursor.
+    DeleteWordForward,
     DeleteSelection,
 }
 
@@ -465,6 +469,20 @@ impl Document {
                         }
                         (caret, self.buffer.next_pos(caret))
                     }
+                    EditKind::DeleteWordBack => {
+                        let lo = self.buffer.word_left(caret);
+                        if lo == caret {
+                            continue;
+                        }
+                        (lo, caret)
+                    }
+                    EditKind::DeleteWordForward => {
+                        let hi = self.buffer.word_right(caret);
+                        if hi == caret {
+                            continue;
+                        }
+                        (caret, hi)
+                    }
                     EditKind::DeleteSelection => continue,
                 },
             };
@@ -688,6 +706,26 @@ mod tests {
         assert_eq!(d.cursor_count(), 3);
         let last = d.extra_cursors.iter().map(|c| c.caret).max().unwrap();
         assert_eq!(last, p(0, 15));
+    }
+
+    #[test]
+    fn word_delete_at_multiple_cursors() {
+        let mut d = Document::from_text("t", "aa bb cc dd", None);
+        d.set_caret(p(0, 2), false);
+        d.add_cursor(p(0, 8), None);
+        d.delete_word_back();
+        assert_eq!(d.text(), " bb  dd");
+        let mut d = Document::from_text("t", "aa bb cc", None);
+        d.set_caret(p(0, 0), false);
+        d.add_cursor(p(0, 3), None);
+        d.delete_word_forward();
+        assert_eq!(d.text(), "  cc");
+        // At the buffer edges the delete is a no-op, not an undo step.
+        let mut d = Document::from_text("t", "x", None);
+        d.set_caret(p(0, 0), false);
+        d.delete_word_back();
+        assert!(!d.can_undo());
+        assert!(!d.dirty);
     }
 
     #[test]

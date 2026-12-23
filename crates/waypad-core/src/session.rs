@@ -63,7 +63,8 @@ impl Default for SidebarState {
 }
 
 /// Repair a window's panes/layout/active indices: at least one pane,
-/// layout referencing existing panes, active indices in range.
+/// layout referencing existing panes, every pane once, active indices
+/// in range.
 fn sanitize_window(panes: &mut Vec<PaneSession>, layout: &mut LayoutNode, active_pane: &mut usize) {
     if panes.is_empty() {
         panes.push(PaneSession::default());
@@ -75,16 +76,44 @@ fn sanitize_window(panes: &mut Vec<PaneSession>, layout: &mut LayoutNode, active
             p.active = 0;
         }
     }
-    let valid: Vec<usize> = layout.leaves();
-    if valid.is_empty() {
-        *layout = LayoutNode::Leaf { pane: 0 };
-    } else {
-        for p in valid {
-            if p >= panes.len() {
-                *layout = LayoutNode::Leaf { pane: 0 };
-                break;
-            }
+    // Rebuild a simple row tree from the given leaves.
+    fn tree_from_leaves(leaves: &[usize]) -> LayoutNode {
+        match leaves {
+            [] => LayoutNode::Leaf { pane: 0 },
+            [one] => LayoutNode::Leaf { pane: *one },
+            [first, rest @ ..] => LayoutNode::Split {
+                dir: SplitDir::Row,
+                ratio: 0.5,
+                first: Box::new(LayoutNode::Leaf { pane: *first }),
+                second: Box::new(tree_from_leaves(rest)),
+            },
         }
+    }
+    // A leaf pointing past the pane list, or one pane drawn twice,
+    // means a corrupt tree: rebuild it from the valid unique leaves.
+    let mut seen = std::collections::HashSet::new();
+    let leaves = layout.leaves();
+    let corrupt = leaves.is_empty()
+        || leaves.iter().any(|p| *p >= panes.len() || !seen.insert(*p));
+    if corrupt {
+        let mut uniq = std::collections::HashSet::new();
+        let unique: Vec<usize> = leaves
+            .iter()
+            .copied()
+            .filter(|p| *p < panes.len() && uniq.insert(*p))
+            .collect();
+        *layout = tree_from_leaves(&unique);
+    }
+    // A pane missing from the tree would be invisible yet persist
+    // forever: append it by splitting the first leaf.
+    for p in 0..panes.len() {
+        if !layout.leaves().contains(&p) {
+            let first = layout.leaves().first().copied().unwrap_or(0);
+            layout.split(first, p, SplitDir::Row);
+        }
+    }
+    if layout.leaves().is_empty() {
+        *layout = LayoutNode::Leaf { pane: 0 };
     }
     *active_pane = (*active_pane).min(panes.len() - 1);
 }
@@ -494,6 +523,29 @@ mod tests {
         assert_eq!(s.panes.len(), 1);
         assert_eq!(s.active_pane, 0);
         assert_eq!(s.layout, LayoutNode::Leaf { pane: 0 });
+    }
+
+    #[test]
+    fn sanitize_keeps_every_pane_in_the_layout() {
+        // A pane missing from the tree is invisible but would persist
+        // forever: sanitize appends it.
+        let mut s = Session::default();
+        s.split(0, SplitDir::Row);
+        s.layout = LayoutNode::Leaf { pane: 0 };
+        let s = s.sanitize();
+        let mut leaves = s.layout.leaves();
+        leaves.sort();
+        assert_eq!(leaves, vec![0, 1], "both panes are reachable");
+        // A duplicated leaf draws one pane twice: it collapses.
+        let mut s = Session::default();
+        s.layout = LayoutNode::Split {
+            dir: SplitDir::Row,
+            ratio: 0.5,
+            first: Box::new(LayoutNode::Leaf { pane: 0 }),
+            second: Box::new(LayoutNode::Leaf { pane: 0 }),
+        };
+        let s = s.sanitize();
+        assert_eq!(s.layout.leaves(), vec![0]);
     }
 
     #[test]
