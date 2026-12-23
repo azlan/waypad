@@ -503,7 +503,18 @@ impl Document {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string()),
-            None => self.untitled_title.clone(),
+            // Untitled buffers are titled by their first line of text
+            // (Sublime does the same); the stored name is the fallback
+            // while the buffer is empty.
+            None => {
+                let first = self.buffer.line(0);
+                let t = first.trim_end();
+                if t.is_empty() {
+                    self.untitled_title.clone()
+                } else {
+                    t.chars().take(80).collect()
+                }
+            }
         }
     }
 
@@ -1843,6 +1854,24 @@ mod tests {
         d.write_text_to(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "a\nb\nc");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untitled_title_follows_the_first_line() {
+        let mut d = Document::from_text("t", "", None);
+        assert_eq!(d.title(), "new", "empty buffer keeps the stored name");
+        d.insert("hello world\nsecond line");
+        assert_eq!(d.title(), "hello world");
+        // Edits on later lines do not change the title.
+        d.insert("!");
+        assert_eq!(d.title(), "hello world");
+        // Editing the first line does.
+        d.set_caret(Pos::new(0, 5), false);
+        d.insert(" there");
+        assert_eq!(d.title(), "hello there world");
+        // A file path always wins over the text.
+        d.path = Some(std::path::PathBuf::from("/tmp/x.rs"));
+        assert_eq!(d.title(), "x.rs");
     }
 
     #[test]
