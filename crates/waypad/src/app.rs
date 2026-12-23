@@ -58,6 +58,11 @@ pub struct Tab {
     pub large: bool,
     /// When the backup file was last (re)written.
     pub last_backup: Option<Instant>,
+    /// Mapped view of a large file (read-only preview navigation).
+    pub preview: Option<waypad_core::LineView>,
+    /// Geometry of the last draw (key scrolling for preview tabs).
+    pub line_h: f64,
+    pub view_h: f64,
 }
 
 impl Tab {
@@ -75,6 +80,9 @@ impl Tab {
             width: crate::editor::WidthCache::new(),
             large: false,
             last_backup: None,
+            preview: None,
+            line_h: 0.0,
+            view_h: 0.0,
         }
     }
 }
@@ -475,6 +483,13 @@ impl App {
                     .map(|md| md.len())
                     .unwrap_or(0);
                 tab.large = tab.large || len > LARGE_FILE_BYTES || tab.doc.readonly;
+                if tab.doc.readonly {
+                    tab.preview = tab
+                        .doc
+                        .path
+                        .as_deref()
+                        .and_then(|p| waypad_core::LineView::open(p, 1).ok());
+                }
             }
         }
         // Only the lock owner may reclaim leftovers (base or dead
@@ -533,6 +548,9 @@ impl App {
                 width: crate::editor::WidthCache::new(),
                 large: false,
                 last_backup: None,
+                preview: None,
+                line_h: 0.0,
+                view_h: 0.0,
             };
             self.panes[0].tabs.push(tab);
             self.panes[0].active = self.panes[0].tabs.len() - 1;
@@ -616,6 +634,9 @@ impl App {
                 pane.tabs.push(Tab::new(doc));
                 let last = pane.tabs.len() - 1;
                 pane.tabs[last].large = large || read_only;
+                if read_only {
+                    pane.tabs[last].preview = waypad_core::LineView::open(path, 1).ok();
+                }
                 pane.active = last;
                 self.pending_ensure = true;
                 self.session_dirty = true;
@@ -1245,6 +1266,52 @@ impl App {
                 self.pending_ensure = true;
                 self.reset_blink();
                 return;
+            }
+        }
+        // A mapped preview tab scrolls instead of editing.
+        {
+            let Some(pane) = self.panes.get_mut(self.active_pane) else {
+                return;
+            };
+            if pane.tabs.is_empty() {
+                return;
+            }
+            let tab = &mut pane.tabs[pane.active];
+            if let Some(lines) = tab.preview.as_ref().map(|p| p.line_count()) {
+                let lh = tab.line_h.max(1.0);
+                let max = (lines as f64 * lh - tab.view_h).max(0.0);
+                let handled = match sym {
+                    s if s == KEY_Down => {
+                        tab.scroll += lh;
+                        true
+                    }
+                    s if s == KEY_Up => {
+                        tab.scroll -= lh;
+                        true
+                    }
+                    s if s == KEY_Page_Down => {
+                        tab.scroll += tab.view_h;
+                        true
+                    }
+                    s if s == KEY_Page_Up => {
+                        tab.scroll -= tab.view_h;
+                        true
+                    }
+                    s if s == KEY_Home => {
+                        tab.scroll = 0.0;
+                        true
+                    }
+                    s if s == KEY_End => {
+                        tab.scroll = max;
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    tab.scroll = tab.scroll.clamp(0.0, max);
+                    self.dirty = true;
+                    return;
+                }
             }
         }
         // Editor keys for the active tab.
@@ -2357,6 +2424,9 @@ fn restore_tab(store: &Store, ts: &TabSession) -> Tab {
         width: crate::editor::WidthCache::new(),
         large: false,
         last_backup: None,
+        preview: None,
+        line_h: 0.0,
+        view_h: 0.0,
         doc,
         scroll: ts.scroll,
         scroll_x: ts.scroll_x,
@@ -2677,6 +2747,22 @@ fn draw_pane(
         let tab = &mut pane.tabs[i];
         let is_current = i == active_tab;
         if !is_current {
+            continue;
+        }
+        if let Some(lines) = tab.preview.as_ref().map(|p| p.line_count()) {
+            // Mapped large file: render and scroll the virtual view.
+            let m = editor::metrics_for(ui, lines, editor_rect, style);
+            tab.line_h = m.line_h;
+            tab.view_h = editor_rect.h;
+            let max = (lines as f64 * m.line_h - editor_rect.h).max(0.0);
+            if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
+                tab.scroll -= ui.st.wheel as f64 * m.line_h * 3.0;
+                tab.scroll = tab.scroll.clamp(0.0, max);
+                ui.st.wheel = 0;
+            }
+            tab.scroll = tab.scroll.clamp(0.0, max);
+            let pv = tab.preview.as_ref().unwrap();
+            editor::draw_mapped(ui, pv, editor_rect, tab.scroll, style);
             continue;
         }
         // Large files run without wrap (the row map is O(file) per edit).
@@ -4257,6 +4343,45 @@ mod tests {
         assert!(app2.active_doc().unwrap().readonly);
         // Read-only tabs always run in large-file mode.
         assert!(app2.panes[0].tabs[0].large);
+    }
+
+    #[test]
+    fn preview_tab_renders_and_clamps_against_mapped_file() {
+        let dir = std::env::temp_dir().join(format!("waypad-pv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.log");
+        let text: String = (0..2000).map(|i| format!("log line {i}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        let store = temp_store("pv");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let tab = &mut app.panes[0].tabs[0];
+            tab.doc.readonly = true;
+            tab.large = true;
+            tab.preview = Some(waypad_core::LineView::open(&path, 1).unwrap());
+            tab.scroll = 1e9; // far past the truncated document
+        }
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 500).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 500.0);
+        }
+        let tab = &app.panes[0].tabs[0];
+        assert!(
+            tab.line_h > 0.0 && tab.view_h > 0.0,
+            "geometry cached for key scrolling"
+        );
+        let max =
+            (tab.preview.as_ref().unwrap().line_count() as f64 * tab.line_h - tab.view_h).max(0.0);
+        // Clamped against the mapped file (2001 lines), not the Document.
+        assert!(
+            (tab.scroll - max).abs() < 0.01,
+            "scroll {} vs max {}",
+            tab.scroll,
+            max
+        );
+        assert!(max > 2000.0 * tab.line_h - tab.view_h - 0.01);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
