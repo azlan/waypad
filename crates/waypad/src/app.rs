@@ -7272,6 +7272,59 @@ mod tests {
         eprintln!("visual fuzz: min distinct colors per frame = {min_colors}");
     }
 
+    /// README screenshot: a neutral scene (file names only, no paths,
+    /// no dialogs, no open menus - nothing private can leak in).
+    /// Ignored by default; regenerate with
+    /// `cargo test -p waypad readme_screenshot -- --ignored`
+    /// and copy /tmp/waypad-readme.png to docs/screenshot.png.
+    #[test]
+    #[ignore]
+    fn readme_screenshot() {
+        for dark in [false, true] {
+            let store = temp_store(&format!("readme-{dark}"));
+            let mut app = App::new(store, false, true, &[]);
+            app.settings.dark_theme = dark;
+            {
+                let doc = app.active_doc_mut().unwrap();
+                doc.insert(
+                    "fn main() {\n    let greeting = \"hello, waypad\";\n    println!(\"{greeting}\");\n}\n",
+                );
+                doc.path = Some(std::path::PathBuf::from("demo.rs"));
+                doc.set_caret(Pos::new(1, 8), false);
+            }
+            app.new_tab_in(0);
+            {
+                let doc = app.active_doc_mut().unwrap();
+                doc.insert("# Notes\n\n- persistent buffers\n- fast on large files\n");
+                doc.path = Some(std::path::PathBuf::from("notes.md"));
+                doc.set_caret(Pos::new(3, 5), false);
+            }
+            app.panes[0].active = 0;
+            // 2x like a HiDPI display: GitHub shows it at half size,
+            // so the glyphs stay crisp instead of blurry.
+            let scale = 2.0;
+            let (w, h) = (1000.0, 640.0);
+            let mut surf = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                (w * scale) as i32,
+                (h * scale) as i32,
+            )
+            .unwrap();
+            {
+                let ctx = cairo::Context::new(&surf).unwrap();
+                ctx.scale(scale, scale);
+                app.draw_frame(&ctx, w, h);
+            }
+            let path = if dark {
+                "/tmp/waypad-readme-dark.png".to_string()
+            } else {
+                "/tmp/waypad-readme.png".to_string()
+            };
+            let mut f = std::fs::File::create(path).unwrap();
+            surf.write_to_png(&mut f).unwrap();
+        }
+    }
+
     #[test]
     fn tab_reorder_index() {
         let lefts = [10.0, 110.0, 210.0];

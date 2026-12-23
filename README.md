@@ -4,6 +4,8 @@ A fast and small text editor for Wayland. Hand-made interface (no GUI
 toolkit), quick on large files, and it never loses your work: every
 open buffer - including unsaved changes - survives a restart.
 
+![Waypad screenshot](docs/screenshot.png)
+
 ## Highlights
 
 - **Persistent buffers**: tabs, unsaved edits, carets, selections,
