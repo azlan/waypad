@@ -123,6 +123,7 @@ pub struct EditorSettings {
     pub show_line_numbers: bool,
     pub word_wrap: bool,
     pub show_indent_guides: bool,
+    pub show_whitespace: bool,
 }
 
 impl Default for EditorSettings {
@@ -134,6 +135,7 @@ impl Default for EditorSettings {
             show_line_numbers: true,
             word_wrap: false,
             show_indent_guides: true,
+            show_whitespace: false,
         }
     }
 }

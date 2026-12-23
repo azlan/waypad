@@ -15,6 +15,7 @@ pub struct EditorStyle {
     pub show_line_numbers: bool,
     pub word_wrap: bool,
     pub show_indent_guides: bool,
+    pub show_whitespace: bool,
 }
 
 impl Default for EditorStyle {
@@ -25,6 +26,7 @@ impl Default for EditorStyle {
             show_line_numbers: true,
             word_wrap: false,
             show_indent_guides: true,
+            show_whitespace: false,
         }
     }
 }
@@ -125,6 +127,41 @@ pub fn indent_levels(line: &str, tab_width: usize) -> usize {
         }
     }
     d / tw
+}
+
+/// Whitespace markers of a line: `(display col, width, is_tab)` for
+/// spaces and tabs, limited to the visible display range `[start, end)`.
+pub fn whitespace_marks(
+    line: &str,
+    tab_width: usize,
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize, bool)> {
+    let tw = tab_width.max(1);
+    let mut out = Vec::new();
+    let mut dc = 0usize;
+    for c in line.chars() {
+        match c {
+            '\t' => {
+                let w = tw - (dc % tw);
+                if dc >= start && dc < end {
+                    out.push((dc, w, true));
+                }
+                dc += w;
+            }
+            ' ' => {
+                if dc >= start && dc < end {
+                    out.push((dc, 1, false));
+                }
+                dc += 1;
+            }
+            _ => dc += 1,
+        }
+        if dc >= end {
+            break;
+        }
+    }
+    out
 }
 
 /// Char column nearest to a display column (inverse of `display_col`).
@@ -942,6 +979,34 @@ pub fn draw(
                 pal.text,
             );
         }
+        if style.show_whitespace && !large {
+            for (dc, wd, is_tab) in whitespace_marks(&line, m.tab_width, start, end) {
+                let x = x_at(ui, dc);
+                if is_tab {
+                    let x2 = x_at(ui, dc + wd);
+                    ui.ctx
+                        .set_source_rgba(pal.text_dim.0, pal.text_dim.1, pal.text_dim.2, 0.45);
+                    ui.ctx.set_line_width(1.0);
+                    ui.ctx.move_to(x + 2.0, y + m.line_h / 2.0);
+                    ui.ctx.line_to(x2 - 2.0, y + m.line_h / 2.0);
+                    ui.ctx.move_to(x2 - 5.0, y + m.line_h / 2.0 - 2.5);
+                    ui.ctx.line_to(x2 - 2.0, y + m.line_h / 2.0);
+                    ui.ctx.line_to(x2 - 5.0, y + m.line_h / 2.0 + 2.5);
+                    let _ = ui.ctx.stroke();
+                } else {
+                    ui.ctx
+                        .set_source_rgba(pal.text_dim.0, pal.text_dim.1, pal.text_dim.2, 0.5);
+                    ui.ctx.arc(
+                        x + m.char_w / 2.0,
+                        y + m.line_h / 2.0,
+                        1.0,
+                        0.0,
+                        std::f64::consts::TAU,
+                    );
+                    let _ = ui.ctx.fill();
+                }
+            }
+        }
         if show_number && bookmarks.contains(&line_i) {
             ui.ctx
                 .set_source_rgb(pal.accent.0, pal.accent.1, pal.accent.2);
@@ -1402,6 +1467,18 @@ pub fn handle_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whitespace_marker_planning() {
+        assert_eq!(whitespace_marks("a b", 4, 0, 10), vec![(1, 1, false)]);
+        // A tab is one marker spanning to the next tab stop.
+        assert_eq!(whitespace_marks("\tx", 4, 0, 10), vec![(0, 4, true)]);
+        assert_eq!(whitespace_marks("ab\tc", 4, 0, 10), vec![(2, 2, true)]);
+        // Only the visible range is planned.
+        let marks = whitespace_marks("    x", 4, 1, 3);
+        assert_eq!(marks, vec![(1, 1, false), (2, 1, false)]);
+        assert!(whitespace_marks("abc", 4, 0, 10).is_empty());
+    }
 
     #[test]
     fn indent_depth() {
