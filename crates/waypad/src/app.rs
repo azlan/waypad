@@ -15,7 +15,7 @@ use waypad_core::buffer::char_len;
 use waypad_core::session::{WindowSession, SESSION_VERSION};
 use waypad_core::{
     DocId, Document, DocumentStore, EditorSettings, LayoutNode, LineEnding, PaneSession, Pos,
-    Session, SplitDir, Store, TabSession, WindowState,
+    Session, SidebarState, SplitDir, Store, TabSession, WindowState,
 };
 
 use crate::editor::{self, EditEffect, EditorStyle};
@@ -301,6 +301,45 @@ impl Sidebar {
             self.expanded.insert(path.to_path_buf());
         }
         self.rebuild();
+    }
+}
+
+/// Rebuild a sidebar from its persisted state. A root that no
+/// longer exists (or is not a directory) restores as no sidebar.
+fn sidebar_from_state(st: &SidebarState) -> Option<Sidebar> {
+    let root = PathBuf::from(&st.root);
+    if !root.is_dir() {
+        return None;
+    }
+    let mut sb = Sidebar::new(root);
+    sb.expanded = st
+        .expanded
+        .iter()
+        .map(PathBuf::from)
+        .collect::<HashSet<_>>();
+    sb.expanded.insert(sb.root.clone());
+    sb.rebuild();
+    sb.scroll = st.scroll.max(0.0);
+    sb.width = if st.width.is_finite() && st.width >= 120.0 && st.width <= 4000.0 {
+        st.width
+    } else {
+        220.0
+    };
+    sb.visible = st.visible;
+    Some(sb)
+}
+
+fn sidebar_to_state(sb: &Sidebar) -> SidebarState {
+    SidebarState {
+        root: sb.root.to_string_lossy().into_owned(),
+        expanded: sb
+            .expanded
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        scroll: sb.scroll,
+        width: sb.width,
+        visible: sb.visible,
     }
 }
 
@@ -631,9 +670,10 @@ impl App {
         let mut active_pane = 0usize;
         let mut referenced: HashSet<String> = HashSet::new();
         let mut recent_files: Vec<String> = Vec::new();
-        let sidebar: Option<Sidebar> = None;
+        let mut sidebar: Option<Sidebar> = None;
         let mut docs = DocumentStore::new();
         if let Some(s) = &session {
+            sidebar = s.sidebar.as_ref().and_then(sidebar_from_state);
             settings = s.settings.clone();
             untitled_counter = s.untitled_counter;
             normal_size = (s.window.width.max(320), s.window.height.max(240));
@@ -1587,6 +1627,7 @@ impl App {
                 settings: self.settings.clone(),
                 untitled_counter: self.untitled_counter,
                 recent_files: self.recent_files.clone(),
+                sidebar: None,
             }
             .sanitize();
             if self.store.save_window_state(&state).is_ok() {
@@ -2920,6 +2961,7 @@ impl App {
             settings: self.settings.clone(),
             untitled_counter: self.untitled_counter,
             recent_files: self.recent_files.clone(),
+            sidebar: self.sidebar.as_ref().map(sidebar_to_state),
         }
     }
 
@@ -8238,6 +8280,54 @@ mod tests {
         let app2 = App::new(store, true, true, &[]);
         assert!(app2.sidebar.is_none(), "no folder restored");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opened_folder_restores_across_launch() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-folderrestore-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        std::fs::write(dir.join("sub").join("g.txt"), "y").unwrap();
+        let store = temp_store("folderrestore");
+        {
+            let mut app = App::new(store.clone(), false, true, &[]);
+            app.complete_file_choice(dir.clone(), FileMode::OpenFolder, None, false);
+            let sb = app.sidebar.as_mut().unwrap();
+            sb.toggle(&dir.join("sub"));
+            sb.width = 300.0;
+            sb.scroll = 20.0;
+            app.shutdown();
+        }
+        // Relaunch: folder, expansion, width, scroll and visibility
+        // all come back.
+        let mut app = App::new(store.clone(), true, true, &[]);
+        let sb = app.sidebar.as_ref().expect("folder restored");
+        assert_eq!(sb.root, dir);
+        assert_eq!(sb.width, 300.0);
+        assert_eq!(sb.scroll, 20.0);
+        assert!(sb.visible);
+        assert!(sb.expanded.contains(&dir.join("sub")), "expansion kept");
+        assert!(
+            sb.rows
+                .iter()
+                .any(|r| r.path == dir.join("sub").join("g.txt")),
+            "expanded rows rebuilt"
+        );
+        // Hidden state persists too.
+        app.exec_action(Action::ToggleSidebar);
+        app.shutdown();
+        drop(app);
+        let app = App::new(store.clone(), true, true, &[]);
+        assert!(!app.sidebar.as_ref().expect("folder kept").visible);
+        drop(app);
+        // A root that no longer exists restores as no sidebar.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let app = App::new(store, true, true, &[]);
+        assert!(app.sidebar.is_none());
     }
 
     #[test]

@@ -64,7 +64,9 @@ Model:
   session id (window position restore through xdg-session-management-v1
   where supported - see below), the pane layout tree
   (`Leaf(pane)` / `Split { dir, ratio, first, second }`), each pane's
-  tab list and active tab, and per tab: id, path, title, dirty flag,
+  tab list and active tab, the folder sidebar (root, expanded dirs,
+  scroll, width, visibility - per window, in `WindowState` for
+  slots), and per tab: id, path, title, dirty flag,
   backup file name, caret/anchor (line, col), scroll offsets, line
   ending. `#[serde(default)]` everywhere so old sessions still load.
 - A **modified** buffer's full text is written to its backup file

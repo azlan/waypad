@@ -18,6 +18,8 @@ pub struct Session {
     pub untitled_counter: usize,
     /// Most recently opened/saved paths, newest first.
     pub recent_files: Vec<String>,
+    /// Open folder sidebar (root, expanded dirs, width, visibility).
+    pub sidebar: Option<SidebarState>,
 }
 
 impl Default for Session {
@@ -31,6 +33,31 @@ impl Default for Session {
             settings: EditorSettings::default(),
             untitled_counter: 0,
             recent_files: Vec::new(),
+            sidebar: None,
+        }
+    }
+}
+
+/// Serializable folder-sidebar state for one window.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct SidebarState {
+    pub root: String,
+    /// Expanded directory paths (lossy UTF-8).
+    pub expanded: Vec<String>,
+    pub scroll: f64,
+    pub width: f64,
+    pub visible: bool,
+}
+
+impl Default for SidebarState {
+    fn default() -> Self {
+        Self {
+            root: String::new(),
+            expanded: Vec::new(),
+            scroll: 0.0,
+            width: 220.0,
+            visible: true,
         }
     }
 }
@@ -117,6 +144,7 @@ pub struct WindowState {
     pub settings: EditorSettings,
     pub untitled_counter: usize,
     pub recent_files: Vec<String>,
+    pub sidebar: Option<SidebarState>,
 }
 
 impl Default for WindowState {
@@ -130,6 +158,7 @@ impl Default for WindowState {
             settings: EditorSettings::default(),
             untitled_counter: 0,
             recent_files: Vec::new(),
+            sidebar: None,
         }
     }
 }
@@ -162,6 +191,7 @@ impl WindowState {
             settings: s.settings.clone(),
             untitled_counter: s.untitled_counter,
             recent_files: s.recent_files.clone(),
+            sidebar: s.sidebar.clone(),
         }
     }
 
@@ -176,6 +206,7 @@ impl WindowState {
             settings: self.settings.clone(),
             untitled_counter: self.untitled_counter,
             recent_files: self.recent_files.clone(),
+            sidebar: self.sidebar.clone(),
         }
     }
 }
@@ -472,6 +503,13 @@ mod tests {
         s.window.width = 900;
         s.untitled_counter = 7;
         s.recent_files = vec!["/tmp/a.txt".into()];
+        s.sidebar = Some(SidebarState {
+            root: "/tmp/proj".into(),
+            expanded: vec!["/tmp/proj".into(), "/tmp/proj/src".into()],
+            scroll: 42.0,
+            width: 300.0,
+            visible: false,
+        });
         let w = WindowState::from_session("win-1", &s);
         assert_eq!(w.id, "win-1");
         assert_eq!(w.panes.len(), 2);
@@ -481,6 +519,18 @@ mod tests {
         assert_eq!(back.untitled_counter, 7);
         assert_eq!(back.recent_files, vec!["/tmp/a.txt".to_string()]);
         assert_eq!(back.layout.leaves(), vec![0, 1]);
+        let sb = back.sidebar.expect("sidebar roundtrips");
+        assert_eq!(sb.root, "/tmp/proj");
+        assert_eq!(sb.expanded.len(), 2);
+        assert_eq!(sb.width, 300.0);
+        assert!(!sb.visible);
+        // Sessions written before the sidebar field still load.
+        let old: Session = serde_json::from_str("{}").unwrap();
+        assert!(old.sidebar.is_none());
+        let old_w: WindowState = serde_json::from_str("{}").unwrap();
+        assert!(old_w.sidebar.is_none());
+        assert_eq!(SidebarState::default().width, 220.0);
+        assert!(SidebarState::default().visible);
     }
 
     #[test]

@@ -34,5 +34,6 @@ pub use persist::{Paths, Store};
 pub use piece_table::{ByteSource, PieceLines, PieceTable};
 pub use probe::{probe_file, FileProbe};
 pub use session::{
-    EditorSettings, LayoutNode, PaneSession, Session, SplitDir, TabSession, WindowState,
+    EditorSettings, LayoutNode, PaneSession, Session, SidebarState, SplitDir, TabSession,
+    WindowState,
 };
