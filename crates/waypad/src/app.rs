@@ -5,7 +5,7 @@
 //! [`Document`] plus view state (scroll). The session snapshot in
 //! `waypad-core` mirrors this 1:1 for persistence.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -118,10 +118,6 @@ pub struct Pane {
     pub active: usize,
     /// Horizontal offset of the tab strip when tabs overflow.
     pub tab_scroll: f64,
-    /// Read-only mirror of another pane's tab: (source pane, doc id).
-    pub mirror: Option<(usize, String)>,
-    pub mirror_scroll: f64,
-    pub mirror_scroll_x: f64,
     // Computed every frame:
     pub rect: Rect,
     pub strip_rect: Rect,
@@ -134,9 +130,6 @@ impl Default for Pane {
             tabs: Vec::new(),
             active: 0,
             tab_scroll: 0.0,
-            mirror: None,
-            mirror_scroll: 0.0,
-            mirror_scroll_x: 0.0,
             rect: Rect::default(),
             strip_rect: Rect::default(),
             editor_rect: Rect::default(),
@@ -677,6 +670,9 @@ impl App {
         let mut recent_files: Vec<String> = Vec::new();
         let mut sidebar: Option<Sidebar> = None;
         let mut docs = DocumentStore::new();
+        // Mirrored tabs share one document id in the snapshot; the
+        // second view re-acquires it instead of reopening the file.
+        let mut shared_docs: HashMap<String, DocId> = HashMap::new();
         if let Some(s) = &session {
             sidebar = s.sidebar.as_ref().and_then(sidebar_from_state);
             settings = s.settings.clone();
@@ -693,7 +689,8 @@ impl App {
                     if let Some(b) = &ts.backup {
                         referenced.insert(b.clone());
                     }
-                    pane.tabs.push(restore_tab(&mut docs, &store, ts));
+                    pane.tabs
+                        .push(restore_tab(&mut docs, &store, ts, &mut shared_docs));
                 }
                 pane.active = ps.active.min(pane.tabs.len().saturating_sub(1));
                 panes.push(pane);
@@ -1325,11 +1322,31 @@ impl App {
         }
     }
 
+    /// True when another live tab shows the same document (a mirror
+    /// view): closing this tab then closes only the view, not the
+    /// document, so no save prompt and no backup deletion.
+    fn doc_shared_elsewhere(&self, pane_idx: usize, tab_idx: usize) -> bool {
+        let Some(doc_id) = self
+            .panes
+            .get(pane_idx)
+            .and_then(|p| p.tabs.get(tab_idx))
+            .map(|t| t.doc_id)
+        else {
+            return false;
+        };
+        self.panes.iter().enumerate().any(|(pi, p)| {
+            p.tabs
+                .iter()
+                .enumerate()
+                .any(|(ti, t)| t.doc_id == doc_id && (pi != pane_idx || ti != tab_idx))
+        })
+    }
+
     fn request_close_tab(&mut self, pane_idx: usize, tab_idx: usize) {
         let Some(tab) = self.panes.get(pane_idx).and_then(|p| p.tabs.get(tab_idx)) else {
             return;
         };
-        if tab.doc(&self.docs).dirty {
+        if tab.doc(&self.docs).dirty && !self.doc_shared_elsewhere(pane_idx, tab_idx) {
             self.dialog = Some(Dialog::ConfirmClose {
                 pane: pane_idx,
                 tab: tab_idx,
@@ -1351,7 +1368,19 @@ impl App {
         while self.closed_tabs.len() > self.closed_cap {
             let evicted = self.closed_tabs.remove(0);
             if let Some(b) = &evicted.backup {
-                let _ = self.store.remove_backup(b);
+                // A shared document's other view may still reference
+                // this backup file; only delete it when nothing does.
+                let referenced = self
+                    .panes
+                    .iter()
+                    .any(|p| p.tabs.iter().any(|t| t.backup.as_ref() == Some(b)))
+                    || self
+                        .closed_tabs
+                        .iter()
+                        .any(|t| t.backup.as_ref() == Some(b));
+                if !referenced {
+                    let _ = self.store.remove_backup(b);
+                }
             }
             // The history held this tab's document reference;
             // eviction is the last release.
@@ -1385,13 +1414,6 @@ impl App {
         for t in &removed.tabs {
             self.docs.release(t.doc_id);
         }
-        for p in &mut self.panes {
-            match p.mirror.clone() {
-                Some((src, _)) if src == pane_idx => p.mirror = None,
-                Some((src, id)) if src > pane_idx => p.mirror = Some((src - 1, id)),
-                _ => {}
-            }
-        }
         if pane_idx < self.active_pane {
             self.active_pane -= 1;
         }
@@ -1411,10 +1433,6 @@ impl App {
         if self.panes.len() <= 1 {
             return;
         }
-        if self.panes[self.active_pane].mirror.is_some() {
-            self.panes[self.active_pane].mirror = None;
-            return;
-        }
         let src = self.active_pane;
         let target = self
             .layout
@@ -1423,8 +1441,19 @@ impl App {
             .find(|p| *p != src)
             .unwrap_or(0);
         let tabs = std::mem::take(&mut self.panes[src].tabs);
-        let n = tabs.len();
-        self.panes[target].tabs.extend(tabs);
+        // A mirrored (shared) tab is just a view: merging closes the
+        // view here instead of duplicating it in the target pane. The
+        // document lives on in its other view.
+        let mut moved = Vec::new();
+        for t in tabs {
+            if self.docs.is_shared(t.doc_id) {
+                self.docs.release(t.doc_id);
+            } else {
+                moved.push(t);
+            }
+        }
+        let n = moved.len();
+        self.panes[target].tabs.extend(moved);
         if n > 0 {
             self.panes[target].active = self.panes[target].tabs.len() - 1;
         }
@@ -1791,10 +1820,7 @@ impl App {
         }
         for (i, p) in self.panes.iter().enumerate() {
             if p.rect.contains(x, y) {
-                self.active_pane = match p.mirror {
-                    Some((src, _)) if src < self.panes.len() => src,
-                    _ => i,
-                };
+                self.active_pane = i;
             }
         }
     }
@@ -2420,26 +2446,47 @@ impl App {
             Action::MoveTabOther => self.move_tab_to_other(),
             Action::MirrorToOtherView => {
                 if self.panes.len() > 1 {
+                    // A mirror is a real second tab sharing the same
+                    // document (one more store reference): it edits,
+                    // scrolls and closes like any tab, and the other
+                    // view sees every change immediately.
                     let src = self.active_pane;
-                    let Some(id) = self.panes[src]
-                        .tabs
-                        .get(self.panes[src].active)
-                        .map(|t| t.doc(&self.docs).id.clone())
-                    else {
+                    let Some(src_tab) = self.panes[src].tabs.get(self.panes[src].active) else {
                         return;
                     };
+                    let doc_id = src_tab.doc_id;
+                    let rev = src_tab.doc(&self.docs).revision;
+                    let backup = src_tab.backup.clone();
                     let target = self
                         .layout
                         .leaves()
                         .into_iter()
                         .find(|p| *p != src)
                         .unwrap_or(0);
-                    if self.panes[target].mirror == Some((src, id.clone())) {
-                        self.panes[target].mirror = None;
-                    } else {
-                        self.panes[target].mirror = Some((src, id));
-                        self.panes[target].mirror_scroll = 0.0;
-                        self.active_pane = src;
+                    if let Some(ti) = self.panes[target]
+                        .tabs
+                        .iter()
+                        .position(|t| t.doc_id == doc_id)
+                    {
+                        // Toggle off: drop the clone view. Its backup
+                        // name is shared with the surviving view, so
+                        // the file is left for that tab's autosave.
+                        let tab = self.panes[target].tabs.remove(ti);
+                        self.docs.release(tab.doc_id);
+                        let pane = &mut self.panes[target];
+                        if pane.active >= pane.tabs.len() {
+                            pane.active = pane.tabs.len().saturating_sub(1);
+                        }
+                        self.session_dirty = true;
+                        if self.panes[target].tabs.is_empty() && self.panes.len() > 1 {
+                            self.remove_pane(target);
+                        }
+                    } else if self.docs.acquire(doc_id).is_some() {
+                        let mut tab = Tab::new(doc_id, rev);
+                        tab.backup = backup;
+                        self.panes[target].tabs.push(tab);
+                        self.panes[target].active = self.panes[target].tabs.len() - 1;
+                        self.session_dirty = true;
                     }
                 }
             }
@@ -2551,17 +2598,7 @@ impl App {
             }
             Action::NextPane | Action::PrevPane => {
                 let forward = matches!(action, Action::NextPane);
-                let leaves: Vec<usize> = self
-                    .layout
-                    .leaves()
-                    .into_iter()
-                    .filter(|p| {
-                        self.panes
-                            .get(*p)
-                            .map(|x| x.mirror.is_none())
-                            .unwrap_or(false)
-                    })
-                    .collect();
+                let leaves: Vec<usize> = self.layout.leaves();
                 if !leaves.is_empty() {
                     self.active_pane = next_pane(&leaves, self.active_pane, forward);
                 }
@@ -3420,22 +3457,6 @@ impl App {
                     multi_pane: self.panes.len() > 1,
                 };
                 for pi in 0..self.panes.len() {
-                    let mirror = self.panes[pi].mirror.clone();
-                    if let Some((src_pane, src_id)) = mirror {
-                        if src_pane < self.panes.len() && src_pane != pi {
-                            // Disjoint borrows: mirror pane + its source.
-                            let (a, b) = if pi < src_pane {
-                                let (l, r) = self.panes.split_at_mut(src_pane);
-                                (&mut l[pi], &mut r[0])
-                            } else {
-                                let (l, r) = self.panes.split_at_mut(pi);
-                                (&mut r[0], &mut l[src_pane])
-                            };
-                            draw_mirror(&mut ui, a, b, &src_id, &style, &mut self.docs);
-                            continue;
-                        }
-                        self.panes[pi].mirror = None;
-                    }
                     draw_pane(
                         &mut ui,
                         &mut self.panes[pi],
@@ -3869,12 +3890,43 @@ impl App {
     }
 }
 
-fn restore_tab(docs: &mut DocumentStore, store: &Store, ts: &TabSession) -> Tab {
+fn restore_tab(
+    docs: &mut DocumentStore,
+    store: &Store,
+    ts: &TabSession,
+    shared_docs: &mut HashMap<String, DocId>,
+) -> Tab {
     let id = if ts.id.is_empty() {
         fresh_id()
     } else {
         ts.id.clone()
     };
+    // Second view of a mirrored document: take another reference on
+    // the already-restored document (its caret/selection are the
+    // shared ones) with this tab's own scroll and backup name.
+    if let Some(&existing) = shared_docs.get(&id) {
+        if docs.acquire(existing) == Some(existing) {
+            return Tab {
+                transient: false,
+                placeholder: false,
+                backup_rev: docs.get(existing).map(|d| d.revision).unwrap_or(0),
+                backup: ts.backup.clone(),
+                lex: crate::syntax::LexCache::new(),
+                wrap: crate::editor::WrapCache::new(),
+                lang: crate::syntax::Lang::from_key(&ts.language),
+                width: crate::editor::WidthCache::new(),
+                large: false,
+                last_backup: None,
+                preview: None,
+                line_h: 0.0,
+                view_h: 0.0,
+                bookmarks: Default::default(),
+                doc_id: existing,
+                scroll: ts.scroll,
+                scroll_x: ts.scroll_x,
+            };
+        }
+    }
     let path = ts
         .path
         .as_ref()
@@ -3909,6 +3961,7 @@ fn restore_tab(docs: &mut DocumentStore, store: &Store, ts: &TabSession) -> Tab 
     doc.anchor = ts.anchor.map(|(l, c)| doc.buffer.clamp(Pos::new(l, c)));
     let backup_rev = doc.revision;
     let doc_id = docs.add(doc);
+    shared_docs.insert(id, doc_id);
     Tab {
         transient: false,
         placeholder: false,
@@ -4236,107 +4289,17 @@ fn tab_index_at(lefts: &[f64], widths: &[f64], x: f64) -> usize {
 }
 
 fn tab_title(tab: &Tab, docs: &DocumentStore) -> String {
-    tab.doc(docs).title()
+    // Mirrored tabs (a second view of a shared document) carry the
+    // same marker the old read-only mirror strip showed.
+    if docs.is_shared(tab.doc_id) {
+        format!("⇄ {}", tab.doc(docs).title())
+    } else {
+        tab.doc(docs).title()
+    }
 }
 
 fn tab_width(ui: &Ui, tab: &Tab, docs: &DocumentStore) -> f64 {
     (ui.measure(&tab_title(tab, docs), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
-}
-
-/// Read-only mirror of another pane's document (same buffer, second
-/// view). Scrolls independently; clicking the pane focuses the source.
-fn draw_mirror(
-    ui: &mut Ui,
-    mirror: &mut Pane,
-    source: &mut Pane,
-    src_id: &str,
-    style: &EditorStyle,
-    docs: &mut DocumentStore,
-) {
-    let strip = mirror.strip_rect;
-    let editor_rect = mirror.editor_rect;
-    ui.fill(strip, ui.st.palette.window);
-    ui.hline(
-        strip.x,
-        strip.right(),
-        strip.bottom() - 0.5,
-        ui.st.palette.border,
-    );
-    let title = source
-        .tabs
-        .iter()
-        .find(|t| t.doc(&docs).id == src_id)
-        .map(|t| t.doc(&docs).title())
-        .unwrap_or_else(|| "(closed)".to_string());
-    let label = format!("⇄ {title}");
-    let shown = elide(ui, &label, FontKind::Sans, 13.0, (strip.w - 40.0).max(10.0));
-    ui.text(
-        strip.x + 10.0,
-        ui.line_top(strip, 13.0),
-        &shown,
-        FontKind::Sans,
-        13.0,
-        ui.st.palette.text_dim,
-    );
-    let cr = Rect::new(strip.right() - 25.0, strip.y + 6.0, 18.0, 18.0);
-    if ui.button(&format!("unmirror-{src_id}"), cr, "×", true) {
-        mirror.mirror = None;
-        return;
-    }
-    let Some(tab_i) = source.tabs.iter().position(|t| t.doc(&docs).id == src_id) else {
-        ui.fill(editor_rect, ui.st.palette.field_bg);
-        return;
-    };
-    let tab = &mut source.tabs[tab_i];
-    let m = editor::metrics(ui, tab.doc(&docs), editor_rect, style);
-    let max = editor::max_scroll(ui, tab.doc(&docs), editor_rect, style, &mut tab.wrap);
-    if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) && ui.st.wheel != 0 {
-        mirror.mirror_scroll += ui.st.wheel as f64 * m.line_h * 3.0;
-        ui.st.wheel = 0;
-    }
-    mirror.mirror_scroll = mirror.mirror_scroll.clamp(0.0, max);
-    // A click in the mirror moves the one shared caret.
-    if let Some((px, py)) = ui.st.press {
-        if editor_rect.contains(px, py) && !ui.st.press_claimed {
-            ui.st.press_claimed = true;
-            let pos = editor::pos_at_point(
-                ui,
-                tab.doc(&docs),
-                editor_rect,
-                mirror.mirror_scroll,
-                mirror.mirror_scroll_x,
-                style,
-                &mut tab.wrap,
-                px,
-                py,
-            );
-            tab.doc_mut(docs).set_caret(pos, false);
-        }
-    }
-    let lang = tab
-        .lang
-        .unwrap_or_else(|| crate::syntax::detect(tab.doc(&docs).path.as_deref()));
-    let syn = if lang == crate::syntax::Lang::Plain {
-        None
-    } else {
-        Some((lang, &mut tab.lex))
-    };
-    editor::draw(
-        ui,
-        docs.get(tab.doc_id).expect("tab document alive"),
-        &[],
-        editor_rect,
-        mirror.mirror_scroll,
-        mirror.mirror_scroll_x,
-        style,
-        true,
-        true,
-        syn,
-        &mut tab.wrap,
-        &mut tab.width,
-        tab.large,
-        &tab.bookmarks,
-    );
 }
 
 fn draw_pane(
@@ -7996,10 +7959,8 @@ mod tests {
                 }
                 assert!(app.active_pane < app.panes.len(), "active pane in range");
                 for p in &app.panes {
-                    if p.mirror.is_none() {
-                        assert!(!p.tabs.is_empty(), "non-mirror pane keeps a tab");
-                        assert!(p.active < p.tabs.len(), "pane active in range");
-                    }
+                    assert!(!p.tabs.is_empty(), "every pane keeps a tab");
+                    assert!(p.active < p.tabs.len(), "pane active in range");
                     for t in &p.tabs {
                         let lc = t.doc(&app.docs).buffer.line_count();
                         assert!(t.doc(&app.docs).caret.line < lc, "caret line in range");
@@ -9006,6 +8967,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Split, then mirror pane 0's tab into pane 1; returns the
+    /// clone tab's index in pane 1 and the shared DocId.
+    fn make_mirror(app: &mut App) -> (usize, DocId) {
+        app.split_pane(SplitDir::Row);
+        app.active_pane = 0;
+        let src_id = app.panes[0].tabs[0].doc_id;
+        app.exec_action(Action::MirrorToOtherView);
+        let clone_idx = app.panes[1]
+            .tabs
+            .iter()
+            .position(|t| t.doc_id == src_id)
+            .expect("mirror creates a shared tab in the other pane");
+        (clone_idx, src_id)
+    }
+
+    #[test]
+    fn mirror_to_other_view_makes_an_editable_shared_tab() {
+        let store = temp_store("mirroredit");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("line one\nline two\nline three\nline four\n");
+        let (clone_idx, src_id) = make_mirror(&mut app);
+        assert_eq!(app.docs.refs(src_id), 2, "clone holds a second reference");
+        assert_eq!(app.panes[1].active, clone_idx);
+        // Type through the clone view (the normal editor key path):
+        // the source view's document changes immediately.
+        app.active_pane = 1;
+        use xkbcommon::xkb::keysyms::KEY_x;
+        let effect = {
+            let doc = app.tab_doc_mut(1, clone_idx).unwrap();
+            crate::editor::handle_key(doc, KEY_x, false, false, false, "X", 4)
+        };
+        assert_eq!(effect, crate::editor::EditEffect::Handled);
+        assert!(app.tab_doc(0, 0).unwrap().text().ends_with('X'));
+        assert_eq!(
+            app.tab_doc(0, 0).unwrap().text(),
+            app.tab_doc(1, clone_idx).unwrap().text()
+        );
+        // Toggling from the source pane removes only the clone view.
+        app.active_pane = 0;
+        app.exec_action(Action::MirrorToOtherView);
+        assert_eq!(app.docs.refs(src_id), 1);
+        assert!(
+            app.panes[1].tabs.iter().all(|t| t.doc_id != src_id),
+            "clone view gone from pane 1"
+        );
+        assert!(app.tab_doc(0, 0).unwrap().text().ends_with('X'));
+    }
+
+    #[test]
+    fn closing_a_mirror_view_keeps_the_dirty_document() {
+        let store = temp_store("mirrorclose");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("unsaved work\n");
+        let (clone_idx, src_id) = make_mirror(&mut app);
+        assert!(app.tab_doc(0, 0).unwrap().dirty);
+        // Closing the clone view is not closing the document: no
+        // save prompt, and the source tab keeps the dirty text.
+        app.request_close_tab(1, clone_idx);
+        assert!(app.dialog.is_none(), "no save prompt for a view-only close");
+        assert!(app.panes[1].tabs.iter().all(|t| t.doc_id != src_id));
+        assert_eq!(app.tab_doc(0, 0).unwrap().text(), "unsaved work\n");
+        assert!(app.docs.get(src_id).is_some());
+    }
+
+    #[test]
+    fn mirrored_tabs_restore_as_one_shared_document() {
+        let store = temp_store("mirrorrestore");
+        let mut app = App::new(store.clone(), false, true, &[]);
+        app.active_doc_mut().unwrap().insert("shared text\nmore\n");
+        let (clone_idx, _) = make_mirror(&mut app);
+        app.panes[1].tabs[clone_idx].scroll = 42.0;
+        let state = WindowState::from_session("win-mirror", &app.session_snapshot());
+        drop(app);
+        store.save_window_state(&state).unwrap();
+        let app = App::new_for_window(store, "win-mirror", true, &[]);
+        assert_eq!(app.panes.len(), 2);
+        let src = app.panes[0].tabs[0].doc_id;
+        let clone = app.panes[1]
+            .tabs
+            .iter()
+            .find(|t| t.doc_id == src)
+            .expect("restored clone view shares the source document");
+        assert_eq!(app.docs.refs(src), 2);
+        assert_eq!(src, clone.doc_id);
+        assert_eq!(
+            clone.scroll, 42.0,
+            "per-view scroll survives the round trip"
+        );
+        assert_eq!(
+            app.tab_doc(0, 0).unwrap().text(),
+            app.tab_doc(
+                1,
+                app.panes[1]
+                    .tabs
+                    .iter()
+                    .position(|t| t.doc_id == src)
+                    .unwrap()
+            )
+            .unwrap()
+            .text()
+        );
+    }
+
     #[test]
     fn clicking_the_mirror_moves_the_shared_caret() {
         let store = temp_store("mirrorclick");
@@ -9013,10 +9079,9 @@ mod tests {
         app.active_doc_mut()
             .unwrap()
             .insert("line one\nline two\nline three\nline four\n");
-        app.split_pane(SplitDir::Row);
-        let src_id = app.panes[0].tabs[0].doc(&app.docs).id.clone();
-        app.panes[1].mirror = Some((0, src_id));
-        app.active_pane = 0;
+        let (clone_idx, _) = make_mirror(&mut app);
+        app.active_pane = 1;
+        app.panes[1].active = clone_idx;
         let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 500).unwrap();
         {
             let ctx = cairo::Context::new(&surf).unwrap();

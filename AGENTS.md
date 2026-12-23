@@ -255,9 +255,15 @@ session snapshot/restore go through the handles. Closing a tab
 moves its reference to the reopen history; eviction from the
 history (or removing a pane with tabs) releases it and frees the
 document at the last reference. Two tabs can share one document
-(`docs.acquire`); the mirror pane still renders a second view by
-document-id string and stays read-only — making a mirror an
-editable shared tab is future work.
+(`docs.acquire`): **Mirror to Other View** creates exactly that —
+a real, editable tab in the other pane sharing the source tab's
+`DocId` (marked ⇄ in the strip), with its own scroll and view
+caches but the one shared caret/selection/undo. Closing a mirrored
+tab closes only the view (no save prompt while another view lives);
+merging its pane drops the view instead of moving it. Session
+snapshots write both tabs with the same document id, and restore
+re-acquires the first restored document for the second view
+(`restore_tab`'s shared-docs map) instead of reopening the file.
 
 ## Conventions
 
