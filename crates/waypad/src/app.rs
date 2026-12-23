@@ -3721,11 +3721,9 @@ mod tests {
         app.settings.word_wrap = true;
         // Highlight the pane that contains the matches.
         app.active_pane = 0;
-        app.ctx_menu = Some(CtxMenu {
-            x: 320.0,
-            y: 180.0,
-            items: ctx_items(&app.panes[0].tabs[0]),
-        });
+        // Edit menu open with the keyboard highlight on Toggle Comment.
+        app.ui.open_menu = Some("Edit".into());
+        app.ui.menu_sel = Some(16);
         let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1100, 760).unwrap();
         {
             let ctx = cairo::Context::new(&surf).unwrap();
