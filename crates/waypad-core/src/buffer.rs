@@ -40,107 +40,324 @@ pub fn byte_of(s: &str, char_idx: usize) -> usize {
 
 /// Char count of `s`.
 pub fn char_len(s: &str) -> usize {
-    s.chars().count()
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
 }
 
 /// End position after inserting `text` at `start`.
 fn advance(start: Pos, text: &str) -> Pos {
-    let parts: Vec<&str> = text.split('\n').collect();
-    if parts.len() == 1 {
-        Pos::new(start.line, start.col + char_len(parts[0]))
-    } else {
-        Pos::new(
-            start.line + parts.len() - 1,
-            char_len(parts[parts.len() - 1]),
-        )
+    match text.rsplit_once('\n') {
+        None => Pos::new(start.line, start.col + char_len(text)),
+        Some((head, tail)) => Pos::new(start.line + head.matches('\n').count() + 1, char_len(tail)),
     }
 }
 
-/// Fenwick tree (binary indexed tree) over `char_count + 1` per line:
-/// prefix sums and offset -> line lookup in O(log n). Line insertions
-/// shift indices, which a Fenwick tree cannot do, so it is rebuilt
-/// only when the line count changes (single-line edits stay O(log n)).
-#[derive(Clone, Debug, Default)]
-struct Fenwick {
-    tree: Vec<u64>,
+const NIL: u32 = u32::MAX;
+
+/// One node of the order-statistic treap: a line's `char_count + 1`
+/// plus subtree aggregates (lines below, chars below), so line lookups
+/// and offsets stay O(log n) while lines are inserted or removed.
+#[derive(Clone, Copy, Debug)]
+struct CountNode {
+    sum: u64,
+    value: u32,
+    size: u32,
+    left: u32,
+    right: u32,
 }
 
-impl Fenwick {
-    fn build(values: &[usize]) -> Self {
-        let n = values.len();
-        let mut tree = vec![0u64; n + 1];
-        for (i, v) in values.iter().enumerate() {
-            tree[i + 1] += *v as u64;
-            let k = i + 1;
-            let parent = k + (k & k.wrapping_neg()); // k + lowbit(k)
-            if parent <= n {
-                tree[parent] += tree[i + 1];
+/// Treap priority of a node slot: a fixed pseudorandom value, so it
+/// costs no memory and stays stable across merges (slots keep their
+/// identity until freed).
+fn prio(i: u32) -> u32 {
+    let mut x = (i as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as u32
+}
+
+/// Per-line char counts (`+1` each) in an implicit treap keyed by line
+/// order. Unlike a Fenwick tree it can insert and remove lines at an
+/// index without shifting every entry: edits that add or remove lines
+/// cost O(log n), not O(lines).
+#[derive(Clone, Debug)]
+struct LineCounts {
+    nodes: Vec<CountNode>,
+    free: Vec<u32>,
+    root: u32,
+}
+
+impl LineCounts {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            root: NIL,
+        }
+    }
+
+    fn from_values(values: impl Iterator<Item = u32>) -> Self {
+        let mut s = Self::new();
+        s.root = s.build(values);
+        s
+    }
+
+    fn alloc(&mut self, value: u32) -> u32 {
+        let node = CountNode {
+            sum: value as u64,
+            value,
+            size: 1,
+            left: NIL,
+            right: NIL,
+        };
+        match self.free.pop() {
+            Some(i) => {
+                self.nodes[i as usize] = node;
+                i
+            }
+            None => {
+                self.nodes.push(node);
+                (self.nodes.len() - 1) as u32
             }
         }
-        Self { tree }
     }
 
-    /// Rebuild in place from `(char_count + 1)` values, reusing the
-    /// allocation (the rebuild runs on every line-count change).
-    fn rebuild_from(&mut self, values: impl ExactSizeIterator<Item = u64>) {
-        self.tree.clear();
-        self.tree.push(0);
-        self.tree.extend(values);
-        let n = self.tree.len() - 1;
-        for k in 1..=n {
-            let parent = k + (k & k.wrapping_neg());
-            if parent <= n {
-                let v = self.tree[k];
-                self.tree[parent] += v;
+    fn release(&mut self, t: u32) {
+        let mut stack = vec![t];
+        while let Some(n) = stack.pop() {
+            if n == NIL {
+                continue;
+            }
+            let node = self.nodes[n as usize];
+            stack.push(node.left);
+            stack.push(node.right);
+            self.free.push(n);
+        }
+    }
+
+    fn size(&self, t: u32) -> u32 {
+        if t == NIL {
+            0
+        } else {
+            self.nodes[t as usize].size
+        }
+    }
+
+    fn sum(&self, t: u32) -> u64 {
+        if t == NIL {
+            0
+        } else {
+            self.nodes[t as usize].sum
+        }
+    }
+
+    fn pull(&mut self, t: u32) {
+        let (l, r) = (self.nodes[t as usize].left, self.nodes[t as usize].right);
+        let (ls, rs) = (self.size(l), self.size(r));
+        let (lsum, rsum) = (self.sum(l), self.sum(r));
+        let n = &mut self.nodes[t as usize];
+        n.size = 1 + ls + rs;
+        n.sum = n.value as u64 + lsum + rsum;
+    }
+
+    fn merge(&mut self, a: u32, b: u32) -> u32 {
+        if a == NIL {
+            return b;
+        }
+        if b == NIL {
+            return a;
+        }
+        if prio(a) > prio(b) {
+            let r = self.nodes[a as usize].right;
+            let m = self.merge(r, b);
+            self.nodes[a as usize].right = m;
+            self.pull(a);
+            a
+        } else {
+            let l = self.nodes[b as usize].left;
+            let m = self.merge(a, l);
+            self.nodes[b as usize].left = m;
+            self.pull(b);
+            b
+        }
+    }
+
+    /// Split into (first `k` lines, the rest).
+    fn split(&mut self, t: u32, k: usize) -> (u32, u32) {
+        if t == NIL {
+            return (NIL, NIL);
+        }
+        let left = self.nodes[t as usize].left;
+        let ls = self.size(left) as usize;
+        if k <= ls {
+            let (a, b) = self.split(left, k);
+            self.nodes[t as usize].left = b;
+            self.pull(t);
+            (a, t)
+        } else {
+            let right = self.nodes[t as usize].right;
+            let (a, b) = self.split(right, k - ls - 1);
+            self.nodes[t as usize].right = a;
+            self.pull(t);
+            (t, b)
+        }
+    }
+
+    /// Build a treap from values in order (Cartesian tree by priority).
+    fn build(&mut self, values: impl Iterator<Item = u32>) -> u32 {
+        let mut stack: Vec<u32> = Vec::new();
+        for v in values {
+            let idx = self.alloc(v);
+            let mut last = NIL;
+            while let Some(&top) = stack.last() {
+                if prio(top) < prio(idx) {
+                    last = stack.pop().unwrap();
+                } else {
+                    break;
+                }
+            }
+            self.nodes[idx as usize].left = last;
+            if let Some(&top) = stack.last() {
+                self.nodes[top as usize].right = idx;
+            }
+            stack.push(idx);
+        }
+        let root = stack.first().copied().unwrap_or(NIL);
+        // Pull aggregates bottom-up (post-order).
+        let mut order = Vec::new();
+        let mut todo = vec![root];
+        while let Some(n) = todo.pop() {
+            if n == NIL {
+                continue;
+            }
+            order.push(n);
+            todo.push(self.nodes[n as usize].left);
+            todo.push(self.nodes[n as usize].right);
+        }
+        for n in order.into_iter().rev() {
+            self.pull(n);
+        }
+        root
+    }
+
+    fn len(&self) -> usize {
+        self.size(self.root) as usize
+    }
+
+    fn total(&self) -> u64 {
+        self.sum(self.root)
+    }
+
+    fn get(&self, i: usize) -> u32 {
+        let mut t = self.root;
+        let mut i = i;
+        while t != NIL {
+            let n = &self.nodes[t as usize];
+            let ls = self.size(n.left) as usize;
+            if i < ls {
+                t = n.left;
+            } else if i == ls {
+                return n.value;
+            } else {
+                i -= ls + 1;
+                t = n.right;
             }
         }
+        0
     }
 
-    fn add(&mut self, index: usize, delta: i64) {
-        let mut i = index + 1;
-        while i < self.tree.len() {
-            self.tree[i] = (self.tree[i] as i64 + delta).max(0) as u64;
-            i += i & i.wrapping_neg();
+    fn set(&mut self, i: usize, value: u32) {
+        if self.root != NIL {
+            self.set_rec(self.root, i, value);
         }
     }
 
-    /// Sum of values in `[0, index)`.
-    fn prefix(&self, index: usize) -> u64 {
-        let mut i = index.min(self.tree.len().saturating_sub(1));
-        let mut sum = 0u64;
-        while i > 0 {
-            sum += self.tree[i];
-            i &= i - 1;
+    fn set_rec(&mut self, t: u32, i: usize, value: u32) {
+        let ls = self.size(self.nodes[t as usize].left) as usize;
+        if i < ls {
+            let l = self.nodes[t as usize].left;
+            self.set_rec(l, i, value);
+        } else if i == ls {
+            self.nodes[t as usize].value = value;
+        } else {
+            let r = self.nodes[t as usize].right;
+            self.set_rec(r, i - ls - 1, value);
         }
-        sum
+        self.pull(t);
+    }
+
+    fn insert_at(&mut self, i: usize, values: impl Iterator<Item = u32>) {
+        let batch = self.build(values);
+        let (a, b) = self.split(self.root, i);
+        let ab = self.merge(a, batch);
+        self.root = self.merge(ab, b);
+    }
+
+    fn remove_range(&mut self, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let (a, rest) = self.split(self.root, range.start);
+        let (mid, b) = self.split(rest, range.len());
+        self.root = self.merge(a, b);
+        self.release(mid);
+    }
+
+    /// Sum of values in `[0, i)`.
+    fn prefix(&self, i: usize) -> u64 {
+        let mut t = self.root;
+        let mut i = i;
+        let mut acc = 0;
+        while t != NIL && i > 0 {
+            let n = &self.nodes[t as usize];
+            let ls = self.size(n.left) as usize;
+            if i <= ls {
+                t = n.left;
+            } else {
+                acc += self.sum(n.left) + n.value as u64;
+                i -= ls + 1;
+                t = n.right;
+            }
+        }
+        acc
     }
 
     /// `(index, remainder)` such that `prefix(index) <= target <
     /// prefix(index + 1)`.
     fn find(&self, target: u64) -> (usize, u64) {
+        let mut t = self.root;
+        let mut target = target;
         let mut idx = 0usize;
-        let mut rem = target;
-        let mut bit = self.tree.len().next_power_of_two() >> 1;
-        while bit > 0 {
-            let next = idx + bit;
-            if next < self.tree.len() && self.tree[next] <= rem {
-                idx = next;
-                rem -= self.tree[next];
+        while t != NIL {
+            let n = &self.nodes[t as usize];
+            let lsum = self.sum(n.left);
+            let ls = self.size(n.left) as usize;
+            if target < lsum {
+                t = n.left;
+            } else {
+                target -= lsum;
+                if target < n.value as u64 {
+                    return (idx + ls, target);
+                }
+                target -= n.value as u64;
+                idx += ls + 1;
+                t = n.right;
             }
-            bit >>= 1;
         }
-        (idx, rem)
+        (idx, target)
     }
 }
 
 pub struct TextBuffer {
     table: PieceTable,
     lines: PieceLines,
-    /// Char count per line (parallel to `lines`), maintained
-    /// incrementally so line_len/offset/pos_at never materialize text.
-    char_counts: Vec<usize>,
-    /// Prefix sums of `char_counts[i] + 1` for O(log n) offsets.
-    fen: Fenwick,
+    /// Char count per line (`+1`) in an order-statistic treap,
+    /// maintained incrementally so line_len/offset/pos_at never
+    /// materialize text and line insert/remove stay O(log n).
+    counts: LineCounts,
 }
 
 impl Default for TextBuffer {
@@ -157,36 +374,22 @@ impl TextBuffer {
     pub fn from_text(text: &str) -> Self {
         let table = PieceTable::new(Arc::new(text.as_bytes().to_vec()));
         let lines = table.lines();
-        let char_counts: Vec<usize> = (0..lines.line_count())
-            .map(|i| {
-                String::from_utf8_lossy(&lines.line(&table, i))
-                    .chars()
-                    .count()
-            })
-            .collect();
-        let fen = Fenwick::build(&char_counts.iter().map(|c| c + 1).collect::<Vec<_>>());
+        let counts = LineCounts::from_values((0..lines.line_count()).map(|i| {
+            String::from_utf8_lossy(&lines.line(&table, i))
+                .chars()
+                .count() as u32
+                + 1
+        }));
         Self {
             table,
             lines,
-            char_counts,
-            fen,
+            counts,
         }
-    }
-
-    /// Rebuild the prefix structure after the line count changed.
-    fn rebuild_fen(&mut self) {
-        self.fen
-            .rebuild_from(self.char_counts.iter().map(|c| (c + 1) as u64));
-    }
-
-    /// Value currently stored for a line in the Fenwick tree.
-    fn fen_line_value(&self, line: usize) -> i64 {
-        (self.fen.prefix(line + 1) - self.fen.prefix(line)) as i64
     }
 
     /// Char count of a line range excluding its trailing newline.
     fn chars_of(&self, line: usize) -> usize {
-        self.char_counts.get(line).copied().unwrap_or(0)
+        self.counts.get(line).saturating_sub(1) as usize
     }
 
     fn prefix_suffix(&self, line: usize, local: usize) -> (usize, usize) {
@@ -215,7 +418,9 @@ impl TextBuffer {
     }
 
     pub fn line_count(&self) -> usize {
-        self.lines.line_count()
+        // The treap and the byte line index are updated together; the
+        // treap is the authority for the count used by positions.
+        self.counts.len()
     }
 
     pub fn line(&self, line: usize) -> Cow<'_, str> {
@@ -232,8 +437,7 @@ impl TextBuffer {
 
     /// Total number of chars, newlines included.
     pub fn char_count(&self) -> usize {
-        let n: usize = self.char_counts.iter().map(|c| c + 1).sum();
-        n.saturating_sub(1)
+        (self.counts.total() as usize).saturating_sub(1)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -311,21 +515,25 @@ impl TextBuffer {
             Some((f, r)) => (f, Some(r)),
             None => (text, None),
         };
-        let old_count = self.char_counts[line];
-        self.char_counts[line] = prefix + char_len(first);
         if let Some(rest) = rest {
-            // Splice the new lines in without collecting them first;
-            // the trailing suffix belongs to the last inserted line.
+            self.counts.set(line, (prefix + char_len(first) + 1) as u32);
+            // Insert one node per new line; the trailing suffix
+            // belongs to the last inserted line.
             let added = rest.split('\n').count();
-            self.char_counts
-                .splice(line + 1..line + 1, rest.split('\n').map(char_len));
-            self.char_counts[line + added] += suffix;
-            self.rebuild_fen();
+            let mut parts = rest.split('\n');
+            let values = (0..added).map(|k| {
+                let n = char_len(parts.next().unwrap_or("")) as u32 + 1;
+                if k + 1 == added {
+                    n + suffix as u32
+                } else {
+                    n
+                }
+            });
+            self.counts.insert_at(line + 1, values);
         } else {
-            // No newline: the line's suffix stays on the same line.
-            self.char_counts[line] += suffix;
-            self.fen
-                .add(line, (self.char_counts[line] - old_count) as i64);
+            // No newline: one update, the suffix stays on the line.
+            self.counts
+                .set(line, (prefix + char_len(first) + suffix + 1) as u32);
         }
         self.table.insert(at, text);
         self.lines.apply_insert(at, text);
@@ -367,14 +575,9 @@ impl TextBuffer {
         let (qls, _) = self.lines.byte_range(q);
         let (prefix, _) = self.prefix_suffix(p, sa - pls);
         let (_, suffix) = self.prefix_suffix(q, sb - qls);
-        self.char_counts[p] = prefix + suffix;
-        if p == q {
-            // The tree stores count + 1; the delta is the count change.
-            let old = self.fen_line_value(p) - 1;
-            self.fen.add(p, (prefix + suffix) as i64 - old);
-        } else {
-            self.char_counts.drain(p + 1..=q);
-            self.rebuild_fen();
+        self.counts.set(p, (prefix + suffix + 1) as u32);
+        if p != q {
+            self.counts.remove_range(p + 1..q + 1);
         }
         self.table.delete(sa, sb - sa);
         self.lines.apply_delete(sa, sb - sa);
@@ -384,7 +587,7 @@ impl TextBuffer {
     /// Char offset of `p` from the start of the buffer.
     pub fn offset(&self, p: Pos) -> usize {
         let p = self.clamp(p);
-        self.fen.prefix(p.line) as usize + p.col
+        self.counts.prefix(p.line) as usize + p.col
     }
 
     /// Inverse of [`TextBuffer::offset`].
@@ -392,7 +595,7 @@ impl TextBuffer {
         if offset >= self.char_count() {
             return self.doc_end();
         }
-        let (line, rem) = self.fen.find(offset as u64);
+        let (line, rem) = self.counts.find(offset as u64);
         Pos::new(line.min(self.line_count() - 1), rem as usize)
     }
 
@@ -647,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn fenwick_matches_linear_scan() {
+    fn line_counts_match_linear_scan() {
         let mut b = TextBuffer::from_text("abc\ndefgh\nij");
         let mut seed: u64 = 777;
         let mut rnd = |n: usize| {
@@ -666,15 +869,74 @@ mod tests {
             }
             // Prefix sums equal a linear scan over the line counts.
             let mut acc = 0u64;
-            assert_eq!(b.fen.prefix(0), 0);
+            assert_eq!(b.counts.prefix(0), 0);
             for i in 0..b.line_count() {
                 acc += (b.line_len(i) + 1) as u64;
-                assert_eq!(b.fen.prefix(i + 1), acc, "line {i}");
+                assert_eq!(b.counts.prefix(i + 1), acc, "line {i}");
             }
             // offset and pos_at stay inverses.
             for off in 0..=b.char_count() {
                 assert_eq!(b.offset(b.pos_at(off)), off, "offset {off}");
             }
+        }
+    }
+
+    #[test]
+    fn line_counts_treap_matches_vec_model() {
+        let mut t = LineCounts::new();
+        let mut model: Vec<u32> = Vec::new();
+        let mut seed: u64 = 99;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for step in 0..300 {
+            match rnd(3) {
+                0 => {
+                    let at = rnd(model.len() + 1);
+                    let k = 1 + rnd(4);
+                    let vals: Vec<u32> = (0..k).map(|_| (rnd(5) + 1) as u32).collect();
+                    t.insert_at(at, vals.iter().copied());
+                    for (j, v) in vals.iter().enumerate() {
+                        model.insert(at + j, *v);
+                    }
+                }
+                1 if !model.is_empty() => {
+                    let at = rnd(model.len());
+                    let n = 1 + rnd((model.len() - at).min(4));
+                    t.remove_range(at..at + n);
+                    model.drain(at..at + n);
+                }
+                2 if !model.is_empty() => {
+                    let at = rnd(model.len());
+                    let v = (rnd(5) + 1) as u32;
+                    t.set(at, v);
+                    model[at] = v;
+                }
+                _ => {}
+            }
+            assert_eq!(t.len(), model.len(), "step {step}");
+            assert_eq!(
+                t.total(),
+                model.iter().map(|v| *v as u64).sum::<u64>(),
+                "step {step}"
+            );
+            let mut acc = 0;
+            assert_eq!(t.prefix(0), 0);
+            for (i, v) in model.iter().enumerate() {
+                assert_eq!(t.get(i), *v, "step {step} get {i}");
+                acc += *v as u64;
+                assert_eq!(t.prefix(i + 1), acc, "step {step} prefix {i}");
+            }
+            // Every position inside the total maps back to its line.
+            let mut base = 0u64;
+            for (i, v) in model.iter().enumerate() {
+                for r in 0..*v as u64 {
+                    assert_eq!(t.find(base + r), (i, r), "step {step} find {}", base + r);
+                }
+                base += *v as u64;
+            }
+            assert_eq!(t.find(base), (model.len(), 0));
         }
     }
 
