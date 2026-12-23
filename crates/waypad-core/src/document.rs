@@ -329,12 +329,24 @@ impl Document {
     /// Open at most `max_bytes` of a (possibly huge) file as a
     /// read-only preview: constant memory, no accidental overwrite.
     pub fn open_preview(id: impl Into<String>, path: &Path, max_bytes: u64) -> io::Result<Self> {
-        use std::io::Read;
-        let f = std::fs::File::open(path)?;
-        let mut bytes = Vec::new();
-        std::io::BufReader::new(f)
-            .take(max_bytes)
-            .read_to_end(&mut bytes)?;
+        // Prefer a mapped view (no copy of the whole file); fall back
+        // to a bounded read where mmap is unavailable.
+        #[cfg(unix)]
+        let bytes: Vec<u8> = {
+            let map = crate::largefile::MappedFile::open(path)?;
+            let n = (map.len() as u64).min(max_bytes) as usize;
+            map[..n].to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes: Vec<u8> = {
+            use std::io::Read;
+            let f = std::fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            std::io::BufReader::new(f)
+                .take(max_bytes)
+                .read_to_end(&mut bytes)?;
+            bytes
+        };
         // Do not cut a UTF-8 sequence in half at the limit.
         let cut = match std::str::from_utf8(&bytes) {
             Ok(_) => bytes.len(),

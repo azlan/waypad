@@ -126,7 +126,8 @@ status bar) instead of exhausting RAM - enough to inspect a huge log,
 not to edit it. Full multi-gigabyte editing needs memory-mapped
 loading, a piece table and virtualized rendering: the core already
 has a streaming `probe_file` (size, line count, UTF-8/binary check in
-constant memory) as the first piece of that architecture.
+constant memory) and a memory-mapped read-only source with a line
+index (`LargeFile`) as the first pieces of that architecture.
 
 ## Known gaps
 

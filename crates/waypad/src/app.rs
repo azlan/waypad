@@ -558,6 +558,11 @@ impl App {
         let preview = std::fs::metadata(path)
             .map(|m| m.len() > MAX_FILE_BYTES)
             .unwrap_or(false);
+        let preview_info = if preview {
+            waypad_core::probe_file(path).ok()
+        } else {
+            None
+        };
         // Focus an existing tab for the same file instead of a duplicate.
         let canon = std::fs::canonicalize(path).ok();
         for (pi, pane) in self.panes.iter().enumerate() {
@@ -591,10 +596,17 @@ impl App {
                 self.session_dirty = true;
                 self.note_recent(path);
                 if read_only {
-                    self.status_msg = Some(format!(
-                        "Large file: read-only preview (first {} MB)",
-                        PREVIEW_BYTES / (1024 * 1024)
-                    ));
+                    self.status_msg = Some(match preview_info {
+                        Some(p) => format!(
+                            "Large file: read-only preview - {} lines, {} MB",
+                            p.lines,
+                            p.len / (1024 * 1024)
+                        ),
+                        None => format!(
+                            "Large file: read-only preview (first {} MB)",
+                            PREVIEW_BYTES / (1024 * 1024)
+                        ),
+                    });
                 }
             }
             Err(e) => {
