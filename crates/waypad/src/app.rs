@@ -3630,10 +3630,6 @@ fn draw_pane(
             fcx.actions.push(Action::NewTabIn(pane_idx));
         }
     }
-    let plus = Rect::new(strip.right() - 26.0, strip.y + 5.0, 20.0, strip.h - 10.0);
-    if ui.button(&format!("newtab-{pane_idx}"), plus, "+", true) {
-        fcx.actions.push(Action::NewTabIn(pane_idx));
-    }
 
     // ---- editor ----
     if pane.tabs.is_empty() {

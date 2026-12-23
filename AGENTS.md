@@ -128,7 +128,7 @@ GNOME/Mutter. Layout per frame:
 menu bar (File Edit View Tabs Encoding Help)
 toolbar (drawn icons, hover tooltips)
 pane area ── layout tree of panes separated by draggable splitters
-  each pane: tab strip (tabs + × + "+" ) over the editor view
+  each pane: tab strip (tabs + ×) over the editor view
 find/replace bar (when open)
 status bar (Ln, Col | Sel | lines | encoding | line ending | "Modified")
 ```
@@ -140,8 +140,9 @@ status bar (Ln, Col | Sel | lines | encoding | line ending | "Modified")
   snapshotted caret band in the spare SHM buffer and presents it
   with band-only damage (first blink after a full frame copies the
   front buffer over once), so idle CPU is ~0.
-- Tabs: press-activated, × closes, middle click closes, "+" opens a
-  new untitled buffer. Tab context actions live in the Tabs menu.
+- Tabs: press-activated, × closes, middle click closes.
+  Double-clicking empty strip space opens a new tab. Tab context
+  actions live in the Tabs menu.
 - Multipane: View > Split Right / Split Down adds a pane; splitters
   drag to resize; Tabs > Move to Other View moves the active tab;
   closing the last tab of a pane collapses the pane back into its
