@@ -160,13 +160,20 @@ pub fn wrap_ranges(expanded: &str, cols: usize) -> Vec<(usize, usize)> {
 }
 
 /// Per-line visual row counts of a document at a given width.
-#[derive(Default)]
 pub struct WrapCache {
     revision: u64,
     cols: usize,
     tab_width: usize,
-    /// First visual row of each logical line (`line_count + 1` entries).
+    /// Visual rows per logical line.
+    rows: Vec<usize>,
+    /// First visual row of each logical line (`rows.len() + 1` entries).
     starts: Vec<usize>,
+}
+
+impl Default for WrapCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WrapCache {
@@ -175,31 +182,73 @@ impl WrapCache {
             revision: u64::MAX,
             cols: 0,
             tab_width: 0,
+            rows: Vec::new(),
             starts: vec![0],
         }
     }
 
+    fn rows_for(doc: &Document, line: usize, cols: usize, tab_width: usize) -> usize {
+        let expanded = expand_tabs(&doc.buffer.line(line), tab_width);
+        wrap_ranges(&expanded, cols).len().max(1)
+    }
+
+    fn rebuild_all(&mut self, doc: &Document, cols: usize, tab_width: usize) {
+        self.rows.clear();
+        for line in 0..doc.len_lines() {
+            self.rows.push(Self::rows_for(doc, line, cols, tab_width));
+        }
+        self.rebuild_starts_from(0);
+    }
+
+    /// Recompute the row-start prefix sums from `line` on (cheap
+    /// arithmetic; the expensive per-line text work is not repeated).
+    fn rebuild_starts_from(&mut self, line: usize) {
+        self.starts.resize(self.rows.len() + 1, 0);
+        let mut acc = if line == 0 { 0 } else { self.starts[line] };
+        for i in line..self.rows.len() {
+            acc += self.rows[i];
+            self.starts[i + 1] = acc;
+        }
+        self.starts.truncate(self.rows.len() + 1);
+    }
+
+    /// Keep the row map in sync with the document. Edits splice only the
+    /// lines the last edit touched (using `Document::last_edit`);
+    /// undo/redo, width changes or a missing span fall back to a rebuild.
     pub fn ensure(&mut self, doc: &Document, cols: usize, tab_width: usize) {
         let cols = cols.max(1);
+        let lines = doc.len_lines();
         if self.revision == doc.revision
             && self.cols == cols
             && self.tab_width == tab_width
-            && self.starts.len() == doc.len_lines() + 1
+            && self.rows.len() == lines
         {
             return;
+        }
+        let same_width = self.cols == cols && self.tab_width == tab_width;
+        let mut applied = false;
+        if same_width && self.revision != u64::MAX {
+            if let Some(span) = doc.last_edit {
+                let old_end = span.line + span.old_lines;
+                let new_end = span.line + span.new_lines;
+                let expected =
+                    self.rows.len() + span.new_lines - span.old_lines.min(self.rows.len());
+                if old_end <= self.rows.len() && new_end <= lines && expected == lines {
+                    let fresh: Vec<usize> = (span.line..new_end)
+                        .map(|l| Self::rows_for(doc, l, cols, tab_width))
+                        .collect();
+                    self.rows.splice(span.line..old_end, fresh);
+                    self.rebuild_starts_from(span.line);
+                    applied = true;
+                }
+            }
+        }
+        if !applied {
+            self.rebuild_all(doc, cols, tab_width);
         }
         self.revision = doc.revision;
         self.cols = cols;
         self.tab_width = tab_width;
-        self.starts.clear();
-        self.starts.reserve(doc.len_lines() + 1);
-        self.starts.push(0);
-        let mut acc = 0usize;
-        for line in 0..doc.len_lines() {
-            let expanded = expand_tabs(&doc.buffer.line(line), tab_width);
-            acc += wrap_ranges(&expanded, cols).len().max(1);
-            self.starts.push(acc);
-        }
     }
 
     pub fn total_rows(&self) -> usize {
@@ -1283,6 +1332,33 @@ mod tests {
             4,
         );
         assert_eq!(d.text(), "ab  ");
+    }
+
+    #[test]
+    fn wrap_cache_incremental_matches_rebuild() {
+        let mut doc = Document::from_text("t", "aaa bbb ccc\nddd eee\nfff", None);
+        let mut w = WrapCache::new();
+        w.ensure(&doc, 5, 4);
+        let mut seed: u64 = 31;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for step in 0..60 {
+            let at = doc.buffer.pos_at(rnd(doc.buffer.char_count() + 1));
+            doc.set_caret(at, false);
+            if rnd(2) == 0 {
+                doc.insert(["x", "\n", "longer text ", "\n\n"][rnd(4)]);
+            } else {
+                doc.delete_forward();
+                doc.backspace();
+            }
+            w.ensure(&doc, 5, 4);
+            let mut fresh = WrapCache::new();
+            fresh.ensure(&doc, 5, 4);
+            assert_eq!(w.rows, fresh.rows, "rows at step {step}");
+            assert_eq!(w.starts, fresh.starts, "starts at step {step}");
+        }
     }
 
     #[test]

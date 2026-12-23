@@ -198,6 +198,18 @@ impl LineEnding {
     }
 }
 
+/// Line-level extent of the last edit: view caches (word wrap) use it
+/// to update only the affected rows instead of rescanning the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditSpan {
+    /// First line touched.
+    pub line: usize,
+    /// Lines that existed in that range before the edit.
+    pub old_lines: usize,
+    /// Lines in that range after the edit.
+    pub new_lines: usize,
+}
+
 /// End position of `text` when laid out starting at `start`.
 pub fn advance(start: Pos, text: &str) -> Pos {
     let mut parts = text.split('\n').peekable();
@@ -276,6 +288,8 @@ pub struct Document {
     pub(crate) multi_pattern: Option<String>,
     /// Search resumes here after Ctrl+K Ctrl+D (skipped occurrence).
     pub(crate) multi_skip: Option<Pos>,
+    /// Line span of the last edit (None after undo/redo or load).
+    pub last_edit: Option<EditSpan>,
 }
 
 impl Document {
@@ -300,6 +314,7 @@ impl Document {
             extra_cursors: Vec::new(),
             multi_pattern: None,
             multi_skip: None,
+            last_edit: None,
         }
     }
 
@@ -708,6 +723,33 @@ impl Document {
         }
         self.mergeable = true;
         self.anchor = None;
+        self.last_edit = self.span_of_last_step();
+    }
+
+    /// Line span covered by the edits of the latest undo step (the
+    /// merged group), or None when there is none.
+    fn span_of_last_step(&self) -> Option<EditSpan> {
+        let step = self.undo.last()?;
+        let mut lo = usize::MAX;
+        let mut old_l = 0usize;
+        let mut new_l = 0usize;
+        let mut hi = 0usize;
+        for e in &step.edits {
+            lo = lo.min(e.start.line);
+            old_l += e.removed.matches('\n').count();
+            new_l += e.inserted.matches('\n').count();
+            hi = hi.max(advance(e.start, &e.inserted).line);
+        }
+        if lo == usize::MAX {
+            return None;
+        }
+        let new_span = hi - lo + 1;
+        let old_span = (new_span + old_l).saturating_sub(new_l);
+        Some(EditSpan {
+            line: lo,
+            old_lines: old_span,
+            new_lines: new_span,
+        })
     }
 
     pub fn undo(&mut self) -> bool {
@@ -726,6 +768,7 @@ impl Document {
         self.mergeable = false;
         self.dirty = true;
         self.revision += 1;
+        self.last_edit = None;
         self.redo.push(step);
         true
     }
@@ -746,6 +789,7 @@ impl Document {
         self.mergeable = false;
         self.dirty = true;
         self.revision += 1;
+        self.last_edit = None;
         self.undo.push(step);
         true
     }
@@ -1225,6 +1269,41 @@ mod tests {
         d.move_line(true);
         d.move_line(true);
         assert_eq!(d.text(), "b\na\nc");
+    }
+
+    #[test]
+    fn edit_span_tracks_last_step() {
+        use crate::document::EditSpan;
+        let mut d = doc("one\ntwo\nthree");
+        d.set_caret(Pos::new(1, 0), false);
+        d.insert("X\nY");
+        // One line replaced by two.
+        assert_eq!(
+            d.last_edit,
+            Some(EditSpan {
+                line: 1,
+                old_lines: 1,
+                new_lines: 2
+            })
+        );
+        // Typing merges into the same step: the span still covers it.
+        d.insert("Z");
+        let span = d.last_edit.unwrap();
+        assert_eq!(span.line, 1);
+        assert_eq!(span.new_lines, 2);
+        // Deleting a line.
+        d.set_caret(Pos::new(0, 0), false);
+        d.move_caret(Movement::Down, false, 10);
+        d.delete_lines();
+        // Removing line 1 ("XZ\n") merges it with line 2: the old
+        // range covers two lines, the new one a single line.
+        let span = d.last_edit.unwrap();
+        assert_eq!(span.line, 1);
+        assert_eq!(span.old_lines, 2);
+        assert_eq!(span.new_lines, 1);
+        // Undo invalidates it (callers rebuild).
+        d.undo();
+        assert_eq!(d.last_edit, None);
     }
 
     #[test]
