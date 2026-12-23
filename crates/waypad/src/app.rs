@@ -463,6 +463,7 @@ pub enum Action {
     CloseOthers(usize, usize),
     CloseAllTabs,
     MoveTabFrom(usize, usize),
+    MirrorTabAt(usize, usize),
     CopyPath(usize, usize),
     SetLanguage(Option<crate::syntax::Lang>),
     ToggleComment,
@@ -1533,6 +1534,54 @@ impl App {
         self.session_dirty = true;
     }
 
+    /// Mirror the tab at (`src`, `tab`) into the next pane (or drop
+    /// its clone there if one already exists). A mirror is a real
+    /// second tab sharing the same document (one more store
+    /// reference): it edits, scrolls and closes like any tab, and
+    /// the other view sees every change immediately.
+    fn mirror_tab_from(&mut self, src: usize, tab: usize) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let Some(src_tab) = self.panes.get(src).and_then(|p| p.tabs.get(tab)) else {
+            return;
+        };
+        let doc_id = src_tab.doc_id;
+        let rev = src_tab.doc(&self.docs).revision;
+        let backup = src_tab.backup.clone();
+        let target = self
+            .layout
+            .leaves()
+            .into_iter()
+            .find(|p| *p != src)
+            .unwrap_or(0);
+        if let Some(ti) = self.panes[target]
+            .tabs
+            .iter()
+            .position(|t| t.doc_id == doc_id)
+        {
+            // Toggle off: drop the clone view. Its backup name is
+            // shared with the surviving view, so the file is left
+            // for that tab's autosave.
+            let tab = self.panes[target].tabs.remove(ti);
+            self.docs.release(tab.doc_id);
+            let pane = &mut self.panes[target];
+            if pane.active >= pane.tabs.len() {
+                pane.active = pane.tabs.len().saturating_sub(1);
+            }
+            self.session_dirty = true;
+            if self.panes[target].tabs.is_empty() && self.panes.len() > 1 {
+                self.remove_pane(target);
+            }
+        } else if self.docs.acquire(doc_id).is_some() {
+            let mut tab = Tab::new(doc_id, rev);
+            tab.backup = backup;
+            self.panes[target].tabs.push(tab);
+            self.panes[target].active = self.panes[target].tabs.len() - 1;
+            self.session_dirty = true;
+        }
+    }
+
     /// Close every tab except `keep` (or all tabs) - asking once
     /// when modified tabs would be discarded.
     fn request_bulk_close(&mut self, keep: Option<(usize, usize)>) {
@@ -2450,51 +2499,10 @@ impl App {
             Action::ClosePane => self.merge_pane(),
             Action::MoveTabOther => self.move_tab_to_other(),
             Action::MirrorToOtherView => {
-                if self.panes.len() > 1 {
-                    // A mirror is a real second tab sharing the same
-                    // document (one more store reference): it edits,
-                    // scrolls and closes like any tab, and the other
-                    // view sees every change immediately.
-                    let src = self.active_pane;
-                    let Some(src_tab) = self.panes[src].tabs.get(self.panes[src].active) else {
-                        return;
-                    };
-                    let doc_id = src_tab.doc_id;
-                    let rev = src_tab.doc(&self.docs).revision;
-                    let backup = src_tab.backup.clone();
-                    let target = self
-                        .layout
-                        .leaves()
-                        .into_iter()
-                        .find(|p| *p != src)
-                        .unwrap_or(0);
-                    if let Some(ti) = self.panes[target]
-                        .tabs
-                        .iter()
-                        .position(|t| t.doc_id == doc_id)
-                    {
-                        // Toggle off: drop the clone view. Its backup
-                        // name is shared with the surviving view, so
-                        // the file is left for that tab's autosave.
-                        let tab = self.panes[target].tabs.remove(ti);
-                        self.docs.release(tab.doc_id);
-                        let pane = &mut self.panes[target];
-                        if pane.active >= pane.tabs.len() {
-                            pane.active = pane.tabs.len().saturating_sub(1);
-                        }
-                        self.session_dirty = true;
-                        if self.panes[target].tabs.is_empty() && self.panes.len() > 1 {
-                            self.remove_pane(target);
-                        }
-                    } else if self.docs.acquire(doc_id).is_some() {
-                        let mut tab = Tab::new(doc_id, rev);
-                        tab.backup = backup;
-                        self.panes[target].tabs.push(tab);
-                        self.panes[target].active = self.panes[target].tabs.len() - 1;
-                        self.session_dirty = true;
-                    }
-                }
+                let tab = self.panes[self.active_pane].active;
+                self.mirror_tab_from(self.active_pane, tab);
             }
+            Action::MirrorTabAt(p, t) => self.mirror_tab_from(p, t),
             Action::NextTab => self.cycle_tab(1),
             Action::PrevTab => self.cycle_tab(-1),
             Action::ToggleLineNumbers => {
@@ -4475,6 +4483,11 @@ fn draw_pane(
                             CtxItem::act(
                                 "Move to Other View",
                                 Action::MoveTabFrom(pane_idx, i),
+                                fcx.multi_pane,
+                            ),
+                            CtxItem::act(
+                                "Mirror to Other View",
+                                Action::MirrorTabAt(pane_idx, i),
                                 fcx.multi_pane,
                             ),
                             CtxItem::act("Copy Path", Action::CopyPath(pane_idx, i), has_path),
@@ -7168,6 +7181,64 @@ mod tests {
         let doc = app.active_doc().unwrap();
         assert_eq!(doc.caret, Pos::new(0, 5), "editor did not steal the click");
         assert_eq!(doc.anchor, Some(Pos::new(0, 0)), "selection preserved");
+    }
+
+    #[test]
+    fn tab_context_menu_mirrors_the_clicked_tab() {
+        // The tab right-click menu offers Mirror to Other View for
+        // the clicked tab (not just the active one, which the Tabs
+        // menu covers).
+        let store = temp_store("tabmirror");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa firsttab\n");
+        app.new_tab_in(0);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb secondtab\n");
+        let second_id = app.panes[0].tabs[1].doc_id;
+        app.split_pane(SplitDir::Row);
+        app.active_pane = 0;
+        app.panes[0].active = 0; // second tab is NOT active
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 500).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 900.0, 500.0);
+        let strip = app.panes[0].strip_rect;
+        // Right-click the second tab header (first tab is ~wide).
+        app.ui.on_right_press(strip.x + 290.0, strip.y + 15.0);
+        app.draw_frame(&ctx, 900.0, 500.0);
+        let menu = app.ctx_menu.as_ref().expect("tab menu opens");
+        let action = menu
+            .items
+            .iter()
+            .find_map(|it| match it {
+                CtxItem::Act { label, action, .. } if *label == "Mirror to Other View" => {
+                    Some(action.clone())
+                }
+                _ => None,
+            })
+            .expect("tab menu offers Mirror to Other View");
+        assert!(matches!(action, Action::MirrorTabAt(0, 1)));
+        app.exec_action(action);
+        assert_eq!(app.docs.refs(second_id), 2);
+        assert!(
+            app.panes[1].tabs.iter().any(|t| t.doc_id == second_id),
+            "clicked (inactive) tab mirrored into the other pane"
+        );
+        assert_eq!(
+            app.tab_doc(
+                1,
+                app.panes[1]
+                    .tabs
+                    .iter()
+                    .position(|t| t.doc_id == second_id)
+                    .unwrap()
+            )
+            .unwrap()
+            .text(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb secondtab\n"
+        );
     }
 
     #[test]

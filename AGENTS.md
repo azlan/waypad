@@ -177,7 +177,8 @@ status bar (Ln, Col | Sel | lines | encoding | line ending | "Modified")
   front buffer over once), so idle CPU is ~0.
 - Tabs: press-activated, × closes, middle click closes.
   Double-clicking empty strip space opens a new tab. Tab context
-  actions live in the Tabs menu.
+  actions live in the Tabs menu and the tab right-click menu
+  (Close/Move/Mirror operate on the clicked tab).
 - Multipane: View > Split Right / Split Down adds a pane; splitters
   drag to resize; Tabs > Move to Other View moves the active tab;
   closing the last tab of a pane collapses the pane back into its
