@@ -87,10 +87,244 @@ impl crate::piece_table::ByteSource for MappedFile {
         self.len
     }
 
-    fn slice(&self, start: usize, end: usize) -> &[u8] {
+    fn slice(&self, start: usize, end: usize) -> std::borrow::Cow<'_, [u8]> {
         let s = start.min(self.len);
         let e = end.min(self.len).max(s);
-        &self[s..e]
+        std::borrow::Cow::Borrowed(&self[s..e])
+    }
+}
+
+/// Streaming UTF-16 decoder state (shared by the index build
+/// scan and on-demand decode windows): pairs surrogates, emits
+/// U+FFFD for lone ones (matching `Encoding::decode`), and
+/// normalizes every line ending (CRLF or lone CR) to `\n`.
+struct Utf16Decoder {
+    high: Option<u16>,
+    cr: bool,
+}
+
+impl Utf16Decoder {
+    fn new() -> Self {
+        Self {
+            high: None,
+            cr: false,
+        }
+    }
+
+    fn with_state(high: Option<u16>, cr: bool) -> Self {
+        Self { high, cr }
+    }
+
+    fn push(&mut self, u: u16, emit: &mut impl FnMut(char)) {
+        if self.cr {
+            self.cr = false;
+            if u == 0x0A {
+                return; // CRLF: the CR already emitted the LF
+            }
+        }
+        if let Some(h) = self.high.take() {
+            if (0xDC00..0xE000).contains(&u) {
+                let c = 0x1_0000 + (((h as u32 - 0xD800) << 10) | (u as u32 - 0xDC00));
+                emit(char::from_u32(c).unwrap());
+                return;
+            }
+            emit('\u{FFFD}');
+            // Fall through: process `u` fresh.
+        }
+        match u {
+            0xD800..=0xDBFF => self.high = Some(u),
+            0xDC00..=0xDFFF => emit('\u{FFFD}'),
+            0x000D => {
+                self.cr = true;
+                emit('\n');
+            }
+            _ => emit(char::from_u32(u as u32).unwrap()),
+        }
+    }
+
+    fn finish(&mut self, emit: &mut impl FnMut(char)) {
+        if self.high.take().is_some() {
+            emit('\u{FFFD}');
+        }
+    }
+}
+
+/// A mapped UTF-16 file presented as decoded UTF-8 with
+/// LF-normalized line endings: the piece table can edit it
+/// without the whole file ever being decoded into RAM. A sparse
+/// checkpoint index (every 32K units: unit index, UTF-8 offset,
+/// decoder state) bounds re-decode per slice; a one-window cache
+/// serves sequential scans. Line-ending counts are over the raw
+/// file (for `Document`'s ending detection).
+pub struct Utf16Source {
+    map: MappedFile,
+    be: bool,
+    start: usize,
+    utf8_len: usize,
+    checkpoints: Vec<(u64, u64, i32, bool)>,
+    cache: std::sync::Mutex<Option<(usize, Vec<u8>)>>,
+    pub lf: u64,
+    pub crlf: u64,
+    pub cr: u64,
+}
+
+const CKPT_UNITS: u64 = 32_768;
+
+impl Utf16Source {
+    pub fn open(map: MappedFile, big_endian: bool, bom: bool) -> Self {
+        let start = if bom { 2 } else { 0 };
+        let units = (map.len().saturating_sub(start) / 2) as u64;
+        let unit_at = |i: u64| -> u16 {
+            let at = start + 2 * i as usize;
+            let b = [map[at], map[at + 1]];
+            if big_endian {
+                u16::from_be_bytes(b)
+            } else {
+                u16::from_le_bytes(b)
+            }
+        };
+        let mut checkpoints = Vec::new();
+        let mut utf8_len: u64 = 0;
+        let (mut lf, mut crlf, mut cr) = (0u64, 0u64, 0u64);
+        let mut dec = Utf16Decoder::new();
+        let mut prev_cr = false;
+        for i in 0..units {
+            if i % CKPT_UNITS == 0 {
+                checkpoints.push((
+                    i,
+                    utf8_len,
+                    dec.high.map(|h| h as i32).unwrap_or(-1),
+                    dec.cr,
+                ));
+            }
+            let u = unit_at(i);
+            // Fast path: clean decoder state and an ASCII unit
+            // (the common case, e.g. NUL padding) needs no machine.
+            if !prev_cr && dec.high.is_none() && !dec.cr {
+                match u {
+                    0x000A => {
+                        lf += 1;
+                        utf8_len += 1;
+                        continue;
+                    }
+                    0x0000..=0x007F if u != 0x000D => {
+                        utf8_len += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            // Raw ending counts (pre-normalization).
+            if prev_cr {
+                prev_cr = false;
+                if u == 0x0A {
+                    crlf += 1;
+                    // Still feed the decoder (it skips the LF).
+                    dec.push(u, &mut |c| utf8_len += c.len_utf8() as u64);
+                    continue;
+                }
+                cr += 1;
+            }
+            match u {
+                0x000D => prev_cr = true,
+                0x000A => lf += 1,
+                _ => {}
+            }
+            dec.push(u, &mut |c| utf8_len += c.len_utf8() as u64);
+        }
+        if prev_cr {
+            cr += 1;
+        }
+        dec.finish(&mut |c| utf8_len += c.len_utf8() as u64);
+        if checkpoints.is_empty() {
+            checkpoints.push((0, 0, -1, false));
+        }
+        Self {
+            map,
+            be: big_endian,
+            start,
+            utf8_len: utf8_len as usize,
+            checkpoints,
+            cache: std::sync::Mutex::new(None),
+            lf,
+            crlf,
+            cr,
+        }
+    }
+
+    fn total_units(&self) -> u64 {
+        (self.map.len().saturating_sub(self.start) / 2) as u64
+    }
+
+    fn unit(&self, i: u64) -> u16 {
+        let at = self.start + 2 * i as usize;
+        let b = [self.map[at], self.map[at + 1]];
+        if self.be {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        }
+    }
+
+    /// Decode from checkpoint `ck` until at least `need` UTF-8
+    /// bytes were produced (or the input ran out).
+    fn decode_from(&self, ck: usize, need: u64) -> Vec<u8> {
+        let (unit0, _, high, cr) = self.checkpoints[ck];
+        let mut dec = Utf16Decoder::with_state(if high < 0 { None } else { Some(high as u16) }, cr);
+        let mut out = Vec::new();
+        let mut i = unit0;
+        let total = self.total_units();
+        let mut tmp = [0u8; 4];
+        while (out.len() as u64) < need && i < total {
+            let u = self.unit(i);
+            if dec.high.is_none() && !dec.cr && u < 0x80 && u != 0x0D {
+                out.push(u as u8);
+            } else {
+                dec.push(u, &mut |c| {
+                    out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes())
+                });
+            }
+            i += 1;
+        }
+        if i >= total {
+            dec.finish(&mut |c| out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes()));
+        }
+        out
+    }
+}
+
+impl crate::piece_table::ByteSource for Utf16Source {
+    fn len(&self) -> usize {
+        self.utf8_len
+    }
+
+    fn slice(&self, start: usize, end: usize) -> std::borrow::Cow<'_, [u8]> {
+        let s = start.min(self.utf8_len);
+        let e = end.min(self.utf8_len).max(s);
+        if s == e {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cs, buf)) = cache.as_ref() {
+            if s >= *cs && e <= cs + buf.len() {
+                return std::borrow::Cow::Owned(buf[s - *cs..e - *cs].to_vec());
+            }
+        }
+        let ck = self
+            .checkpoints
+            .partition_point(|&(_, off, _, _)| off <= s as u64)
+            .saturating_sub(1);
+        let ck_off = self.checkpoints[ck].1 as usize;
+        // Decode a lookahead past the request so sequential
+        // scans hit the cache instead of re-decoding per window.
+        let need = (e - ck_off) as u64 + 262_144;
+        let decoded = self.decode_from(ck, need);
+        let out = decoded[s - ck_off..e - ck_off].to_vec();
+        *cache = Some((ck_off, decoded));
+        std::borrow::Cow::Owned(out)
     }
 }
 

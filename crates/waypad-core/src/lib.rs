@@ -28,7 +28,7 @@ pub use document::{
     TextStats,
 };
 pub use findfiles::{find_in_files, Hit, SearchOptions};
-pub use largefile::{LargeFile, LineIndex, LineView, MappedFile};
+pub use largefile::{LargeFile, LineIndex, LineView, MappedFile, Utf16Source};
 pub use multicursor::Cursor;
 pub use persist::{Paths, Store};
 pub use piece_table::{ByteSource, PieceLines, PieceTable};

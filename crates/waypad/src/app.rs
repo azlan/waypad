@@ -969,8 +969,9 @@ impl App {
     /// double-click) pins it. A dirty preview is never discarded.
     pub(crate) fn open_path_as(&mut self, path: &Path, transient: bool) {
         // Above HUGE_FILE_BYTES the file is mapped rather than
-        // loaded (editable, constant-ish RAM); only files the
-        // mapped path rejects (UTF-16/BOM/CRLF) fall back to the
+        // loaded (editable, constant-ish RAM; UTF-16 maps through
+        // a transcoding source); only files the mapped path
+        // rejects (Latin-1/UTF-8 BOM/CRLF) fall back to the
         // bounded read-only preview (see README).
         const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
         let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -3960,11 +3961,21 @@ fn restore_tab(
         }
     }
     let mut doc = doc.unwrap_or_else(|| match &path {
-        Some(p) if p.exists() => Document::open(id.clone(), p).unwrap_or_else(|_| {
-            let mut d = Document::from_text(id.clone(), "", path.clone());
-            d.untitled_title = ts.title.clone();
-            d
-        }),
+        Some(p) if p.exists() => {
+            // Huge files restore through the mapped path (plain
+            // UTF-8 or UTF-16) instead of loading into RAM.
+            let huge = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) > HUGE_FILE_BYTES;
+            let opened = if huge {
+                Document::open_mapped(id.clone(), p).or_else(|_| Document::open(id.clone(), p))
+            } else {
+                Document::open(id.clone(), p)
+            };
+            opened.unwrap_or_else(|_| {
+                let mut d = Document::from_text(id.clone(), "", path.clone());
+                d.untitled_title = ts.title.clone();
+                d
+            })
+        }
         _ => {
             let mut d = Document::from_text(id.clone(), "", path.clone());
             d.untitled_title = ts.title.clone();
@@ -8053,6 +8064,75 @@ mod tests {
         assert!(mapped);
         assert!(preview_none);
         assert!(large);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.set_caret(Pos::new(0, 0), false);
+            doc.insert("X");
+        }
+        assert_eq!(
+            app.active_doc()
+                .unwrap()
+                .buffer
+                .slice(Pos::new(0, 0), Pos::new(0, 6)),
+            "Xhello"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Ignored: the transcoding scan over 600 MB takes ~30 s in a
+    // debug build (the plain-UTF-8 huge test is zero-copy by
+    // comparison); run with --ignored (ideally --release) to cover
+    // the >512 MB open path end to end.
+    #[test]
+    #[ignore]
+    fn huge_utf16_file_opens_mapped_and_editable() {
+        // Same serialized-tmpfs pattern as the UTF-8 huge test.
+        let lock_path = std::env::temp_dir().join("waypad-bigtest.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        unsafe {
+            libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock_file), libc::LOCK_EX);
+        }
+        let dir = std::env::temp_dir().join(format!("waypad-huge16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge16.txt");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).unwrap();
+            let head = waypad_core::Encoding::Utf16Le
+                .encode(&"hello world this is text\n".repeat(10_000), true);
+            f.write_all(&head).unwrap();
+            // Zero tail: valid U+0000 units, sparse on tmpfs.
+            f.set_len(600 * 1024 * 1024).unwrap();
+        }
+        let store = temp_store("huge16");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&path);
+        let (readonly, mapped, preview_none, large, enc_le, first_line) = {
+            let tab = &app.panes[0].tabs[app.panes[0].active];
+            let doc = tab.doc(&app.docs);
+            (
+                doc.readonly,
+                doc.mapped,
+                tab.preview.is_none(),
+                tab.large,
+                doc.encoding == waypad_core::Encoding::Utf16Le,
+                doc.buffer.line(0).into_owned(),
+            )
+        };
+        assert!(
+            !readonly,
+            "huge UTF-16 file is editable via transcoded mmap, not preview"
+        );
+        assert!(mapped);
+        assert!(preview_none);
+        assert!(large);
+        assert!(enc_le);
+        assert_eq!(first_line, "hello world this is text");
         {
             let doc = app.active_doc_mut().unwrap();
             doc.set_caret(Pos::new(0, 0), false);

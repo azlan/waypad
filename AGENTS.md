@@ -233,9 +233,11 @@ WAYLAND_DEBUG timestamps, and treat an exactly periodic gap (e.g.
 - [x] Stage 6: session wiring in the frontend (restore + autosave),
       README, GUI smoke test
 
-Known gaps / next: huge UTF-16/BOM/CRLF files still open as the
-read-only preview (the mapped editable path is plain UTF-8/LF
-only). Huge mapped documents back up edits as a piece journal
+Known gaps / next: huge Latin-1 and UTF-8 BOM/CRLF files still
+open as the read-only preview (the mapped editable paths are
+plain UTF-8/LF and UTF-16 via `Utf16Source`, a transcoding
+ByteSource presenting LF-normalized UTF-8; mixed endings in huge
+UTF-16 unify to the dominant style on save). Huge mapped documents back up edits as a piece journal
 (`PieceTable::write_journal`: piece list + add buffer, replayed
 over the on-disk file after a length+fingerprint check; rebased
 onto the saved file by `Document::rebase_mapped` on save) instead

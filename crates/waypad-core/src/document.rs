@@ -455,46 +455,79 @@ impl Document {
     /// Open a (possibly multi-gigabyte) file through a memory
     /// mapped source: bytes are never copied into RAM and edits
     /// append to the piece table, so huge files are editable with
-    /// index+counts memory only. Restricted to plain UTF-8 with
-    /// LF endings (detected on a bounded prefix): anything else
-    /// (UTF-16/Latin-1/BOM/CRLF) errors so callers can fall back
-    /// to `open`/`open_preview` — the buffer model is LF-based,
-    /// and a mapped source cannot be normalized in place.
+    /// index+counts memory only. Plain UTF-8 with LF endings
+    /// (detected on a bounded prefix) maps directly; UTF-16
+    /// (LE/BE, BOM or not) maps through a transcoding source
+    /// that presents LF-normalized UTF-8. Anything else
+    /// (Latin-1/UTF-8 BOM/CRLF) errors so callers can fall back
+    /// to `open`/`open_preview`.
     pub fn open_mapped(id: impl Into<String>, path: &Path) -> io::Result<Self> {
         let map = crate::largefile::MappedFile::open(path)?;
         let prefix_len = map.len().min(64 * 1024);
         let prefix = &map[..prefix_len];
-        // Trim a possibly cut UTF-8 sequence at the prefix end so
-        // detection sees valid text.
-        let valid_len = match std::str::from_utf8(prefix) {
-            Ok(_) => prefix_len,
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => prefix_len,
-        };
-        let (encoding, bom) = Encoding::detect(&prefix[..valid_len]);
-        if encoding != Encoding::Utf8 || bom {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "mapped open supports plain UTF-8 only",
-            ));
+        let (mut encoding, mut bom) = Encoding::detect(prefix);
+        if encoding == Encoding::Latin1 {
+            // A prefix cut mid-UTF-8-sequence detects as Latin-1;
+            // retry on the trimmed valid prefix.
+            let valid_len = match std::str::from_utf8(prefix) {
+                Ok(_) => prefix_len,
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(_) => prefix_len,
+            };
+            let (e2, b2) = Encoding::detect(&prefix[..valid_len]);
+            if e2 == Encoding::Utf8 {
+                encoding = e2;
+                bom = b2;
+            }
         }
-        if prefix.contains(&b'\r') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "mapped open supports LF line endings only",
-            ));
-        }
-        let text_prefix = String::from_utf8_lossy(&prefix[..valid_len]).into_owned();
-        let info = LineEndingInfo::analyze(&text_prefix);
         let mut doc = Self::new_untitled(id, "new");
-        doc.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
         doc.path = Some(path.to_path_buf());
-        doc.line_ending = LineEnding::Lf;
-        doc.encoding = Encoding::Utf8;
-        doc.bom = false;
         doc.mapped = true;
-        doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
-        Ok(doc)
+        match encoding {
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                let src =
+                    crate::largefile::Utf16Source::open(map, encoding == Encoding::Utf16Be, bom);
+                let info = LineEndingInfo {
+                    lf: src.lf as usize,
+                    crlf: src.crlf as usize,
+                    cr: src.cr as usize,
+                };
+                // Same thresholds as `LineEnding::detect`.
+                doc.line_ending = if info.crlf > 0 && info.crlf >= info.cr {
+                    LineEnding::Crlf
+                } else if info.cr > 0 {
+                    LineEnding::Cr
+                } else {
+                    LineEnding::Lf
+                };
+                doc.encoding = encoding;
+                doc.bom = bom;
+                doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
+                doc.buffer = TextBuffer::from_source(std::sync::Arc::new(src));
+                Ok(doc)
+            }
+            Encoding::Utf8 if !bom && !prefix.contains(&b'\r') => {
+                // Trim a possibly cut UTF-8 sequence at the prefix
+                // end so ending analysis sees valid text.
+                let valid_len = match std::str::from_utf8(prefix) {
+                    Ok(_) => prefix_len,
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    Err(_) => prefix_len,
+                };
+                let text_prefix = String::from_utf8_lossy(&prefix[..valid_len]).into_owned();
+                let info = LineEndingInfo::analyze(&text_prefix);
+                doc.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
+                doc.line_ending = LineEnding::Lf;
+                doc.encoding = Encoding::Utf8;
+                doc.bom = false;
+                doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
+                Ok(doc)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapped open supports plain UTF-8 (LF) and UTF-16 only",
+            )),
+        }
     }
 
     pub fn title(&self) -> String {
@@ -566,11 +599,22 @@ impl Document {
         }
         let plain =
             self.encoding == Encoding::Utf8 && !self.bom && self.line_ending == LineEnding::Lf;
-        if plain {
+        let utf16 = matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        if plain || utf16 {
             if let Some(path) = self.path.clone() {
                 if let Ok(map) = crate::largefile::MappedFile::open(&path) {
-                    // Identical text, so caret/undo positions stay valid.
-                    self.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
+                    // Identical text (the save just wrote it in this
+                    // encoding/ending), so caret/undo positions stay valid.
+                    let src: std::sync::Arc<dyn crate::piece_table::ByteSource> = if utf16 {
+                        std::sync::Arc::new(crate::largefile::Utf16Source::open(
+                            map,
+                            self.encoding == Encoding::Utf16Be,
+                            self.bom,
+                        ))
+                    } else {
+                        std::sync::Arc::new(map)
+                    };
+                    self.buffer = TextBuffer::from_source(src);
                     self.last_edit = None;
                     return;
                 }
@@ -610,6 +654,35 @@ impl Document {
                     LineEnding::Cr => b"\r",
                 };
                 self.buffer.write_with_newline(&mut w, nl)?;
+                w.flush()
+            }
+            Encoding::Utf16Le | Encoding::Utf16Be if self.mapped => {
+                // Stream line by line: a multi-GB UTF-16 document is
+                // never materialized for a save either.
+                let file = std::fs::File::create(&target)?;
+                let mut w = std::io::BufWriter::new(file);
+                use std::io::Write as _;
+                let enc = self.encoding;
+                if self.bom {
+                    let bom_bytes: &[u8] = match enc {
+                        Encoding::Utf16Le => &[0xFF, 0xFE],
+                        _ => &[0xFE, 0xFF],
+                    };
+                    w.write_all(bom_bytes)?;
+                }
+                let eol: &str = match self.line_ending {
+                    LineEnding::Lf => "\n",
+                    LineEnding::Crlf => "\r\n",
+                    LineEnding::Cr => "\r",
+                };
+                let eol_bytes = enc.encode(eol, false);
+                let n = self.buffer.line_count();
+                for i in 0..n {
+                    w.write_all(&enc.encode(&self.buffer.line(i), false))?;
+                    if i + 1 < n {
+                        w.write_all(&eol_bytes)?;
+                    }
+                }
                 w.flush()
             }
             _ => {
@@ -2016,27 +2089,115 @@ mod tests {
     }
 
     #[test]
-    fn open_mapped_rejects_non_plain_utf8() {
+    fn open_mapped_utf16_and_rejections() {
         let dir = std::env::temp_dir().join(format!("waypad-mapped-rej-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let crlf = dir.join("crlf.txt");
         std::fs::write(&crlf, b"one\r\ntwo\r\n").unwrap();
         assert!(
             Document::open_mapped("m", &crlf).is_err(),
-            "CRLF falls back"
+            "plain UTF-8 CRLF still falls back"
         );
         let bom = dir.join("bom.txt");
         std::fs::write(&bom, b"\xEF\xBB\xBFhello\n").unwrap();
         assert!(
             Document::open_mapped("m", &bom).is_err(),
-            "UTF-8 BOM falls back"
+            "UTF-8 BOM still falls back"
         );
+        // UTF-16 (BOM, LE) opens mapped and editable, LF-normalized.
         let u16 = dir.join("u16.txt");
-        std::fs::write(&u16, b"\xFF\xFEh\x00i\x00\n\x00").unwrap();
-        assert!(
-            Document::open_mapped("m", &u16).is_err(),
-            "UTF-16 falls back"
+        std::fs::write(&u16, Encoding::Utf16Le.encode("hi\r\nthere\r\n", true)).unwrap();
+        let doc = Document::open_mapped("m", &u16).unwrap();
+        assert!(doc.mapped && !doc.readonly);
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert!(doc.bom);
+        assert_eq!(doc.line_ending, LineEnding::Crlf);
+        assert_eq!(doc.text(), "hi\nthere\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_mapped_utf16_edits_saves_and_journals() {
+        let dir = std::env::temp_dir().join(format!("waypad-mapped-u16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("u.txt");
+        std::fs::write(
+            &path,
+            Encoding::Utf16Le.encode("one\r\ntwo\r\n\u{1F600}smile\r\n", true),
+        )
+        .unwrap();
+        let mut doc = Document::open_mapped("u", &path).unwrap();
+        assert_eq!(doc.text(), "one\ntwo\n\u{1F600}smile\n");
+        doc.set_caret(Pos::new(1, 0), false);
+        doc.insert("X\n");
+        let edited = doc.text();
+        doc.save().unwrap();
+        // Saved bytes are UTF-16LE with BOM and CRLF endings.
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            Encoding::Utf16Le.encode("one\r\nX\r\ntwo\r\n\u{1F600}smile\r\n", true)
         );
+        assert!(doc.mapped, "save rebases onto the new UTF-16 file");
+        assert_eq!(doc.text(), edited);
+        // Post-save edit + journal replay over a fresh mapped open.
+        doc.set_caret(Pos::new(0, 0), false);
+        doc.insert(">>");
+        let edited2 = doc.text();
+        let mut journal = Vec::new();
+        doc.write_journal_to(&mut journal).unwrap();
+        let mut restored = Document::open_mapped("u2", &path).unwrap();
+        assert!(restored.apply_journal(&journal));
+        assert_eq!(restored.text(), edited2);
+        // Big-endian without BOM.
+        let be = dir.join("be.txt");
+        std::fs::write(&be, Encoding::Utf16Be.encode("a\r\nb", false)).unwrap();
+        let doc = Document::open_mapped("be", &be).unwrap();
+        assert_eq!(doc.encoding, Encoding::Utf16Be);
+        assert!(!doc.bom);
+        assert_eq!(doc.text(), "a\nb");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf16_source_slices_match_decoded_bytes() {
+        use crate::piece_table::ByteSource as _;
+        let dir = std::env::temp_dir().join(format!("waypad-u16src-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.txt");
+        // 'a', lone high surrogate, 'b', lone low surrogate, CR, 'c', LF.
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in [0x0061u16, 0xD83D, 0x0062, 0xDE00, 0x000D, 0x0063, 0x000A] {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = "a\u{FFFD}b\u{FFFD}\nc\n";
+        let src = crate::largefile::Utf16Source::open(
+            crate::largefile::MappedFile::open(&path).unwrap(),
+            false,
+            true,
+        );
+        assert_eq!(src.len(), expected.len());
+        assert_eq!((src.lf, src.crlf, src.cr), (1, 0, 1));
+        let exp = expected.as_bytes();
+        for (a, b) in [
+            (0, 1),
+            (1, 4),
+            (0, exp.len()),
+            (4, 6),
+            (6, exp.len()),
+            (3, 3),
+        ] {
+            assert_eq!(&*src.slice(a, b), &exp[a..b], "slice {a}..{b}");
+        }
+        // Sequential windows (the scan pattern) agree too.
+        let mut joined = Vec::new();
+        let mut at = 0;
+        while at < exp.len() {
+            let end = (at + 3).min(exp.len());
+            joined.extend_from_slice(&src.slice(at, end));
+            at = end;
+        }
+        assert_eq!(joined, exp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

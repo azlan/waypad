@@ -9,9 +9,11 @@
 use std::sync::Arc;
 
 /// Random-access immutable bytes (a mapped file, a vec, ...).
+/// `slice` may decode on demand (a transcoding source owns its
+/// decoded window), hence `Cow` rather than a borrowed slice.
 pub trait ByteSource: Send + Sync {
     fn len(&self) -> usize;
-    fn slice(&self, start: usize, end: usize) -> &[u8];
+    fn slice(&self, start: usize, end: usize) -> std::borrow::Cow<'_, [u8]>;
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -21,8 +23,10 @@ impl ByteSource for Vec<u8> {
     fn len(&self) -> usize {
         Vec::len(self)
     }
-    fn slice(&self, start: usize, end: usize) -> &[u8] {
-        &self[start.min(self.len())..end.min(self.len())]
+    fn slice(&self, start: usize, end: usize) -> std::borrow::Cow<'_, [u8]> {
+        let s = start.min(self.len());
+        let e = end.min(self.len()).max(s);
+        std::borrow::Cow::Borrowed(&self[s..e])
     }
 }
 
@@ -52,10 +56,10 @@ fn orig_fingerprint(src: &dyn ByteSource) -> u64 {
     for b in n.to_le_bytes() {
         mix(b);
     }
-    for &b in src.slice(0, n.min(WINDOW)) {
+    for &b in src.slice(0, n.min(WINDOW)).iter() {
         mix(b);
     }
-    for &b in src.slice(n.saturating_sub(WINDOW), n) {
+    for &b in src.slice(n.saturating_sub(WINDOW), n).iter() {
         mix(b);
     }
     h
@@ -108,17 +112,29 @@ impl PieceTable {
         self.pieces.len()
     }
 
-    fn piece_bytes(&self, p: &Piece) -> &[u8] {
+    /// Window of a piece (chunked readers use this so a
+    /// transcoding source never has to decode a whole piece —
+    /// initially the entire mapped file — at once).
+    fn piece_slice(&self, p: &Piece, s: usize, e: usize) -> std::borrow::Cow<'_, [u8]> {
         match p.buf {
-            Buf::Original => self.original.slice(p.start, p.start + p.len),
-            Buf::Add => &self.add[p.start..p.start + p.len],
+            Buf::Original => self.original.slice(p.start + s, p.start + e),
+            Buf::Add => std::borrow::Cow::Borrowed(&self.add[p.start + s..p.start + e]),
         }
+    }
+
+    fn piece_bytes(&self, p: &Piece) -> std::borrow::Cow<'_, [u8]> {
+        self.piece_slice(p, 0, p.len)
     }
 
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.len);
         for p in &self.pieces {
-            out.extend_from_slice(self.piece_bytes(p));
+            let mut s = 0;
+            while s < p.len {
+                let e = (s + 65_536).min(p.len);
+                out.extend_from_slice(&self.piece_slice(p, s, e));
+                s = e;
+            }
         }
         out
     }
@@ -126,7 +142,12 @@ impl PieceTable {
     /// Write the text piece by piece (never materializing it).
     pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         for p in &self.pieces {
-            w.write_all(self.piece_bytes(p))?;
+            let mut s = 0;
+            while s < p.len {
+                let e = (s + 65_536).min(p.len);
+                w.write_all(&self.piece_slice(p, s, e))?;
+                s = e;
+            }
         }
         Ok(())
     }
@@ -141,16 +162,21 @@ impl PieceTable {
             return self.write_to(w);
         }
         for p in &self.pieces {
-            let bytes = self.piece_bytes(p);
-            let mut start = 0;
-            for (i, b) in bytes.iter().enumerate() {
-                if *b == b'\n' {
-                    w.write_all(&bytes[start..i])?;
-                    w.write_all(nl)?;
-                    start = i + 1;
+            let mut s = 0;
+            while s < p.len {
+                let e = (s + 65_536).min(p.len);
+                let bytes = self.piece_slice(p, s, e);
+                let mut start = 0;
+                for (i, b) in bytes.iter().enumerate() {
+                    if *b == b'\n' {
+                        w.write_all(&bytes[start..i])?;
+                        w.write_all(nl)?;
+                        start = i + 1;
+                    }
                 }
+                w.write_all(&bytes[start..])?;
+                s = e;
             }
-            w.write_all(&bytes[start..])?;
         }
         Ok(())
     }
@@ -438,14 +464,19 @@ impl PieceTable {
         let mut lines = 1usize;
         let mut off = 0usize;
         for p in &self.pieces {
-            let bytes = self.piece_bytes(p);
-            let mut pos = 0usize;
-            while let Some(nl) = crate::largefile::next_newline(bytes, pos) {
-                lines += 1;
-                if lines % BLOCK_LINES == 1 {
-                    blocks.push((lines - 1, off + nl + 1));
+            let mut s = 0usize;
+            while s < p.len {
+                let e = (s + 65_536).min(p.len);
+                let bytes = self.piece_slice(p, s, e);
+                let mut pos = 0usize;
+                while let Some(nl) = crate::largefile::next_newline(&bytes, pos) {
+                    lines += 1;
+                    if lines % BLOCK_LINES == 1 {
+                        blocks.push((lines - 1, off + s + nl + 1));
+                    }
+                    pos = nl + 1;
                 }
-                pos = nl + 1;
+                s = e;
             }
             off += p.len;
         }
@@ -473,7 +504,7 @@ impl PieceTable {
             }
             let s = start.max(off) - off;
             let e = end.min(p_end) - off;
-            out.extend_from_slice(&self.piece_bytes(p)[s..e]);
+            out.extend_from_slice(&self.piece_slice(p, s, e));
             off = p_end;
         }
         out

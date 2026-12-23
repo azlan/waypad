@@ -24,7 +24,9 @@ open buffer - including unsaved changes - survives a restart.
 - **Large files**: files over 64 MB automatically turn off syntax
   highlighting, bracket matching and word wrap; files over 512 MB
   are memory-mapped and stay editable without loading into RAM
-  (UTF-16/BOM/CRLF huge files open as a read-only preview instead).
+  (huge UTF-16 files map through a transcoding source and stay
+  editable; huge BOM/CRLF UTF-8 and Latin-1 files open as a
+  read-only preview instead).
   Their unsaved edits back up as a small piece journal (the edit
   pieces only, replayed over the file on restart), so inspecting
   — and even editing — a multi-GB log costs no gigabytes of disk.
