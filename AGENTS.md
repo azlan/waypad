@@ -121,8 +121,10 @@ compositor-restored state wins.
 ## UI model
 
 One toplevel window, server-side decorations when the compositor
-offers them (KWin/sway/…), custom CSD titlebar fallback planned for
-GNOME/Mutter. Layout per frame:
+offers them (KWin/sway/…), custom CSD titlebar otherwise (no
+decoration manager, or ClientSide mode forced): drawn min/max/
+close buttons, drag-to-move, double-click title to maximize, and
+8px edge-resize bands with matching cursors. Layout per frame:
 
 ```
 menu bar (File Edit View Tabs Encoding Help)

@@ -5842,6 +5842,36 @@ mod tests {
     }
 
     #[test]
+    fn csd_titlebar_press_claims_move_and_close_quits() {
+        let store = temp_store("csdclick");
+        let mut app = App::new(store, false, true, &[]);
+        app.csd_active = true;
+        app.last_title = "demo.txt - Waypad".into();
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 700, 420).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 700.0, 420.0);
+        // A press on the title area is claimed (window move) here.
+        app.ui.on_press(350.0, 16.0);
+        app.draw_frame(&ctx, 700.0, 420.0);
+        assert!(app.ui.press_claimed, "title press claims the move gesture");
+        // Double-click on the title consumes the double flag
+        // (toggle-maximize branch; no toplevel in tests).
+        app.toplevel_maximized = true;
+        app.press_double = true;
+        app.ui.on_press(350.0, 16.0);
+        app.draw_frame(&ctx, 700.0, 420.0);
+        assert!(!app.press_double, "double-click title toggles maximize");
+        // Close button: press arms, release quits a clean app.
+        // Button rect at w=700: x 664..700, centre (682, 16).
+        app.ui.on_press(682.0, 16.0);
+        app.draw_frame(&ctx, 700.0, 420.0);
+        assert!(app.running, "press alone does not close");
+        app.ui.on_release(682.0, 16.0);
+        app.draw_frame(&ctx, 700.0, 420.0);
+        assert!(!app.running, "close button quits");
+    }
+
+    #[test]
     fn session_id_restored_and_snapshotted() {
         let store = temp_store("sessionid");
         let mut session = Session::default();

@@ -96,6 +96,26 @@ enum CursorShape {
     NeswResize,
 }
 
+/// Resize cursor for the CSD frame bands (the same 8px window
+/// edges `draw_titlebar` acts on). None in the interior, and when
+/// maximized: a maximized window cannot be edge-resized.
+fn csd_edge_shape(x: f64, y: f64, w: f64, h: f64, maximized: bool) -> Option<CursorShape> {
+    if maximized || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let e = 8.0;
+    let (l, r, t, b) = (x < e, x > w - e, y < e, y > h - e);
+    match (l, r, t, b) {
+        (true, _, true, _) => Some(CursorShape::NwseResize),
+        (_, true, true, _) => Some(CursorShape::NeswResize),
+        (true, _, _, true) => Some(CursorShape::NeswResize),
+        (_, true, _, true) => Some(CursorShape::NwseResize),
+        (true, _, _, _) | (_, true, _, _) => Some(CursorShape::EwResize),
+        (_, _, true, _) | (_, _, _, true) => Some(CursorShape::NsResize),
+        _ => None,
+    }
+}
+
 /// Client-side key repeat (Wayland compositors do not repeat keys).
 #[derive(Clone)]
 pub struct KeyRepeat {
@@ -873,7 +893,22 @@ impl App {
         let (x, y) = self.ui.pointer;
         let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
         let in_link = self.ui.click_rects.iter().any(|r| r.contains(x, y));
-        let desired = if in_text {
+        // When we draw our own frame (CSD), the window edges are
+        // resize affordances; they win over text/link shapes.
+        let edge = if self.csd_active {
+            csd_edge_shape(
+                x,
+                y,
+                self.size.0 as f64,
+                self.size.1 as f64,
+                self.toplevel_maximized,
+            )
+        } else {
+            None
+        };
+        let desired = if let Some(s) = edge {
+            s
+        } else if in_text {
             CursorShape::Text
         } else if in_link {
             CursorShape::Pointer
@@ -1859,4 +1894,58 @@ fn main() {
     }
 
     app.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csd_edge_shape_covers_corners_sides_and_interior() {
+        let (w, h) = (800.0, 600.0);
+        assert_eq!(
+            csd_edge_shape(0.0, 0.0, w, h, false),
+            Some(CursorShape::NwseResize)
+        );
+        assert_eq!(
+            csd_edge_shape(799.0, 0.0, w, h, false),
+            Some(CursorShape::NeswResize)
+        );
+        assert_eq!(
+            csd_edge_shape(0.0, 599.0, w, h, false),
+            Some(CursorShape::NeswResize)
+        );
+        assert_eq!(
+            csd_edge_shape(799.0, 599.0, w, h, false),
+            Some(CursorShape::NwseResize)
+        );
+        assert_eq!(
+            csd_edge_shape(0.0, 300.0, w, h, false),
+            Some(CursorShape::EwResize)
+        );
+        assert_eq!(
+            csd_edge_shape(799.0, 300.0, w, h, false),
+            Some(CursorShape::EwResize)
+        );
+        assert_eq!(
+            csd_edge_shape(400.0, 0.0, w, h, false),
+            Some(CursorShape::NsResize)
+        );
+        assert_eq!(
+            csd_edge_shape(400.0, 599.0, w, h, false),
+            Some(CursorShape::NsResize)
+        );
+        assert_eq!(csd_edge_shape(400.0, 300.0, w, h, false), None);
+        assert_eq!(
+            csd_edge_shape(8.0, 300.0, w, h, false),
+            None,
+            "8px itself is interior"
+        );
+        assert_eq!(
+            csd_edge_shape(0.0, 0.0, w, h, true),
+            None,
+            "maximized: no resize"
+        );
+        assert_eq!(csd_edge_shape(0.0, 0.0, 0.0, 0.0, false), None);
+    }
 }
