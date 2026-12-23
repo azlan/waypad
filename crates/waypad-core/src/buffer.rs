@@ -78,10 +78,6 @@ impl TextBuffer {
         Self { table, lines }
     }
 
-    fn refresh(&mut self) {
-        self.lines = self.table.lines();
-    }
-
     pub fn to_text(&self) -> String {
         self.table.text()
     }
@@ -176,7 +172,7 @@ impl TextBuffer {
         }
         let at = self.pos_byte(p);
         self.table.insert(at, text);
-        self.refresh();
+        self.lines.apply_insert(at, text);
         self.clamp(advance(p, text))
     }
 
@@ -210,7 +206,7 @@ impl TextBuffer {
         let removed = self.slice(a, b);
         let (sa, sb) = (self.pos_byte(a), self.pos_byte(b));
         self.table.delete(sa, sb - sa);
-        self.refresh();
+        self.lines.apply_delete(sa, sb - sa);
         removed
     }
 

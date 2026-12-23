@@ -264,6 +264,37 @@ impl PieceTable {
 }
 
 impl PieceLines {
+    /// Update the index after inserting `text` at byte `at` (no full
+    /// rescan: starts after `at` shift, new starts come from the
+    /// inserted newlines).
+    pub fn apply_insert(&mut self, at: usize, text: &str) {
+        let at = at.min(self.len);
+        let idx = self.starts.partition_point(|s| *s <= at);
+        for s in &mut self.starts[idx..] {
+            *s += text.len();
+        }
+        let new_starts: Vec<usize> = text.match_indices('\n').map(|(i, _)| at + i + 1).collect();
+        self.starts.splice(idx..idx, new_starts);
+        self.len += text.len();
+    }
+
+    /// Update the index after deleting `len` bytes at `at`.
+    pub fn apply_delete(&mut self, at: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let at = at.min(self.len);
+        let len = len.min(self.len - at);
+        let end = at + len;
+        let lo = self.starts.partition_point(|s| *s <= at);
+        let hi = self.starts.partition_point(|s| *s <= end);
+        self.starts.drain(lo..hi);
+        for s in &mut self.starts[lo..] {
+            *s -= len;
+        }
+        self.len -= len;
+    }
+
     pub fn line_count(&self) -> usize {
         self.starts.len()
     }
@@ -378,6 +409,33 @@ mod tests {
         let lines = t.lines();
         assert_eq!(lines.line_count(), 3);
         assert_eq!(lines.line_str(&t, 2), "");
+    }
+
+    #[test]
+    fn incremental_lines_match_rebuild() {
+        let mut t = table("alpha\nbeta\ngamma");
+        let mut inc = t.lines();
+        let mut seed: u64 = 99;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for _ in 0..120 {
+            if t.is_empty() || rnd(3) != 0 {
+                let at = rnd(t.len() + 1);
+                let txt = ["x", "\n", "ab\ncd", "\n\n"][rnd(4)];
+                t.insert(at, txt);
+                inc.apply_insert(at, txt);
+            } else {
+                let at = rnd(t.len());
+                let n = rnd(t.len() - at) + 1;
+                t.delete(at, n);
+                inc.apply_delete(at, n);
+            }
+            let rebuilt = t.lines();
+            assert_eq!(inc.starts, rebuilt.starts, "length {}", t.len());
+            assert_eq!(inc.len, rebuilt.len);
+        }
     }
 
     #[test]
