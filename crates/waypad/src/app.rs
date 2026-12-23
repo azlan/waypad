@@ -2200,19 +2200,19 @@ impl App {
             return;
         }
         let case = self.find.match_case;
-        {
-            let Some(pane) = self.panes.get_mut(self.active_pane) else {
-                return;
-            };
-            let Some(tab) = pane.tabs.get_mut(pane.active) else {
-                return;
-            };
-            if let Some((lo, hi)) = tab.doc.selection_range() {
-                let sel = tab.doc.buffer.slice(lo, hi);
-                if text_matches(&sel, &query, case) {
-                    tab.doc.replace_range(lo, hi, &replacement);
-                    self.backup_due = true;
+        let sel = self
+            .active_doc()
+            .and_then(|d| d.selection_range())
+            .map(|(lo, hi)| {
+                let text = self.active_doc().unwrap().buffer.slice(lo, hi);
+                (lo, hi, text)
+            });
+        if let Some((lo, hi, sel)) = sel {
+            if text_matches(&sel, &query, case) {
+                if let Some(doc) = self.active_doc_mut() {
+                    doc.replace_range(lo, hi, &replacement);
                 }
+                self.backup_due = true;
             }
         }
         self.find_next(false);
@@ -2226,19 +2226,17 @@ impl App {
         }
         let case = self.find.match_case;
         let whole = self.find.whole_word;
-        let Some(pane) = self.panes.get_mut(self.active_pane) else {
+        let Some(count) = self
+            .active_doc_mut()
+            .map(|doc| replace_all_in_doc(doc, &query, &replacement, case, whole))
+        else {
             return;
         };
-        let Some(tab) = pane.tabs.get_mut(pane.active) else {
-            return;
-        };
-        let count = replace_all_in_doc(&mut tab.doc, &query, &replacement, case, whole);
         self.status_msg = Some(format!("Replaced {count} occurrence(s)"));
         self.backup_due = true;
         self.pending_ensure = true;
     }
 
-    /// Replace in every open tab (all panes).
     fn replace_all_everywhere(&mut self) {
         let query = self.find.query.clone();
         let replacement = self.find.replacement.clone();
