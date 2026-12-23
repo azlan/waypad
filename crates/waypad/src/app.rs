@@ -4415,7 +4415,10 @@ fn draw_ctx_menu(
     let mut chosen: Option<Action> = None;
     for (idx, item) in m.items.iter().enumerate() {
         match item {
-            CtxItem::Sep => iy += 9.0,
+            CtxItem::Sep => {
+                ui.hline(r.x + 12.0, r.right() - 12.0, iy + 4.5, ui.st.palette.border);
+                iy += 9.0;
+            }
             CtxItem::Act {
                 label,
                 action,
@@ -5468,6 +5471,40 @@ mod tests {
             app.draw_frame(&ctx, 700.0, 400.0);
         }
         assert_eq!(app.panes[0].tabs.len(), 2);
+    }
+
+    #[test]
+    fn context_menu_draws_separators() {
+        let store = temp_store("ctxsep");
+        let mut app = App::new(store, false, true, &[]);
+        app.ctx_menu = Some(CtxMenu {
+            x: 40.0,
+            y: 40.0,
+            items: vec![
+                CtxItem::act("One", Action::SelectAll, true),
+                CtxItem::Sep,
+                CtxItem::act("Two", Action::SelectAll, true),
+            ],
+        });
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 200).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 300.0, 200.0);
+        }
+        let r = ctx_menu_rect(app.ctx_menu.as_ref().unwrap(), 300.0, 200.0);
+        // ARGB32 on little-endian: bytes are B,G,R,A.
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let px = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            (data[i + 2], data[i + 1], data[i])
+        };
+        let bg = px((r.x + r.w / 2.0) as usize, (r.y + r.h - 2.0) as usize);
+        // The separator sits after the first 24px item, line at +4.5.
+        let sep_y = (r.y + 4.0 + 24.0 + 4.5) as usize;
+        let drawn = ((r.x + 16.0) as usize..(r.right() - 16.0) as usize)
+            .any(|x| px(x, sep_y) != bg || px(x, sep_y + 1) != bg);
+        assert!(drawn, "separator line between menu groups");
     }
 
     #[test]
