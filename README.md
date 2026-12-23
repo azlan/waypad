@@ -63,9 +63,10 @@ Esc collapses back to a single cursor.
 Rectangular/column selection is available with Alt+drag or
 middle-drag: one cursor per row, typing edits every row.
 
-Ctrl+U removes the most recently added cursor. Not implemented yet:
-per-cursor independent scrolling and other Ctrl+K chords (e.g.
-Ctrl+K Ctrl+U uppercase).
+Ctrl+U removes the most recently added cursor; the Ctrl+K chord has
+Ctrl+D (skip occurrence), Ctrl+U / Ctrl+L (uppercase / lowercase) and
+Ctrl+K / Ctrl+Backspace (kill to line end / start). Not implemented
+yet: per-cursor independent scrolling.
 
 ## Keyboard shortcuts
 

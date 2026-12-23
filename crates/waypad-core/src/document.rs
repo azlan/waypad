@@ -790,6 +790,32 @@ impl Document {
         self.mergeable = false;
     }
 
+    /// Ctrl+K Ctrl+K: delete the selection, or from the caret to the
+    /// end of its line.
+    pub fn delete_to_line_end(&mut self) {
+        if let Some((lo, hi)) = self.selection_range() {
+            self.replace_range(lo, hi, "");
+            return;
+        }
+        let end = self.buffer.line_end(self.caret.line);
+        if end > self.caret {
+            self.replace_range(self.caret, end, "");
+        }
+    }
+
+    /// Ctrl+K Ctrl+Backspace: delete the selection, or from the start
+    /// of the line to the caret.
+    pub fn delete_to_line_start(&mut self) {
+        if let Some((lo, hi)) = self.selection_range() {
+            self.replace_range(lo, hi, "");
+            return;
+        }
+        let start = Pos::new(self.caret.line, 0);
+        if start < self.caret {
+            self.replace_range(start, self.caret, "");
+        }
+    }
+
     /// Lines touched by the selection (a selection ending at column
     /// 0 does not include that line), or the caret line.
     fn affected_lines(&self) -> (usize, usize) {
@@ -1215,6 +1241,25 @@ mod tests {
         d.trim_trailing_whitespace();
         assert_eq!(d.text(), "a\nb\nc");
         assert_eq!(d.caret.line, 1);
+    }
+
+    #[test]
+    fn kill_line_ops() {
+        let mut d = doc("hello world\nsecond");
+        d.set_caret(Pos::new(0, 5), false);
+        d.delete_to_line_end();
+        assert_eq!(d.text(), "hello\nsecond");
+        d.set_caret(Pos::new(1, 4), false);
+        d.delete_to_line_start();
+        assert_eq!(d.text(), "hello\nnd");
+        // With a selection both just delete it.
+        d.anchor = Some(Pos::new(0, 0));
+        d.caret = Pos::new(0, 2);
+        d.delete_to_line_end();
+        assert_eq!(d.text(), "llo\nnd");
+        d.undo();
+        d.undo();
+        assert_eq!(d.text(), "hello\nsecond");
     }
 
     #[test]
