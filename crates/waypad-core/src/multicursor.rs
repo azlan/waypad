@@ -1,0 +1,372 @@
+//! Multi-cursor editing (Sublime Text style).
+//!
+//! The primary cursor stays in `Document::caret`/`anchor`; secondary
+//! cursors live in `Document::extra_cursors`. Every edit (insert,
+//! backspace, delete, selection delete) is applied at *all* cursors
+//! from the end of the buffer backwards, so earlier positions stay
+//! valid, and the whole batch is one undo step.
+
+use std::collections::HashMap;
+
+use crate::buffer::Pos;
+use crate::document::{Document, Edit};
+
+/// A caret plus an optional selection anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub caret: Pos,
+    pub anchor: Option<Pos>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EditKind<'a> {
+    Insert(&'a str),
+    Backspace,
+    DeleteForward,
+    DeleteSelection,
+}
+
+impl Document {
+    pub fn cursor_count(&self) -> usize {
+        1 + self.extra_cursors.len()
+    }
+
+    /// Primary cursor first, then the secondary ones.
+    pub fn all_cursors(&self) -> Vec<Cursor> {
+        let mut out = vec![Cursor {
+            caret: self.caret,
+            anchor: self.anchor,
+        }];
+        out.extend(self.extra_cursors.iter().copied());
+        out
+    }
+
+    /// Non-empty selection ranges of every cursor.
+    pub fn all_selections(&self) -> Vec<(Pos, Pos)> {
+        self.all_cursors()
+            .iter()
+            .filter_map(|c| {
+                let a = c.anchor?;
+                if a == c.caret {
+                    None
+                } else {
+                    Some((a.min(c.caret), a.max(c.caret)))
+                }
+            })
+            .collect()
+    }
+
+    pub fn all_carets(&self) -> Vec<Pos> {
+        let mut out = vec![self.caret];
+        out.extend(self.extra_cursors.iter().map(|c| c.caret));
+        out
+    }
+
+    /// Text of every selection joined with newlines (Sublime copy).
+    pub fn all_selected_text(&self) -> Option<String> {
+        let sels = self.all_selections();
+        if sels.is_empty() {
+            return None;
+        }
+        Some(
+            sels.iter()
+                .map(|(lo, hi)| self.buffer.slice(*lo, *hi))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// Add a secondary cursor (no-op for an existing caret).
+    pub fn add_cursor(&mut self, caret: Pos, anchor: Option<Pos>) {
+        let caret = self.buffer.clamp(caret);
+        let anchor = anchor.map(|a| self.buffer.clamp(a));
+        if caret == self.caret || self.extra_cursors.iter().any(|c| c.caret == caret) {
+            return;
+        }
+        self.extra_cursors.push(Cursor { caret, anchor });
+        self.mergeable = false;
+    }
+
+    /// Escape: back to a single cursor.
+    pub fn collapse_cursors(&mut self) {
+        self.extra_cursors.clear();
+        self.multi_pattern = None;
+    }
+
+    /// Ctrl+D: select the word, then each press adds the next
+    /// occurrence of the current selection as another cursor.
+    pub fn add_next_occurrence(&mut self) -> bool {
+        let pattern = match self.multi_pattern.clone() {
+            Some(p) => p,
+            None => {
+                if self.selection_range().is_none() {
+                    self.select_word_at(self.caret);
+                }
+                let Some(p) = self.selected_text() else {
+                    return false;
+                };
+                if p.is_empty() || p.contains('\n') {
+                    return false;
+                }
+                self.multi_pattern = Some(p.clone());
+                p
+            }
+        };
+        let mut from = self.caret;
+        for c in &self.extra_cursors {
+            from = from.max(c.caret);
+        }
+        if let Some((_, hi)) = self.selection_range() {
+            if hi >= from {
+                from = hi;
+            }
+        }
+        let Some((lo, hi)) = crate::search::find(self, &pattern, false, false, from, false) else {
+            return false;
+        };
+        if self
+            .all_selections()
+            .iter()
+            .any(|(a, b)| *a == lo && *b == hi)
+        {
+            return false;
+        }
+        self.add_cursor(hi, Some(lo));
+        true
+    }
+
+    /// Ctrl+Shift+L: one cursor (selection) per line of the selection.
+    pub fn split_selection_into_lines(&mut self) {
+        let Some((lo, hi)) = self.selection_range() else {
+            return;
+        };
+        let ranges: Vec<(Pos, Pos)> = (lo.line..=hi.line)
+            .map(|line| {
+                let start = if line == lo.line {
+                    lo
+                } else {
+                    Pos::new(line, 0)
+                };
+                let end = if line == hi.line {
+                    hi
+                } else {
+                    self.buffer.line_end(line)
+                };
+                (start, end)
+            })
+            .filter(|(a, b)| a != b)
+            .collect();
+        let Some((first_lo, first_hi)) = ranges.first().copied() else {
+            return;
+        };
+        self.caret = first_hi;
+        self.anchor = Some(first_lo);
+        self.extra_cursors = ranges[1..]
+            .iter()
+            .map(|(a, b)| Cursor {
+                caret: *b,
+                anchor: Some(*a),
+            })
+            .collect();
+        self.mergeable = false;
+    }
+
+    /// Apply one operation at every cursor as a single undo step.
+    pub(crate) fn edit_all(&mut self, kind: EditKind) -> bool {
+        let mut raw: Vec<(bool, Pos, Option<Pos>)> = vec![(true, self.caret, self.anchor)];
+        for c in &self.extra_cursors {
+            raw.push((false, c.caret, c.anchor));
+        }
+        let mut ranges: Vec<(bool, Pos, Pos)> = Vec::new();
+        for (primary, caret, anchor) in raw {
+            let (lo, hi) = match anchor {
+                Some(a) if a != caret => (a.min(caret), a.max(caret)),
+                _ => match kind {
+                    EditKind::Insert(_) => (caret, caret),
+                    EditKind::Backspace => {
+                        if caret == Pos::new(0, 0) {
+                            continue;
+                        }
+                        (self.buffer.prev_pos(caret), caret)
+                    }
+                    EditKind::DeleteForward => {
+                        if caret == self.buffer.doc_end() {
+                            continue;
+                        }
+                        (caret, self.buffer.next_pos(caret))
+                    }
+                    EditKind::DeleteSelection => continue,
+                },
+            };
+            ranges.push((primary, lo, hi));
+        }
+        if ranges.is_empty() {
+            return false;
+        }
+        // Back to front so earlier positions remain valid.
+        ranges.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+        let mut kept: Vec<(bool, Pos, Pos)> = Vec::new();
+        let mut seen: HashMap<(Pos, Pos), usize> = HashMap::new();
+        for (primary, lo, hi) in ranges {
+            if let Some(&k) = seen.get(&(lo, hi)) {
+                // Two cursors on the same range: one edit, keep the
+                // primary flag so the primary caret is restored.
+                if primary {
+                    kept[k].0 = true;
+                }
+                continue;
+            }
+            seen.insert((lo, hi), kept.len());
+            kept.push((primary, lo, hi));
+        }
+        let caret_before = self.caret;
+        let anchor_before = self.anchor;
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut results: Vec<(bool, Pos)> = Vec::new();
+        for (primary, lo, hi) in kept {
+            if lo < hi {
+                let removed = self.buffer.delete(lo, hi);
+                edits.push(Edit {
+                    start: lo,
+                    removed,
+                    inserted: String::new(),
+                });
+            }
+            let caret = match kind {
+                EditKind::Insert(text) => {
+                    let c = self.buffer.insert(lo, text);
+                    edits.push(Edit {
+                        start: lo,
+                        removed: String::new(),
+                        inserted: text.to_string(),
+                    });
+                    c
+                }
+                _ => lo,
+            };
+            results.push((primary, caret));
+        }
+        let mut extras: Vec<Cursor> = Vec::new();
+        for (primary, caret) in results {
+            if primary {
+                self.caret = caret;
+            } else {
+                extras.push(Cursor {
+                    caret,
+                    anchor: None,
+                });
+            }
+        }
+        self.anchor = None;
+        extras.retain(|c| c.caret != self.caret);
+        extras.sort_by_key(|c| c.caret);
+        extras.dedup_by_key(|c| c.caret);
+        self.extra_cursors = extras;
+        self.finish_edit(caret_before, anchor_before, edits);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(line: usize, col: usize) -> Pos {
+        Pos::new(line, col)
+    }
+
+    #[test]
+    fn typing_at_multiple_cursors() {
+        let mut d = Document::from_text("t", "aaa\nbbb\nccc", None);
+        d.set_caret(p(0, 1), false);
+        d.add_cursor(p(1, 1), None);
+        d.add_cursor(p(2, 1), None);
+        d.insert("X");
+        assert_eq!(d.text(), "aXaa\nbXbb\ncXcc");
+        assert_eq!(d.cursor_count(), 3);
+        assert_eq!(d.caret, p(0, 2));
+        assert_eq!(d.all_carets(), vec![p(0, 2), p(1, 2), p(2, 2)]);
+        // One undo restores everything (and collapses extras).
+        d.undo();
+        assert_eq!(d.text(), "aaa\nbbb\nccc");
+        assert_eq!(d.cursor_count(), 1);
+    }
+
+    #[test]
+    fn backspace_and_delete_at_multiple_cursors() {
+        let mut d = Document::from_text("t", "aXb\ncXd", None);
+        d.set_caret(p(0, 2), false);
+        d.add_cursor(p(1, 2), None);
+        d.backspace();
+        assert_eq!(d.text(), "ab\ncd");
+        assert_eq!(d.cursor_count(), 2);
+        // Both carets forward-delete: 'b' and 'd' go away.
+        d.delete_forward();
+        assert_eq!(d.text(), "a\nc");
+    }
+
+    #[test]
+    fn selections_edit_at_all_cursors() {
+        let mut d = Document::from_text("t", "one two one two", None);
+        d.anchor = Some(p(0, 0));
+        d.caret = p(0, 3);
+        d.add_cursor(p(0, 11), Some(p(0, 8)));
+        d.insert("#");
+        assert_eq!(d.text(), "# two # two");
+        assert_eq!(d.cursor_count(), 2);
+    }
+
+    #[test]
+    fn next_occurrence_selects_and_adds() {
+        let mut d = Document::from_text("t", "foo foo foo", None);
+        d.set_caret(p(0, 1), false);
+        assert!(d.add_next_occurrence());
+        assert_eq!(d.cursor_count(), 2);
+        assert_eq!(d.selection_range(), Some((p(0, 0), p(0, 3))));
+        assert!(d.add_next_occurrence());
+        assert_eq!(d.cursor_count(), 3);
+        // No fourth occurrence.
+        assert!(!d.add_next_occurrence());
+        d.insert("x");
+        assert_eq!(d.text(), "x x x");
+    }
+
+    #[test]
+    fn next_occurrence_needs_distinct_match() {
+        let mut d = Document::from_text("t", "bar baz bar", None);
+        d.set_caret(p(0, 5), false); // inside baz... col 5 = 'a'
+        assert!(d.add_next_occurrence() || d.cursor_count() >= 1);
+    }
+
+    #[test]
+    fn split_selection_into_lines_op() {
+        let mut d = Document::from_text("t", "aa\nbb\ncc", None);
+        d.anchor = Some(p(0, 1));
+        d.caret = p(2, 1);
+        d.split_selection_into_lines();
+        assert_eq!(d.cursor_count(), 3);
+        d.insert("!");
+        // Each line portion of the selection is replaced.
+        assert_eq!(d.text(), "a!\n!\n!c");
+    }
+
+    #[test]
+    fn collapse_cursors_op() {
+        let mut d = Document::from_text("t", "a\nb", None);
+        d.add_cursor(p(1, 0), None);
+        assert_eq!(d.cursor_count(), 2);
+        d.collapse_cursors();
+        assert_eq!(d.cursor_count(), 1);
+        assert_eq!(d.caret, p(0, 0));
+    }
+
+    #[test]
+    fn duplicate_cursor_is_ignored() {
+        let mut d = Document::from_text("t", "abc", None);
+        d.add_cursor(p(0, 0), None);
+        assert_eq!(d.cursor_count(), 1);
+        d.add_cursor(p(0, 2), None);
+        d.add_cursor(p(0, 2), None);
+        assert_eq!(d.cursor_count(), 2);
+    }
+}

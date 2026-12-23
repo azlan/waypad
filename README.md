@@ -27,6 +27,11 @@ like familiar editors and Sublime Text.
   shift+arrows, double-click word, triple... line via menu),
   word-wise navigation/deletion, smart Home, page up/down,
   clipboard cut/copy/paste, UTF-8 text with tabs.
+- **Multi-cursor (Sublime-style)**: Ctrl+D adds the next occurrence
+  of the selection, Ctrl+click places extra carets,
+  Ctrl+Alt+Up/Down stacks carets, Ctrl+Shift+L splits a selection
+  into lines; typing/deleting/pasting applies at every caret as a
+  single undo step, Esc collapses back to one.
 - Line endings preserved (LF / CRLF / CR) and UTF-8 BOM handling.
 - Find / replace with match case and whole word, wrap-around.
 - Go to line, zoom, light/dark theme, line-number toggle.
@@ -57,6 +62,12 @@ Requires a Wayland compositor and the system libraries `wayland-client`,
 | Ctrl+Z / Ctrl+Y | undo / redo |
 | Ctrl+X / Ctrl+C / Ctrl+V | cut / copy / paste |
 | Ctrl+A | select all |
+| Ctrl+D | add next occurrence (multi-cursor) |
+| Ctrl+Shift+D | duplicate line |
+| Ctrl+Shift+L | split selection into lines |
+| Ctrl+Alt+Up/Down | add cursor above/below |
+| Ctrl+click | add cursor at click |
+| Ctrl+/ | toggle comment |
 | Ctrl+F / Ctrl+H | find / replace |
 | Ctrl+G | go to line |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |

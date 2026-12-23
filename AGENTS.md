@@ -89,6 +89,12 @@ Model:
   Consecutive typing / backspaces merge into one step until the
   caret moves or a different action breaks the group. Redo cleared
   on new edit.
+- Multi-cursor: the primary cursor is `caret`/`anchor`, secondaries
+  live in `extra_cursors` (core `multicursor.rs`). Edits are applied
+  at every cursor from the end of the buffer backwards and recorded
+  as ONE undo step. Frontend: Ctrl+D next occurrence (pattern kept in
+  `multi_pattern`), Ctrl+click, Ctrl+Alt+Up/Down, Ctrl+Shift+L
+  split-into-lines, Esc collapses. Undo/redo collapses to one cursor.
 - Line endings: detected on load (LF/CRLF/CR), normalized internally
   to LF, restored on save. UTF-8 only for v1 (invalid bytes are
   loaded lossily; save writes valid UTF-8).

@@ -5,14 +5,17 @@
 //! - [`session`]: serializable state of the whole editor session
 //! - [`persist`]: session and buffer-backup storage on disk
 //! - [`search`]: document-wide (multi-line) find and match collection
+//! - [`multicursor`]: Sublime-style multiple carets and selections
 
 pub mod buffer;
 pub mod document;
+pub mod multicursor;
 pub mod persist;
 pub mod search;
 pub mod session;
 
 pub use buffer::{Pos, TextBuffer};
 pub use document::{CaseMode, Document, Encoding, LineEnding, Movement};
+pub use multicursor::Cursor;
 pub use persist::{Paths, Store};
 pub use session::{EditorSettings, LayoutNode, PaneSession, Session, SplitDir, TabSession};

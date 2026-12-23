@@ -689,8 +689,8 @@ pub fn draw(
     };
     let scroll = scroll.clamp(0.0, (content_h - rect.h).max(0.0));
     let scroll_x = if style.word_wrap { 0.0 } else { scroll_x };
-    let sel = doc.selection_range();
-    let caret_line = doc.caret.line;
+    let all_sel = doc.all_selections();
+    let caret_lines: Vec<usize> = doc.all_carets().iter().map(|p| p.line).collect();
     let dark = pal.field_bg.0 + pal.field_bg.1 + pal.field_bg.2 < 1.5;
     let brackets = if active {
         bracket_pair(doc, doc.caret)
@@ -746,7 +746,7 @@ pub fn draw(
         let expanded = expand_tabs(line, m.tab_width);
         let x_at =
             |ui: &Ui, dc: usize| m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
-        if active && line_i == caret_line {
+        if active && caret_lines.contains(&line_i) {
             ui.fill_rgba(
                 Rect::new(m.text_x, y, m.text_w, m.line_h),
                 rgba(pal.accent, 0.06),
@@ -786,7 +786,8 @@ pub fn draw(
             };
             wash(ui, ms, me, (0.95, 0.7, 0.1, 0.28));
         }
-        if let Some((lo, hi)) = sel {
+        for (lo, hi) in &all_sel {
+            let (lo, hi) = (*lo, *hi);
             if line_i >= lo.line && line_i <= hi.line {
                 let ss = if line_i == lo.line {
                     display_col(line, lo.col, m.tab_width)
@@ -856,7 +857,7 @@ pub fn draw(
                 &num,
                 FontKind::Sans,
                 12.0,
-                if active && line_i == caret_line {
+                if active && caret_lines.contains(&line_i) {
                     pal.text
                 } else {
                     pal.text_dim
@@ -864,19 +865,22 @@ pub fn draw(
             );
         }
     }
-    // Caret.
+    // Carets (primary first, then the multi-cursor ones).
     if active && blink {
-        let line = doc.buffer.line(doc.caret.line);
-        let expanded = expand_tabs(line, m.tab_width);
-        let dc = display_col(line, doc.caret.col, m.tab_width);
-        let row = if style.word_wrap {
-            wrap.row_of_pos(doc, doc.caret, m.tab_width).0
-        } else {
-            doc.caret.line
-        };
-        let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
-        let y = rect.y + row as f64 * m.line_h - scroll;
-        ui.fill(Rect::new(x, y + 1.0, 2.0, m.line_h - 2.0), pal.text);
+        for (i, cp) in doc.all_carets().iter().enumerate() {
+            let line = doc.buffer.line(cp.line);
+            let expanded = expand_tabs(line, m.tab_width);
+            let dc = display_col(line, cp.col, m.tab_width);
+            let row = if style.word_wrap {
+                wrap.row_of_pos(doc, *cp, m.tab_width).0
+            } else {
+                cp.line
+            };
+            let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size);
+            let y = rect.y + row as f64 * m.line_h - scroll;
+            let wide = if i == 0 { 2.0 } else { 1.5 };
+            ui.fill(Rect::new(x, y + 1.0, wide, m.line_h - 2.0), pal.text);
+        }
     }
     let _ = ui.ctx.restore();
     // Overlay scrollbar (drawn above the text clip).
@@ -962,7 +966,11 @@ pub fn handle_key(
                 EditEffect::Handled
             }
             s if s == KEY_d => {
-                doc.duplicate_line();
+                if shift {
+                    doc.duplicate_line();
+                } else {
+                    doc.add_next_occurrence();
+                }
                 EditEffect::Handled
             }
             s if s == KEY_l => {
@@ -1106,6 +1114,7 @@ pub fn handle_key(
             }
             s if s == KEY_Escape => {
                 doc.clear_selection();
+                doc.collapse_cursors();
                 EditEffect::Handled
             }
             _ => {

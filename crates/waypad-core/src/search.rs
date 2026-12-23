@@ -52,7 +52,8 @@ pub fn find(
     }
     let from_off = doc.buffer.offset(from).min(n);
     let last_start = n - qlen;
-    let hit = |i: usize| matches_at(&chars, &q, i, match_case) && word_ok(&chars, i, qlen, whole_word);
+    let hit =
+        |i: usize| matches_at(&chars, &q, i, match_case) && word_ok(&chars, i, qlen, whole_word);
     let mut found = None;
     if backwards {
         // Only matches ending at or before `from`: Find Previous from
@@ -150,31 +151,58 @@ mod tests {
     #[test]
     fn forward_backward_wrap() {
         let d = doc("one two one two");
-        assert_eq!(find(&d, "one", true, false, p(0, 0), false), Some((p(0, 0), p(0, 3))));
-        assert_eq!(find(&d, "one", true, false, p(0, 1), false), Some((p(0, 8), p(0, 11))));
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 0), false),
+            Some((p(0, 0), p(0, 3)))
+        );
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 1), false),
+            Some((p(0, 8), p(0, 11)))
+        );
         // Wrap to the first match.
-        assert_eq!(find(&d, "one", true, false, p(0, 12), false), Some((p(0, 0), p(0, 3))));
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 12), false),
+            Some((p(0, 0), p(0, 3)))
+        );
         // Backwards wraps to the last match.
         // Inside a match: previous wraps to the last one.
-        assert_eq!(find(&d, "one", true, false, p(0, 1), true), Some((p(0, 8), p(0, 11))));
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 1), true),
+            Some((p(0, 8), p(0, 11)))
+        );
         // Inside the second match: previous is the first.
-        assert_eq!(find(&d, "one", true, false, p(0, 10), true), Some((p(0, 0), p(0, 3))));
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 10), true),
+            Some((p(0, 0), p(0, 3)))
+        );
         // After the second match: previous is the second.
-        assert_eq!(find(&d, "one", true, false, p(0, 12), true), Some((p(0, 8), p(0, 11))));
+        assert_eq!(
+            find(&d, "one", true, false, p(0, 12), true),
+            Some((p(0, 8), p(0, 11)))
+        );
     }
 
     #[test]
     fn case_insensitive() {
         let d = doc("Hello WORLD");
-        assert_eq!(find(&d, "world", false, false, p(0, 0), false), Some((p(0, 6), p(0, 11))));
+        assert_eq!(
+            find(&d, "world", false, false, p(0, 0), false),
+            Some((p(0, 6), p(0, 11)))
+        );
         assert_eq!(find(&d, "world", true, false, p(0, 0), false), None);
     }
 
     #[test]
     fn whole_word() {
         let d = doc("cat catalog cat");
-        assert_eq!(find(&d, "cat", true, true, p(0, 1), false), Some((p(0, 12), p(0, 15))));
-        assert_eq!(find(&d, "cat", true, false, p(0, 1), false), Some((p(0, 4), p(0, 7))));
+        assert_eq!(
+            find(&d, "cat", true, true, p(0, 1), false),
+            Some((p(0, 12), p(0, 15)))
+        );
+        assert_eq!(
+            find(&d, "cat", true, false, p(0, 1), false),
+            Some((p(0, 4), p(0, 7)))
+        );
     }
 
     #[test]
@@ -208,11 +236,17 @@ mod tests {
     #[test]
     fn unicode_and_edges() {
         let d = doc("héllo wörld");
-        assert_eq!(find(&d, "wörld", true, false, p(0, 0), false), Some((p(0, 6), p(0, 11))));
+        assert_eq!(
+            find(&d, "wörld", true, false, p(0, 0), false),
+            Some((p(0, 6), p(0, 11)))
+        );
         assert_eq!(find(&d, "", true, false, p(0, 0), false), None);
         assert_eq!(find(&d, "zzz", true, false, p(0, 0), false), None);
         let d = doc("ab");
-        assert_eq!(find(&d, "ab", true, false, p(0, 0), false), Some((p(0, 0), p(0, 2))));
+        assert_eq!(
+            find(&d, "ab", true, false, p(0, 0), false),
+            Some((p(0, 0), p(0, 2)))
+        );
     }
 
     #[test]

@@ -236,6 +236,7 @@ pub enum Action {
     SortDesc,
     TrimWhitespace,
     InsertDateTime,
+    NextOccurrence,
     DuplicateLine,
     DeleteLine,
     MoveLineUp,
@@ -253,6 +254,7 @@ struct FrameCtx<'a> {
     ctx_menu: &'a mut Option<CtxMenu>,
     press_double: bool,
     shift: bool,
+    ctrl: bool,
     left_down: bool,
     blink: bool,
     active_pane: usize,
@@ -1069,6 +1071,21 @@ impl App {
                 _ => {}
             }
         }
+        if ctrl && alt && (sym == KEY_Up || sym == KEY_Down) {
+            let line = self.active_doc().map(|d| d.caret.line).unwrap_or(0);
+            let col = self.active_doc().map(|d| d.caret.col).unwrap_or(0);
+            if let Some(doc) = self.active_doc_mut() {
+                let target = if sym == KEY_Up {
+                    line.saturating_sub(1)
+                } else {
+                    (line + 1).min(doc.len_lines() - 1)
+                };
+                let col = col.min(doc.buffer.line_len(target));
+                doc.add_cursor(Pos::new(target, col), None);
+            }
+            self.pending_ensure = true;
+            return;
+        }
         if !ctrl && sym == KEY_F5 {
             self.exec_action(Action::InsertDateTime);
             return;
@@ -1238,14 +1255,14 @@ impl App {
                 self.pending_ensure = true;
             }
             Action::Copy => {
-                if let Some(text) = self.active_doc().and_then(|d| d.selected_text()) {
+                if let Some(text) = self.active_doc().and_then(|d| d.all_selected_text()) {
                     if let Some(qh) = self.qh_stored.clone() {
                         self.set_clipboard(&qh, text);
                     }
                 }
             }
             Action::Cut => {
-                if let Some(text) = self.active_doc().and_then(|d| d.selected_text()) {
+                if let Some(text) = self.active_doc().and_then(|d| d.all_selected_text()) {
                     if let Some(qh) = self.qh_stored.clone() {
                         self.set_clipboard(&qh, text);
                     }
@@ -1423,6 +1440,12 @@ impl App {
                 }
                 self.backup_due = true;
             }
+            Action::NextOccurrence => {
+                if let Some(d) = self.active_doc_mut() {
+                    d.add_next_occurrence();
+                }
+                self.pending_ensure = true;
+            }
             Action::DuplicateLine => {
                 if let Some(d) = self.active_doc_mut() {
                     d.duplicate_line();
@@ -1501,7 +1524,9 @@ impl App {
                 None => tab.doc.caret,
             }
         };
-        if let Some((lo, hi)) = waypad_core::search::find(&tab.doc, &query, case, whole, from, backwards) {
+        if let Some((lo, hi)) =
+            waypad_core::search::find(&tab.doc, &query, case, whole, from, backwards)
+        {
             tab.doc.anchor = Some(lo);
             tab.doc.caret = hi;
         }
@@ -1549,7 +1574,9 @@ impl App {
         };
         let mut count = 0usize;
         let mut from = Pos::new(0, 0);
-        while let Some((lo, hi)) = waypad_core::search::find(&tab.doc, &query, case, whole, from, false) {
+        while let Some((lo, hi)) =
+            waypad_core::search::find(&tab.doc, &query, case, whole, from, false)
+        {
             if lo < from {
                 break;
             }
@@ -1761,6 +1788,7 @@ impl App {
                     ctx_menu: &mut self.ctx_menu,
                     press_double,
                     shift,
+                    ctrl: self.ctrl_down,
                     left_down,
                     blink,
                     active_pane,
@@ -2007,7 +2035,8 @@ impl App {
                     MenuItem::action("Paste", "Ctrl+V"),
                     MenuItem::action("Select All", "Ctrl+A"),
                     MenuItem::sep(),
-                    MenuItem::action("Duplicate Line", "Ctrl+D"),
+                    MenuItem::action("Select Next Occurrence", "Ctrl+D"),
+                    MenuItem::action("Duplicate Line", "Ctrl+Shift+D"),
                     MenuItem::action("Delete Line", "Ctrl+L"),
                     MenuItem::action("Move Line Up", "Ctrl+Shift+Up"),
                     MenuItem::action("Move Line Down", "Ctrl+Shift+Down"),
@@ -2180,7 +2209,6 @@ impl App {
         }
     }
 }
-
 
 /// Does `text` equal `query` (under the case option)?
 fn text_matches(text: &str, query: &str, match_case: bool) -> bool {
@@ -2572,7 +2600,9 @@ fn draw_pane(
                     px,
                     py,
                 );
-                if fcx.press_double {
+                if fcx.ctrl {
+                    tab.doc.add_cursor(pos, None);
+                } else if fcx.press_double {
                     tab.doc.select_word_at(pos);
                 } else {
                     tab.doc.click_caret(pos, fcx.shift);
@@ -3132,6 +3162,9 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     if lang != crate::syntax::Lang::Plain {
         parts.push(lang.name().to_string());
     }
+    if doc.cursor_count() > 1 {
+        parts.push(format!("{} cursors", doc.cursor_count()));
+    }
     if doc.dirty {
         parts.push("Modified".to_string());
     }
@@ -3174,6 +3207,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Copy") => Action::Copy,
         ("Edit", "Paste") => Action::Paste,
         ("Edit", "Select All") => Action::SelectAll,
+        ("Edit", "Select Next Occurrence") => Action::NextOccurrence,
         ("Edit", "Duplicate Line") => Action::DuplicateLine,
         ("Edit", "Delete Line") => Action::DeleteLine,
         ("Edit", "Move Line Up") => Action::MoveLineUp,
@@ -3619,6 +3653,31 @@ mod tests {
         surf.write_to_png(&mut f).unwrap();
         // The find highlights must be in the cache after the draw.
         assert!(!app.find_matches.is_empty(), "expected find highlights");
+    }
+
+    #[test]
+    fn screenshot_multicursor() {
+        let store = temp_store("mcshot");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet delta = 4;\n");
+            doc.set_caret(Pos::new(0, 5), false);
+            doc.anchor = Some(Pos::new(0, 4));
+            for line in 1..3 {
+                doc.add_cursor(Pos::new(line, 5), Some(Pos::new(line, 4)));
+            }
+            doc.path = Some(std::path::PathBuf::from("/tmp/multi.rs"));
+        }
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 360).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 360.0);
+        }
+        let path = std::env::temp_dir().join("waypad-multicursor.png");
+        let mut f = std::fs::File::create(&path).unwrap();
+        surf.write_to_png(&mut f).unwrap();
+        assert_eq!(app.active_doc().unwrap().cursor_count(), 3);
     }
 
     #[test]

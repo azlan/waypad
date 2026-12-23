@@ -215,10 +215,10 @@ pub fn advance(start: Pos, text: &str) -> Pos {
 }
 
 #[derive(Clone, Debug)]
-struct Edit {
-    start: Pos,
-    removed: String,
-    inserted: String,
+pub(crate) struct Edit {
+    pub(crate) start: Pos,
+    pub(crate) removed: String,
+    pub(crate) inserted: String,
 }
 
 #[derive(Clone, Debug)]
@@ -266,7 +266,12 @@ pub struct Document {
     undo: Vec<UndoStep>,
     redo: Vec<UndoStep>,
     /// The last step can absorb the next contiguous typing/deleting.
-    mergeable: bool,
+    pub(crate) mergeable: bool,
+    /// Secondary cursors (multi-cursor editing); the primary is
+    /// `caret`/`anchor`.
+    pub(crate) extra_cursors: Vec<crate::multicursor::Cursor>,
+    /// Text searched for by repeated "add next occurrence".
+    pub(crate) multi_pattern: Option<String>,
 }
 
 impl Document {
@@ -287,6 +292,8 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             mergeable: false,
+            extra_cursors: Vec::new(),
+            multi_pattern: None,
         }
     }
 
@@ -538,99 +545,21 @@ impl Document {
     // ---- editing ----
 
     pub fn insert(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            self.edit_all(crate::multicursor::EditKind::Insert(text));
         }
-        let caret_before = self.caret;
-        let anchor_before = self.anchor;
-        let mut edits = Vec::new();
-        if let Some((lo, hi)) = self.selection_range() {
-            let removed = self.buffer.delete(lo, hi);
-            edits.push(Edit {
-                start: lo,
-                removed,
-                inserted: String::new(),
-            });
-            self.caret = lo;
-            self.anchor = None;
-        }
-        let start = self.caret;
-        self.caret = self.buffer.insert(start, text);
-        edits.push(Edit {
-            start,
-            removed: String::new(),
-            inserted: text.to_string(),
-        });
-        self.finish_edit(caret_before, anchor_before, edits);
     }
 
     pub fn delete_selection(&mut self) -> bool {
-        let Some((lo, hi)) = self.selection_range() else {
-            return false;
-        };
-        let caret_before = self.caret;
-        let anchor_before = self.anchor;
-        let removed = self.buffer.delete(lo, hi);
-        self.caret = lo;
-        self.anchor = None;
-        self.finish_edit(
-            caret_before,
-            anchor_before,
-            vec![Edit {
-                start: lo,
-                removed,
-                inserted: String::new(),
-            }],
-        );
-        true
+        self.edit_all(crate::multicursor::EditKind::DeleteSelection)
     }
 
     pub fn backspace(&mut self) -> bool {
-        if self.delete_selection() {
-            self.mergeable = false;
-            return true;
-        }
-        if self.caret == Pos::new(0, 0) {
-            return false;
-        }
-        let caret_before = self.caret;
-        let hi = self.caret;
-        let lo = self.buffer.prev_pos(hi);
-        let removed = self.buffer.delete(lo, hi);
-        self.caret = lo;
-        self.finish_edit(
-            caret_before,
-            None,
-            vec![Edit {
-                start: lo,
-                removed,
-                inserted: String::new(),
-            }],
-        );
-        true
+        self.edit_all(crate::multicursor::EditKind::Backspace)
     }
 
     pub fn delete_forward(&mut self) -> bool {
-        if self.delete_selection() {
-            self.mergeable = false;
-            return true;
-        }
-        let lo = self.caret;
-        if lo == self.buffer.doc_end() {
-            return false;
-        }
-        let hi = self.buffer.next_pos(lo);
-        let removed = self.buffer.delete(lo, hi);
-        self.finish_edit(
-            lo,
-            None,
-            vec![Edit {
-                start: lo,
-                removed,
-                inserted: String::new(),
-            }],
-        );
-        true
+        self.edit_all(crate::multicursor::EditKind::DeleteForward)
     }
 
     /// Insert a newline keeping the current line's indentation.
@@ -654,7 +583,12 @@ impl Document {
         self.mergeable = false;
     }
 
-    fn finish_edit(&mut self, caret_before: Pos, anchor_before: Option<Pos>, edits: Vec<Edit>) {
+    pub(crate) fn finish_edit(
+        &mut self,
+        caret_before: Pos,
+        anchor_before: Option<Pos>,
+        edits: Vec<Edit>,
+    ) {
         self.dirty = true;
         self.revision += 1;
         self.goal_col = None;
@@ -714,6 +648,7 @@ impl Document {
         }
         self.caret = step.caret_before;
         self.anchor = step.anchor_before;
+        self.extra_cursors.clear();
         self.goal_col = None;
         self.mergeable = false;
         self.dirty = true;
@@ -733,6 +668,7 @@ impl Document {
         }
         self.caret = step.caret_after;
         self.anchor = None;
+        self.extra_cursors.clear();
         self.goal_col = None;
         self.mergeable = false;
         self.dirty = true;
