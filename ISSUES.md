@@ -1,0 +1,143 @@
+# Issue list (code review)
+
+Consolidated from a full-tree review (core crate read line by line,
+frontend files reviewed with the highest findings spot-checked).
+`file:line` from the tree at the time of the review. Checked items
+are fixed; each fix keeps the suite green.
+
+## High
+
+- [x] **H1. Save-As panics on multibyte names** - `app.rs:1182,1191`
+  passes `name.chars().count()` to `UiState::focus_field`, whose
+  contract (`ui.rs:241`) is a *byte* offset; `ui.rs:1247` then slices
+  `&value[..cursor]`. Any name whose char count lands inside a
+  multibyte char (`"aé"`, `"abé.txt"`, an untitled buffer) panics.
+  Fix: pass `name.len()`; also clamp cursor/anchor to char
+  boundaries in `text_field_impl` (row clicks rewrite the value).
+- [x] **H2. Lost keyboard focus leaves keys repeating forever** -
+  no `wl_keyboard::Event::Leave` handler (`main.rs:1547`
+  falls through): the key release goes to the newly focused window,
+  so `tick` keeps synthesizing the held key every 33 ms, and
+  `ctrl/shift/alt_down` stay stuck. Repeat is also cancelled by
+  *keysym* (`main.rs:1538-1545`), so pressing a modifier between press
+  and release defeats the cancel.
+  Fix: handle `Leave` (clear repeat, reset modifiers and xkb key
+  state); store the keycode in `KeyRepeat` and compare that.
+- [x] **H3. A failed save destroys the original file** -
+  `document.rs:650-704` (`save_to`): non-mapped saves truncate the
+  target (`File::create`) and then stream. ENOSPC, I/O error or a
+  crash mid-write loses the old content; a clean buffer has no backup.
+  Temp+rename is only used for mapped files.
+  Fix: always write a sibling temp file and rename (keep the
+  original file's permissions), except for special files/symlinks.
+
+## Medium
+
+- [x] **M1. Revert on a mapped huge file** - `app.rs:1491` ->
+  `document.rs:758`: `reload` reads the whole multi-GB file into RAM
+  and never clears `mapped`, leaving an in-memory buffer flagged as a
+  mapping (later `rebase_mapped`/journal logic trusts it).
+  Fix: mapped reload reopens through `open_mapped`.
+- [x] **M2. Restore ignores `TabSession::dirty`** - `app.rs`
+  `restore_tab`: a dirty tab whose backup is missing or stale
+  silently restores as clean from disk. Fix: when the session says
+  dirty but the backup could not be used, keep the tab dirty (and
+  report it) instead of pretending it is clean.
+- [ ] **M3. Journal backup cap is a silent hole** -
+  `app.rs:4355-4376`: a mapped document with >256 MiB of edits and
+  >512 MiB total gets no backup at all, while AGENTS.md/README
+  promise journal backups unconditionally. Fix: document the cap and
+  surface it (status), or keep journaling past the cap.
+- [ ] **M4. Crashed second instance loses state** - `persist.rs:182-213`
+  (`recover_dead_instances`): its `session.json` is never read,
+  journal backups are skipped, and the namespace is deleted even
+  when reads failed. Fix: restore the instance session over its
+  backups before removing the namespace.
+- [x] **M5. Closing a tab switches the active tab** -
+  `app.rs:1414-1417` (also `1543-1546`, `1586-1589`): only the upper
+  bound of `pane.active` is clamped; removing a tab left of it should
+  decrement. `open_path_as:1058-1066` does it right.
+- [x] **M6. Dead menu entries** - Edit > EOL Conversion and
+  View > Tab Width items are drawn (`app.rs:3926-3965`) but
+  `Action::SetLineEnding`/`Action::SetTabWidth` are never constructed;
+  clicking does nothing.
+- [x] **M7. Wheel handled twice** - `main.rs:1635-1670`: both
+  `AxisDiscrete` and `Axis` act on vertical scroll (and Ctrl+zoom), so
+  a mouse wheel notch scrolls/zooms twice.
+- [x] **M8. Escape can't close the file picker** - the focused field
+  swallows Escape (`ui.rs:1139`) and `draw_file_picker` returns before
+  the dialog drain (`app.rs:6201-6203`); in OpenFolder mode nothing is
+  focused, so Escape and Enter are inert.
+- [x] **M9. Session sanitize is one-directional** - `session.rs:67-90`
+  repairs layout->panes but not panes->layout: a pane missing from the
+  layout stays invisible yet persists forever; duplicate leaves are
+  not repaired either.
+- [x] **M10. Huge-file restore can fall back to a full read** -
+  `app.rs:4082-4097`: if `open_mapped` fails it falls back to
+  `Document::open` (whole file in RAM), unlike `open_path_as`'s
+  bounded preview; a `readonly` preview tab is likewise restored via a
+  full open.
+- [x] **M11. Replace All double-processes mirrored tabs** -
+  `app.rs:3041-3066` iterates tabs instead of documents; a mirrored
+  document is replaced twice (`foo`->`foobar` yields `foobarbar`) and
+  the count doubles.
+- [x] **M12. Save a Copy ignores read-only** - `app.rs:1328-1340`: on
+  a large-file preview it writes the truncated preview buffer to the
+  chosen path (`save_to` has no readonly check, unlike `save`).
+- [x] **M13. Stale `UiState.active` fires a widget without a press** -
+  `ui.rs:711-726`: press Save, release elsewhere, click the editor,
+  release over Save -> Save fires (same for tab x and dialog buttons).
+- [x] **M14. Touchpad scrolling does nothing vertically** -
+  `main.rs:1652-1661` drops smooth vertical deltas below 10 with no
+  accumulator, while the horizontal path accumulates.
+- [x] **M15. Tab / multi-cursor editing bugs** - `editor.rs:1499`:
+  tab padding from char columns, not display columns;
+  `editor.rs:1500`: Tab with a selection replaces it;
+  `editor.rs:1416,1427,1496`: Ctrl+Backspace/Delete and Shift+Tab use
+  `replace_range`, which edits only the primary range and leaves
+  `extra_cursors` stale.
+- [x] **M16. Gutter is overpainted when horizontally scrolled** -
+  `editor.rs:893`: the text clip starts at `rect.x`, so with
+  `scroll_x > 0` text and caret paint over the line numbers.
+- [ ] **M17. Blocking clipboard read in the event loop** -
+  `main.rs:861-912`: up to ~4 s of poll loops while a slow clipboard
+  owner writes; only one `conn.flush()` before polling.
+- [ ] **M18. Predictable temp image path** - `main.rs:759-769`:
+  `$TMPDIR/waypad-<pid>.img` opened with truncate; a pre-created
+  symlink makes the editor truncate an arbitrary user-writable file.
+- [x] **M19. Restored tab whose file no longer opens** becomes an
+  empty, clean buffer that keeps the path (`app.rs:4098-4102`) -
+  Ctrl+S then recreates the file empty, with no error shown.
+- [x] **M20. Modal dialogs don't block field keys / middle click** -
+  a focused field consumes keys while a modal is open
+  (`app.rs:3644-3650` + `ui.rs:1069-1105`), and middle-click closes
+  tabs through dialogs (`app.rs:4578-4582`).
+
+## Low
+
+- [ ] Editor/lexer: quote auto-pairing after word chars (`don't` ->
+  `don''`); Shift+Tab jumps the caret to column 0; wrapped view draws
+  an inert horizontal scrollbar and does not clamp `scroll_x`;
+  `visual_move` loses the goal column across short wrapped rows; char
+  literals are not lexed in Rust/C/C++/Java (`syntax.rs:614-616`), so
+  `'"'` swallows the rest of the file; unterminated quotes carry across
+  lines forever (YAML `don't`, Python `'`); HTML sets `st.string` but
+  never consumes it; overlapping token spans in `lex_html`; per-char
+  heap allocation in `starts_with`/`find_seq`; undo wipes all lexer
+  checkpoints and re-lexes from line 0 (`syntax.rs:227`);
+  `last_edit` only tracks the latest step so an earlier lower-line
+  edit can leave stale checkpoints; undo re-wraps the whole file.
+- [ ] Model/persistence: undo/redo always set `dirty`, even back at
+  the saved state; `process_alive` can be fooled by PID reuse;
+  `atomic_write_with` temp names collide for the same path from one
+  process.
+- [ ] Dead code / doc drift: `display_width`, `ViewSource`,
+  `file_counter` (incremented, never read), `untitled_counter` no
+  longer used for titles despite its doc, unused `ui.rs` widgets
+  (`combo_overlay` is never called, so combo dropdowns cannot draw);
+  "order-statistic treap" comments in `buffer.rs` describe the old
+  structure; `docstore.rs`/`piece_table.rs` module docs are still
+  future tense; `app.rs`'s "each tab owns a Document" and
+  `new_for_window`'s "never takes the compositor session id"
+  contradict the current design; AGENTS.md still says tabs expand to
+  a 4-col stop while `tab_width` is configurable.
