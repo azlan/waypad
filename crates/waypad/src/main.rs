@@ -270,6 +270,11 @@ pub struct App {
     /// True once Exit (Ctrl+Q / menu / SIGTERM from a sibling) asked
     /// every window to save and close.
     pub quit_all: bool,
+    /// True when this window was closed individually (Close Window,
+    /// titlebar ×, compositor close) rather than via Exit-all: its
+    /// saved state (session/slot + its backups) is discarded on
+    /// shutdown so the next launch does not restore it.
+    pub close_discards_state: bool,
     /// Extra-window slot ids a launching primary must spawn as
     /// `--window <id>` child processes (drained by `main`).
     pub pending_window_spawns: Vec<String>,
@@ -1266,8 +1271,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     ) {
         match event {
             xdg_toplevel::Event::Close => {
-                // Compositor close button: this window only (its
-                // state is still saved by `shutdown`).
+                // Compositor close button: this window only, and
+                // not restored next launch (see `shutdown`).
                 if state.dialog.is_none() {
                     state.request_close_window();
                 }

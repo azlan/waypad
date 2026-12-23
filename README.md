@@ -14,7 +14,9 @@ open buffer - including unsaved changes - survives a restart.
   the next launch. Edits are continuously backed up, so even a crash or
   a forced kill keeps your text. Extra windows (File > New Window)
   restore too: Exit (Ctrl+Q) saves and closes every window, and the
-  next launch brings them all back.
+  next launch brings them all back. Closing a single window (its ×
+  or File > Close Window) closes just that one and drops it from
+  the restored set.
 - **Tabs and multiple panes**: split right/down, drag the splitter,
   drag tabs to reorder, move or mirror a tab into the other view,
   reopen closed tabs (Ctrl+Shift+T), close others/all from the tab

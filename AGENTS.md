@@ -77,8 +77,13 @@ Model:
   disk, falling back to the file path. Orphan backup files newer
   than `session.json` (crash between writes) are recovered as extra
   unsaved tabs. Backups referenced by nothing and older are removed.
-- Closing the window never loses data: exit persists everything.
-  A clean tab has no backup and is simply re-opened from disk.
+- Exit (Ctrl+Q) persists everything in every window. Closing a
+  window individually (Close Window, titlebar ×, compositor close)
+  instead discards that window's saved state - session/slot file
+  and its backups - so it is not restored next launch; other
+  windows are unaffected. A crash/kill runs no shutdown, so its
+  backups still recover. A clean tab has no backup and is simply
+  re-opened from disk.
 - Multiple windows: one process per window. The primary window
   persists to `session.json` as above; each extra window (File >
   New Window, or a restored slot) persists a `WindowState` to
@@ -87,8 +92,10 @@ Model:
   spawns `--window <id>` children for slots without a live pid
   (adopting the first dead slot if `session.json` is missing).
   Exit (Ctrl+Q) SIGTERMs every sibling pid (handled as a graceful
-  save-and-exit in `main`); Close Window only closes its own
-  window. Slot windows never take the session flock, orphan
+  save-and-exit in `main`); Close Window closes only its own
+  window and discards its slot (or `session.json` for the primary,
+  including an adopted slot - see `discard_window_state`). Slot
+  windows never take the session flock, orphan
   recovery, or shared-backup cleanup (the primary's cleanup keeps
   slot-referenced backups and is skipped while any slot process is
   alive), but each adopts its own compositor session id for

@@ -752,6 +752,7 @@ impl App {
             window_id,
             adopted_slot,
             quit_all: false,
+            close_discards_state: false,
             pending_window_spawns,
             sb_drag: None,
             ctx_menu: None,
@@ -1527,9 +1528,11 @@ impl App {
     }
 
     /// Close Window (Ctrl+Shift+W, titlebar ×, compositor close):
-    /// close only this window. Its state is still saved by
-    /// `shutdown`, like every other exit path.
+    /// close only this window and discard its saved state, so the
+    /// next launch does not restore it (unlike Exit, which preserves
+    /// every window). Other windows are unaffected.
     pub fn request_close_window(&mut self) {
+        self.close_discards_state = true;
         self.quitting = true;
         self.running = false;
     }
@@ -2218,7 +2221,7 @@ impl App {
             // Each window is its own process (one toplevel per
             // process); "New Window" registers a fresh empty slot
             // and spawns a process to show it. "Close Window"
-            // closes only this window (state saved on exit).
+            // closes only this window and discards its saved state.
             Action::NewWindow => {
                 // Tests that navigate menus must not spawn real
                 // instances (they would restore sessions and open
@@ -2946,9 +2949,63 @@ impl App {
     /// Final persistence on exit: every dirty buffer is backed up,
     /// the session/slot is written, then unreferenced backups are
     /// removed (primary window only: slot windows share the backup
-    /// dir, so their files are never cleaned by a sibling).
+    /// dir, so their files are never cleaned by a sibling). When
+    /// the window was closed individually (`close_discards_state`),
+    /// its saved state is deleted instead (see
+    /// `discard_window_state`).
+    /// Backup files belonging to this window's dirty buffers (by
+    /// recorded name and by deterministic id-derived name).
+    fn own_backup_names(&self) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for pane in &self.panes {
+            for tab in &pane.tabs {
+                let doc = tab.doc(&self.docs);
+                if doc.dirty {
+                    names.insert(Store::backup_name(&doc.id));
+                }
+                if let Some(b) = &tab.backup {
+                    names.insert(b.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// Close-without-restore: delete this window's persisted state
+    /// (slot file or `session.json`, plus its backups) so the next
+    /// launch does not bring it back. Sibling windows and their
+    /// backups/slots are untouched. A crash (no shutdown) keeps the
+    /// state, as before.
+    fn discard_window_state(&mut self) {
+        let backups = self.own_backup_names();
+        if self.window_id.is_some() {
+            self.store.remove_window_state(self.effective_window_id());
+        } else if self.session_lock.is_some() {
+            let _ = std::fs::remove_file(self.store.paths().session_file());
+            if let Some(id) = self.adopted_slot.clone() {
+                // The adopted slot would otherwise be re-adopted (and
+                // thus resurrected) by the next launch.
+                self.store.remove_window_state(&id);
+            }
+            self.store.clear_window_pid("main");
+        } else {
+            // Ephemeral per-instance window: its whole namespace is
+            // scratch state; deleting it discards dirty buffers too
+            // (a crash leaves it in place for owner recovery).
+            let _ = self.store.cleanup_instance();
+            return;
+        }
+        for name in &backups {
+            let _ = self.store.remove_backup(name);
+        }
+    }
+
     pub fn shutdown(&mut self) {
         if !self.persist_enabled {
+            return;
+        }
+        if self.close_discards_state {
+            self.discard_window_state();
             return;
         }
         if self.window_id.is_some() {
@@ -8735,6 +8792,92 @@ mod tests {
         let ephemeral = App::new(store, true, true, &[]);
         assert!(ephemeral.window_id.is_none());
         assert!(!ephemeral.may_adopt_session());
+    }
+
+    #[test]
+    fn closing_a_slot_window_discards_its_state() {
+        let store = temp_store("closeslot");
+        {
+            let mut primary = App::new(store.clone(), true, true, &[]);
+            primary.shutdown();
+        }
+        let mut state = WindowState::new("win-test1");
+        state.panes[0].tabs.push(TabSession {
+            id: "buf-slot1".into(),
+            title: "slot".into(),
+            ..TabSession::default()
+        });
+        store.save_window_state(&state).unwrap();
+        // Edited and exited normally: slot + backup exist.
+        {
+            let mut app = App::new_for_window(store.clone(), "win-test1", true, &[]);
+            app.active_doc_mut().unwrap().insert("hello slot");
+            app.shutdown();
+        }
+        assert!(store.load_window_state("win-test1").is_some());
+        assert!(store.read_backup(&Store::backup_name("buf-slot1")).is_ok());
+        // Closed individually: slot and backup are discarded.
+        {
+            let mut app = App::new_for_window(store.clone(), "win-test1", true, &[]);
+            app.request_close_window();
+            app.shutdown();
+        }
+        assert!(
+            store.load_window_state("win-test1").is_none(),
+            "closed slot must not be restored"
+        );
+        assert!(
+            store.read_backup(&Store::backup_name("buf-slot1")).is_err(),
+            "closed window's backup must not resurface as an orphan tab"
+        );
+        // The primary (still Exit-preserved) does not queue it.
+        let primary = App::new(store, true, true, &[]);
+        assert!(primary.pending_window_spawns.is_empty());
+    }
+
+    #[test]
+    fn closing_primary_discards_session_and_adopted_slot() {
+        // Plain primary: close discards session.json and backups.
+        let store = temp_store("closeprimary");
+        {
+            let mut app = App::new(store.clone(), true, true, &[]);
+            app.active_doc_mut().unwrap().insert("unsaved primary");
+            app.shutdown();
+        }
+        assert!(store.load_session().is_some());
+        assert_eq!(store.list_backups().unwrap().len(), 1);
+        {
+            let mut app = App::new(store.clone(), true, true, &[]);
+            app.request_close_window();
+            app.shutdown();
+        }
+        assert!(store.load_session().is_none(), "session discarded");
+        assert!(store.list_backups().unwrap().is_empty());
+        let app = App::new(store, true, true, &[]);
+        assert_eq!(app.active_doc().unwrap().text(), "", "fresh window");
+        drop(app);
+
+        // Adopted slot (no session.json): closing the adopting
+        // primary must not leave the slot behind to be re-adopted.
+        let store = temp_store("closeadopt");
+        let mut state = WindowState::new("win-adopt");
+        state.panes[0].tabs.push(TabSession {
+            id: "buf-adopt".into(),
+            title: "adopted".into(),
+            ..TabSession::default()
+        });
+        store.save_window_state(&state).unwrap();
+        {
+            let mut app = App::new(store.clone(), true, true, &[]);
+            assert_eq!(app.adopted_slot.as_deref(), Some("win-adopt"));
+            app.request_close_window();
+            app.shutdown();
+        }
+        assert!(store.load_window_state("win-adopt").is_none());
+        assert!(store.load_session().is_none());
+        let app = App::new(store, true, true, &[]);
+        assert!(app.pending_window_spawns.is_empty());
+        assert_eq!(app.active_doc().unwrap().text(), "");
     }
 
     #[test]
