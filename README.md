@@ -51,6 +51,20 @@ cargo build --release -p waypad
 Requires a Wayland compositor and the system libraries `wayland-client`,
 `cairo`, `xkbcommon` (same runtime deps as hhd's Wayland frontend).
 
+### Multi-cursor (Sublime parity)
+
+Implemented: Ctrl+D next occurrence, Ctrl+K Ctrl+D skip occurrence,
+Ctrl+click carets, Ctrl+Alt+Up/Down stacking, Ctrl+Shift+L split
+selection into lines, paste distributes clipboard lines across the
+cursors (chunks when there are more lines, cycling when fewer), copy
+joins the selections with newlines, every multi-edit is one undo step,
+Esc collapses back to a single cursor.
+
+Not implemented yet: rectangular/column selection (middle-drag or
+Alt+drag), Ctrl+U soft-undo of individual selections, per-cursor
+independent scrolling, and other Ctrl+K chords (e.g. Ctrl+K Ctrl+U
+uppercase).
+
 ## Keyboard shortcuts
 
 | Chord | Action |

@@ -168,6 +168,8 @@ pub struct App {
     pub pending_ensure: bool,
     pub conn_stored: Option<Connection>,
     pub qh_stored: Option<QueueHandle<App>>,
+    /// First key of a pending chord (Ctrl+K ...).
+    pub chord: Option<u32>,
     /// Held for the process lifetime: the session-state flock.
     pub session_lock: Option<File>,
     /// False when another instance owns the state (or --no-session).

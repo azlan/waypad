@@ -426,6 +426,7 @@ impl App {
             pending_ensure: false,
             conn_stored: None,
             qh_stored: None,
+            chord: None,
             session_lock: lock,
             persist_enabled,
             sb_drag: None,
@@ -1071,6 +1072,20 @@ impl App {
                 _ => {}
             }
         }
+        // Ctrl+K Ctrl+D: skip the next occurrence.
+        if ctrl && sym == KEY_k {
+            self.chord = Some(KEY_k);
+            return;
+        }
+        if let Some(first) = self.chord.take() {
+            if first == KEY_k && ctrl && sym == KEY_d {
+                if let Some(doc) = self.active_doc_mut() {
+                    doc.skip_next_occurrence();
+                }
+                self.pending_ensure = true;
+                return;
+            }
+        }
         if ctrl && alt && (sym == KEY_Up || sym == KEY_Down) {
             let line = self.active_doc().map(|d| d.caret.line).unwrap_or(0);
             let col = self.active_doc().map(|d| d.caret.col).unwrap_or(0);
@@ -1164,7 +1179,7 @@ impl App {
             EditEffect::Paste => {
                 if let Some(text) = self.clipboard_text(conn) {
                     if let Some(doc) = self.active_doc_mut() {
-                        doc.insert(&text);
+                        doc.paste_multi(&text);
                     }
                     self.pending_ensure = true;
                     self.backup_due = true;
@@ -1278,7 +1293,7 @@ impl App {
                 };
                 if let Some(text) = text {
                     if let Some(d) = self.active_doc_mut() {
-                        d.insert(&text);
+                        d.paste_multi(&text);
                     }
                 }
                 self.pending_ensure = true;

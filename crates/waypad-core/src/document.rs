@@ -272,6 +272,8 @@ pub struct Document {
     pub(crate) extra_cursors: Vec<crate::multicursor::Cursor>,
     /// Text searched for by repeated "add next occurrence".
     pub(crate) multi_pattern: Option<String>,
+    /// Search resumes here after Ctrl+K Ctrl+D (skipped occurrence).
+    pub(crate) multi_skip: Option<Pos>,
 }
 
 impl Document {
@@ -294,6 +296,7 @@ impl Document {
             mergeable: false,
             extra_cursors: Vec::new(),
             multi_pattern: None,
+            multi_skip: None,
         }
     }
 

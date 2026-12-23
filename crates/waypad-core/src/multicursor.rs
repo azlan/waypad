@@ -87,10 +87,117 @@ impl Document {
         self.mergeable = false;
     }
 
+    /// Paste text at every cursor, distributing clipboard lines the
+    /// way Sublime does: one line per cursor when the counts match,
+    /// contiguous chunks when there are more lines, cycling when
+    /// there are fewer. Single cursor / single line pastes normally.
+    pub fn paste_multi(&mut self, text: &str) {
+        if self.cursor_count() <= 1 || !text.contains('\n') {
+            self.insert(text);
+            return;
+        }
+        let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
+        if lines.is_empty() {
+            return;
+        }
+        let cursors = self.all_cursors();
+        let n = cursors.len();
+        let m = lines.len();
+        // Cursors in buffer order get the clipboard lines top-down.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|i| cursors[*i].caret);
+        let mut parts = vec![String::new(); n];
+        for (k, idx) in order.iter().enumerate() {
+            parts[*idx] = if m == n {
+                lines[k].to_string()
+            } else if m > n {
+                let lo = k * m / n;
+                let hi = (k + 1) * m / n;
+                lines[lo..hi].join("\n")
+            } else {
+                lines[k % m].to_string()
+            };
+        }
+        // Targets: (cursor index, selection lo, selection hi), back to front.
+        let mut targets: Vec<(usize, Pos, Pos)> = Vec::new();
+        for (i, c) in cursors.iter().enumerate() {
+            let (lo, hi) = match c.anchor {
+                Some(a) if a != c.caret => (a.min(c.caret), a.max(c.caret)),
+                _ => (c.caret, c.caret),
+            };
+            targets.push((i, lo, hi));
+        }
+        targets.sort_by(|a, b| b.1.cmp(&a.1));
+        let caret_before = self.caret;
+        let anchor_before = self.anchor;
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut results: Vec<(usize, Pos)> = Vec::new();
+        for (idx, lo, hi) in targets {
+            if lo < hi {
+                let removed = self.buffer.delete(lo, hi);
+                edits.push(Edit {
+                    start: lo,
+                    removed,
+                    inserted: String::new(),
+                });
+            }
+            let caret = self.buffer.insert(lo, &parts[idx]);
+            edits.push(Edit {
+                start: lo,
+                removed: String::new(),
+                inserted: parts[idx].clone(),
+            });
+            results.push((idx, caret));
+        }
+        let mut extras: Vec<Cursor> = Vec::new();
+        for (idx, caret) in results {
+            if idx == 0 {
+                self.caret = caret;
+            } else {
+                extras.push(Cursor {
+                    caret,
+                    anchor: None,
+                });
+            }
+        }
+        self.anchor = None;
+        extras.retain(|c| c.caret != self.caret);
+        extras.sort_by_key(|c| c.caret);
+        extras.dedup_by_key(|c| c.caret);
+        self.extra_cursors = extras;
+        self.finish_edit(caret_before, anchor_before, edits);
+    }
+
+    /// Ctrl+K Ctrl+D: advance past the next occurrence without adding
+    /// it as a cursor (the following Ctrl+D selects the one after).
+    pub fn skip_next_occurrence(&mut self) -> bool {
+        let Some(pattern) = self.multi_pattern.clone() else {
+            return false;
+        };
+        let mut from = self.caret;
+        for c in &self.extra_cursors {
+            from = from.max(c.caret);
+        }
+        if let Some((_, hi)) = self.selection_range() {
+            if hi >= from {
+                from = hi;
+            }
+        }
+        if let Some(skip) = self.multi_skip {
+            from = from.max(skip);
+        }
+        let Some((_, hi)) = crate::search::find(self, &pattern, false, false, from, false) else {
+            return false;
+        };
+        self.multi_skip = Some(hi);
+        true
+    }
+
     /// Escape: back to a single cursor.
     pub fn collapse_cursors(&mut self) {
         self.extra_cursors.clear();
         self.multi_pattern = None;
+        self.multi_skip = None;
     }
 
     /// Ctrl+D: select the word, then each press adds the next
@@ -120,6 +227,9 @@ impl Document {
             if hi >= from {
                 from = hi;
             }
+        }
+        if let Some(skip) = self.multi_skip {
+            from = from.max(skip);
         }
         let Some((lo, hi)) = crate::search::find(self, &pattern, false, false, from, false) else {
             return false;
@@ -348,6 +458,48 @@ mod tests {
         d.insert("!");
         // Each line portion of the selection is replaced.
         assert_eq!(d.text(), "a!\n!\n!c");
+    }
+
+    #[test]
+    fn paste_distributes_lines() {
+        let mut d = Document::from_text("t", "1\n2\n3", None);
+        d.set_caret(p(0, 1), false);
+        d.add_cursor(p(1, 1), None);
+        d.add_cursor(p(2, 1), None);
+        d.paste_multi("a\nb\nc");
+        assert_eq!(d.text(), "1a\n2b\n3c");
+        // More lines than cursors: contiguous chunks.
+        let mut d = Document::from_text("t", "-\n-", None);
+        d.set_caret(p(0, 1), false);
+        d.add_cursor(p(1, 1), None);
+        d.paste_multi("a\nb\nc\nd");
+        assert_eq!(d.text(), "-a\nb\n-c\nd");
+        // Fewer lines than cursors: cycle.
+        let mut d = Document::from_text("t", "-\n-\n-", None);
+        d.set_caret(p(0, 1), false);
+        d.add_cursor(p(1, 1), None);
+        d.add_cursor(p(2, 1), None);
+        d.paste_multi("a\nb");
+        assert_eq!(d.text(), "-a\n-b\n-a");
+        // Single line pastes at every cursor unchanged.
+        let mut d = Document::from_text("t", "-\n-", None);
+        d.set_caret(p(0, 1), false);
+        d.add_cursor(p(1, 1), None);
+        d.paste_multi("XY");
+        assert_eq!(d.text(), "-XY\n-XY");
+    }
+
+    #[test]
+    fn skip_occurrence_chord() {
+        let mut d = Document::from_text("t", "foo foo foo foo", None);
+        d.set_caret(p(0, 1), false);
+        assert!(d.add_next_occurrence()); // foo1 + foo2
+        assert_eq!(d.cursor_count(), 2);
+        assert!(d.skip_next_occurrence()); // foo3 skipped
+        assert!(d.add_next_occurrence()); // foo4 added
+        assert_eq!(d.cursor_count(), 3);
+        let last = d.extra_cursors.iter().map(|c| c.caret).max().unwrap();
+        assert_eq!(last, p(0, 15));
     }
 
     #[test]
