@@ -52,7 +52,8 @@ pub fn metrics(ui: &Ui, doc: &Document, rect: Rect, style: &EditorStyle) -> Metr
 pub fn metrics_for(ui: &Ui, line_count: usize, rect: Rect, style: &EditorStyle) -> Metrics {
     let font_size = style.font_size;
     let text_h = ui.text_height(FontKind::Mono, font_size);
-    let line_h = (text_h + 3.0).max(font_size * 1.35);
+    // Slightly tighter than the font box: readable but denser.
+    let line_h = (text_h + 1.0).max(font_size * 1.3);
     let char_w = ui.measure("M", FontKind::Mono, font_size).max(1.0);
     let digits = line_count.max(1).to_string().len().max(3);
     let gutter_w = if style.show_line_numbers {
