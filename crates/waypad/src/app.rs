@@ -1173,9 +1173,7 @@ impl App {
         self.find.replace = replace;
         // Prefill with the selection, like familiar editors.
         if let Some(sel) = self.active_doc().and_then(|d| d.selected_text()) {
-            if !sel.contains('\n') {
-                self.find.query = sel;
-            }
+            self.find.query = sel;
         }
         let id = if replace { "find_r" } else { "find_q" };
         let len = if replace {
@@ -1503,7 +1501,7 @@ impl App {
                 None => tab.doc.caret,
             }
         };
-        if let Some((lo, hi)) = find_in_doc(&tab.doc, &query, case, whole, from, backwards) {
+        if let Some((lo, hi)) = waypad_core::search::find(&tab.doc, &query, case, whole, from, backwards) {
             tab.doc.anchor = Some(lo);
             tab.doc.caret = hi;
         }
@@ -1551,7 +1549,7 @@ impl App {
         };
         let mut count = 0usize;
         let mut from = Pos::new(0, 0);
-        while let Some((lo, hi)) = find_in_doc(&tab.doc, &query, case, whole, from, false) {
+        while let Some((lo, hi)) = waypad_core::search::find(&tab.doc, &query, case, whole, from, false) {
             if lo < from {
                 break;
             }
@@ -2171,131 +2169,18 @@ impl App {
             self.find.whole_word,
         );
         if self.find_cache_key.as_ref() != Some(&key) {
-            self.find_matches = collect_matches(
+            self.find_matches = waypad_core::search::collect(
                 &tab.doc,
                 &self.find.query,
                 self.find.match_case,
                 self.find.whole_word,
+                2000,
             );
             self.find_cache_key = Some(key);
         }
     }
 }
 
-/// All hits of `query` in `doc` (capped - this feeds highlighting only).
-fn collect_matches(
-    doc: &Document,
-    query: &str,
-    match_case: bool,
-    whole_word: bool,
-) -> Vec<(Pos, Pos)> {
-    const CAP: usize = 2000;
-    let mut out = Vec::new();
-    let qlen = char_len(query);
-    if qlen == 0 {
-        return out;
-    }
-    for line in 0..doc.len_lines() {
-        let text = doc.buffer.line(line);
-        let llen = char_len(text);
-        if llen < qlen {
-            continue;
-        }
-        for col in 0..=(llen - qlen) {
-            if match_at(text, col, query, match_case)
-                && word_boundary_ok(text, col, qlen, whole_word)
-            {
-                out.push((Pos::new(line, col), Pos::new(line, col + qlen)));
-                if out.len() >= CAP {
-                    return out;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn word_boundary_ok(text: &str, col: usize, qlen: usize, whole_word: bool) -> bool {
-    if !whole_word {
-        return true;
-    }
-    let before = if col == 0 {
-        None
-    } else {
-        text.chars().nth(col - 1)
-    };
-    let after = text.chars().nth(col + qlen);
-    !before
-        .map(waypad_core::buffer::is_word_char)
-        .unwrap_or(false)
-        && !after
-            .map(waypad_core::buffer::is_word_char)
-            .unwrap_or(false)
-}
-
-fn find_in_doc(
-    doc: &Document,
-    query: &str,
-    match_case: bool,
-    whole_word: bool,
-    from: Pos,
-    backwards: bool,
-) -> Option<(Pos, Pos)> {
-    let qlen = char_len(query);
-    if qlen == 0 {
-        return None;
-    }
-    let from_off = doc.buffer.offset(from);
-    let mut best: Option<(usize, Pos, Pos)> = None;
-    for line in 0..doc.len_lines() {
-        let text = doc.buffer.line(line);
-        let llen = char_len(text);
-        if llen < qlen {
-            continue;
-        }
-        for col in 0..=(llen - qlen) {
-            if !match_at(text, col, query, match_case) {
-                continue;
-            }
-            if !word_boundary_ok(text, col, qlen, whole_word) {
-                continue;
-            }
-            let lo = Pos::new(line, col);
-            let hi = Pos::new(line, col + qlen);
-            let off = doc.buffer.offset(lo);
-            if backwards {
-                if off < from_off && best.as_ref().map(|b| off > b.0).unwrap_or(true) {
-                    best = Some((off, lo, hi));
-                }
-            } else if off >= from_off {
-                return Some((lo, hi));
-            } else if best.is_none() {
-                // Remember the first match for wrap-around.
-                best = Some((off, lo, hi));
-            }
-        }
-    }
-    best.map(|(_, lo, hi)| (lo, hi))
-}
-
-fn match_at(line: &str, start_col: usize, query: &str, match_case: bool) -> bool {
-    let mut it = line.chars().skip(start_col);
-    for qc in query.chars() {
-        let Some(c) = it.next() else { return false };
-        if match_case {
-            if c != qc {
-                return false;
-            }
-        } else {
-            let cl = c.to_lowercase().next().unwrap_or(c);
-            let ql = qc.to_lowercase().next().unwrap_or(qc);
-            if cl != ql {
-                return false;
-            }
-        }
-    }
-    true
-}
 
 /// Does `text` equal `query` (under the case option)?
 fn text_matches(text: &str, query: &str, match_case: bool) -> bool {
