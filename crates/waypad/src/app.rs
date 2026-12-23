@@ -3713,7 +3713,14 @@ fn draw_pane(
                 ui.st.focus = None;
             }
             // Drag: column selection first, then normal selection.
-            if (fcx.left_down || fcx.middle_down) && *fcx.selecting == Some((pane_idx, i)) {
+            // Skipped on the press frame itself: the press already set
+            // the selection (a double-click selects a word), and
+            // extending to the unchanged pointer position would shrink
+            // it again.
+            if press.is_none()
+                && (fcx.left_down || fcx.middle_down)
+                && *fcx.selecting == Some((pane_idx, i))
+            {
                 if let Some((anchor, _)) = *fcx.column {
                     let (px, py) = ui.st.pointer;
                     let pos = editor::pos_at_point(
@@ -5461,6 +5468,49 @@ mod tests {
             app.draw_frame(&ctx, 700.0, 400.0);
         }
         assert_eq!(app.panes[0].tabs.len(), 2);
+    }
+
+    #[test]
+    fn double_click_selects_whole_word() {
+        let store = temp_store("dblword");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("hello world");
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 400).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 400.0);
+        let rect = app.panes[0].editor_rect;
+        // Find an x that maps into the middle of "hello" (col 2).
+        let mut st = crate::ui::UiState::new();
+        let ui = crate::ui::Ui::new(&ctx, &mut st);
+        let style = crate::editor::EditorStyle::default();
+        let mut wrap = crate::editor::WrapCache::new();
+        let y = rect.y + 5.0;
+        let mut px = rect.x + 40.0;
+        for x in (rect.x as i32..(rect.x + 300.0) as i32).map(f64::from) {
+            let p = crate::editor::pos_at_point(
+                &ui,
+                &app.panes[0].tabs[0].doc,
+                rect,
+                0.0,
+                0.0,
+                &style,
+                &mut wrap,
+                x,
+                y,
+            );
+            if p.line == 0 && p.col == 2 {
+                px = x;
+                break;
+            }
+        }
+        app.left_down = true;
+        app.on_pointer_press(px, y, true);
+        app.ui.on_press(px, y);
+        app.draw_frame(&ctx, 800.0, 400.0);
+        app.left_down = false;
+        let doc = app.active_doc().unwrap();
+        let (lo, hi) = doc.selection_range().expect("a selection exists");
+        assert_eq!(doc.buffer.slice(lo, hi), "hello");
     }
 
     #[test]
