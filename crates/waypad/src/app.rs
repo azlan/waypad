@@ -2752,12 +2752,11 @@ impl App {
             );
 
             // ---- folder sidebar ----
-            // Drawn first (leftmost) and reserves its column from the
-            // pane layout. Clicks are handled here; a file row opens,
-            // a directory row expands/collapses.
-            let mut open_path: Option<std::path::PathBuf> = None;
-            let mut toggle_dir: Option<std::path::PathBuf> = None;
-            if let Some(sb) = self.sidebar.as_mut() {
+            // Reserves its column from the pane layout here; the panel
+            // itself is drawn after the menu bar so an open menu
+            // dropdown (which pre-blocks its rect) shields it.
+            let mut sidebar_rect: Option<Rect> = None;
+            if let Some(sb) = self.sidebar.as_ref() {
                 let sr = Rect::new(content.x, content.y, sb.width, content.h);
                 content = Rect::new(
                     content.x + sb.width + 1.0,
@@ -2765,6 +2764,43 @@ impl App {
                     (content.w - sb.width - 1.0).max(0.0),
                     content.h,
                 );
+                sidebar_rect = Some(sr);
+            }
+
+            // ---- layout ----
+            let mut rects = vec![Rect::default(); self.panes.len()];
+            self.splitters.clear();
+            layout_walk(
+                &self.layout,
+                content,
+                &mut rects,
+                &mut self.splitters,
+                &mut Vec::new(),
+            );
+            for (i, pane) in self.panes.iter_mut().enumerate() {
+                pane.rect = rects[i];
+                pane.strip_rect = Rect::new(pane.rect.x, pane.rect.y, pane.rect.w, TAB_H);
+                pane.editor_rect = Rect::new(
+                    pane.rect.x,
+                    pane.rect.y + TAB_H,
+                    pane.rect.w,
+                    (pane.rect.h - TAB_H).max(0.0),
+                );
+            }
+
+            // ---- menu bar ----
+            ui.menu_bar(0.0, title_h, w, &menus);
+            ui.block_open_menu(&menus, title_h + MENU_H);
+            // The context menu is drawn after the editor, so pre-block
+            // its rect here too - otherwise a click on one of its items
+            // is claimed by the editor underneath first.
+            if let Some(m) = &self.ctx_menu {
+                ui.block_press(ctx_menu_rect(m, w, h));
+            }
+
+            let mut open_path: Option<std::path::PathBuf> = None;
+            let mut toggle_dir: Option<std::path::PathBuf> = None;
+            if let (Some(sb), Some(sr)) = (self.sidebar.as_mut(), sidebar_rect) {
                 ui.fill(sr, ui.st.palette.panel);
                 ui.fill(
                     Rect::new(sr.right() - 1.0, sr.y, 1.0, sr.h),
@@ -2858,37 +2894,6 @@ impl App {
             if let Some(p) = open_path {
                 self.open_path(&p);
                 self.mark_dirty();
-            }
-
-            // ---- layout ----
-            let mut rects = vec![Rect::default(); self.panes.len()];
-            self.splitters.clear();
-            layout_walk(
-                &self.layout,
-                content,
-                &mut rects,
-                &mut self.splitters,
-                &mut Vec::new(),
-            );
-            for (i, pane) in self.panes.iter_mut().enumerate() {
-                pane.rect = rects[i];
-                pane.strip_rect = Rect::new(pane.rect.x, pane.rect.y, pane.rect.w, TAB_H);
-                pane.editor_rect = Rect::new(
-                    pane.rect.x,
-                    pane.rect.y + TAB_H,
-                    pane.rect.w,
-                    (pane.rect.h - TAB_H).max(0.0),
-                );
-            }
-
-            // ---- menu bar ----
-            ui.menu_bar(0.0, title_h, w, &menus);
-            ui.block_open_menu(&menus, title_h + MENU_H);
-            // The context menu is drawn after the editor, so pre-block
-            // its rect here too - otherwise a click on one of its items
-            // is claimed by the editor underneath first.
-            if let Some(m) = &self.ctx_menu {
-                ui.block_press(ctx_menu_rect(m, w, h));
             }
 
             // ---- toolbar ----
@@ -7722,6 +7727,45 @@ mod tests {
             app.draw_frame(&ctx, 900.0, 600.0);
         }
         assert_eq!(app.sidebar.as_ref().unwrap().rows.len(), 1, "collapsed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_menu_shields_sidebar_rows() {
+        // Regression: the sidebar was drawn before the menu bar
+        // pre-blocked its dropdown, so clicking a menu item also
+        // clicked the file-list row underneath.
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-sbmenu-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join("inner").join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let store = temp_store("sbmenu");
+        let mut app = App::new(store, false, true, &[]);
+        app.sidebar = Some(Sidebar::new(dir.clone()));
+        let rows = app.sidebar.as_ref().unwrap().rows.len();
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        app.ui.open_menu = Some("File".to_string());
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        // A point inside the open File dropdown that is also over the
+        // first sidebar row (the "inner" dir).
+        app.ui.on_press(60.0, 100.0);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        assert_eq!(
+            app.sidebar.as_ref().unwrap().rows.len(),
+            rows,
+            "the dropdown press must not expand the row underneath"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
