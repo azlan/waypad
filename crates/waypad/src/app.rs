@@ -3906,26 +3906,41 @@ fn draw_pane(
     // ---- tab strip ----
     ui.fill(strip, ui.st.palette.window);
     let mut active_range: Option<(f64, f64)> = None;
-    let widths: Vec<f64> = pane.tabs.iter().map(|t| tab_width(ui, t, docs)).collect();
+    // Empty untitled placeholder tabs are not shown: like Sublime,
+    // an empty buffer has no tab until it has content.
+    let visible: Vec<usize> = (0..pane.tabs.len())
+        .filter(|&i| {
+            let t = &pane.tabs[i];
+            let d = t.doc(docs);
+            t.transient || d.path.is_some() || d.dirty || !d.buffer.is_empty()
+        })
+        .collect();
+    let widths: Vec<f64> = visible
+        .iter()
+        .map(|&i| tab_width(ui, &pane.tabs[i], docs))
+        .collect();
     let avail = (strip.w - 32.0).max(10.0);
     let total: f64 = widths.iter().map(|w| w + 2.0).sum::<f64>();
-    if total > avail && pane.active < widths.len() {
-        let active_start: f64 = widths[..pane.active].iter().map(|w| w + 2.0).sum();
-        let active_end = active_start + widths[pane.active];
-        if active_end - pane.tab_scroll > avail {
-            pane.tab_scroll = active_end - avail;
+    if let Some(pos) = visible.iter().position(|&i| i == pane.active) {
+        if total > avail {
+            let active_start: f64 = widths[..pos].iter().map(|w| w + 2.0).sum();
+            let active_end = active_start + widths[pos];
+            if active_end - pane.tab_scroll > avail {
+                pane.tab_scroll = active_end - avail;
+            }
+            if active_start < pane.tab_scroll {
+                pane.tab_scroll = active_start;
+            }
         }
-        if active_start < pane.tab_scroll {
-            pane.tab_scroll = active_start;
-        }
-    } else if total <= avail {
+    }
+    if total <= avail {
         pane.tab_scroll = 0.0;
     }
     let mut x = strip.x + 2.0 - pane.tab_scroll;
     let mut tab_lefts: Vec<f64> = Vec::with_capacity(pane.tabs.len());
-    for i in 0..pane.tabs.len() {
+    for (vi, &i) in visible.iter().enumerate() {
         tab_lefts.push(x);
-        let tw = widths[i];
+        let tw = widths[vi];
         let tr = Rect::new(x, strip.y + 3.0, tw, strip.h - 3.0);
         if tr.right() > strip.x + 1.0 && tr.x < strip.right() - 30.0 {
             let is_active_tab = i == pane.active;
@@ -8056,6 +8071,37 @@ mod tests {
             app.draw_frame(&ctx, 900.0, 600.0);
         }
         assert!(!app.panes[0].tabs[0].transient, "double-click pins the tab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_untitled_tab_is_hidden_from_the_strip() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-hide-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let store = temp_store("hide");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&dir.join("a.txt"));
+        app.new_tab_in(0); // empty untitled, active
+        assert_eq!(app.panes[0].active, 1);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        // The hidden placeholder takes no strip space: a press at the
+        // first tab position hits the file tab, not the placeholder.
+        let strip = app.panes[0].strip_rect;
+        app.ui.on_press(strip.x + 40.0, strip.y + strip.h / 2.0);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        assert_eq!(app.panes[0].active, 0, "first drawn tab is the file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
