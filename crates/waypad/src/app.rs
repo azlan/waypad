@@ -882,6 +882,32 @@ impl App {
                 let read_only = doc.readonly;
                 let mixed = doc.mixed_endings;
                 let rev = doc.revision;
+                // A pristine untitled buffer is placeholder clutter:
+                // opening a file replaces it (as Sublime does). Kept
+                // when it has text, edits or a preview marker.
+                let pi = self.active_pane;
+                let pristine: Vec<usize> = self.panes[pi]
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        !t.transient
+                            && self.docs.get(t.doc_id).is_some_and(|d| {
+                                d.path.is_none() && !d.dirty && d.buffer.is_empty()
+                            })
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in pristine.into_iter().rev() {
+                    let t = self.panes[pi].tabs.remove(i);
+                    self.docs.release(t.doc_id);
+                    let pane = &mut self.panes[pi];
+                    if pane.active > i {
+                        pane.active -= 1;
+                    } else if pane.active == i {
+                        pane.active = pane.active.saturating_sub(1);
+                    }
+                }
                 let doc_id = self.docs.add(doc);
                 let pane_idx = self.active_pane;
                 let pane = &mut self.panes[pane_idx];
@@ -7936,6 +7962,59 @@ mod tests {
         app.active_doc_mut().unwrap().insert("edit");
         app.open_path_as(&dir.join("c.txt"), true);
         assert_eq!(tabs(&app), start + 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_a_file_replaces_a_pristine_untitled_tab() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-replace-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let store = temp_store("replace");
+        let mut app = App::new(store, false, true, &[]);
+        // The startup buffer is empty and untitled: replaced.
+        assert_eq!(app.panes[0].tabs.len(), 1);
+        app.open_path_as(&dir.join("a.txt"), true);
+        assert_eq!(app.panes[0].tabs.len(), 1, "placeholder replaced");
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(dir.join("a.txt").as_path())
+        );
+        // A dirty untitled tab survives the next open.
+        app.new_tab_in(0);
+        app.active_doc_mut().unwrap().insert("draft");
+        app.open_path_as(&dir.join("b.txt"), true);
+        let has_draft = |app: &App| {
+            app.panes[0]
+                .tabs
+                .iter()
+                .any(|t| t.doc(&app.docs).path.is_none() && t.doc(&app.docs).text() == "draft")
+        };
+        assert!(
+            has_draft(&app),
+            "dirty draft kept (the a.txt preview is reused)"
+        );
+        // ...and an empty untitled tab does not survive.
+        app.new_tab_in(0);
+        app.open_path_as(&dir.join("c.txt"), true);
+        assert!(has_draft(&app));
+        assert!(
+            app.panes[0].tabs.iter().all(|t| {
+                let d = t.doc(&app.docs);
+                !(d.path.is_none() && d.text().is_empty())
+            }),
+            "no empty untitled placeholder left"
+        );
+        assert!(app.panes[0]
+            .tabs
+            .iter()
+            .any(|t| t.doc(&app.docs).path.as_deref() == Some(dir.join("c.txt").as_path())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
