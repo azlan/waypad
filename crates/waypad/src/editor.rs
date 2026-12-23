@@ -1485,7 +1485,8 @@ pub fn handle_key(
                 EditEffect::Handled
             }
             s if s == KEY_Escape => {
-                doc.clear_selection();
+                // Sublime's cancel: drop the extra regions, keep
+                // the first one as-is (selection included).
                 doc.collapse_cursors();
                 EditEffect::Handled
             }

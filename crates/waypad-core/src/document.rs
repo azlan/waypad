@@ -871,6 +871,7 @@ impl Document {
             }
             self.extra_cursors = kept;
         }
+        self.normalize_cursors();
         self.mergeable = false;
     }
 

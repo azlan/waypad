@@ -240,14 +240,69 @@ impl Document {
         }
     }
 
-    /// Escape: back to a single cursor with no selection (just
-    /// the blinking caret), like Sublime Text cancelling the
-    /// multi-selection.
+    /// Escape: back to a single cursor, like Sublime's cancel:
+    /// the first region is kept as-is (a selection stays a
+    /// selection, a caret stays a caret) and the rest are dropped.
     pub fn collapse_cursors(&mut self) {
         self.extra_cursors.clear();
-        self.anchor = None;
         self.multi_pattern = None;
         self.multi_skip = None;
+    }
+
+    /// Merge selection regions that overlap (Sublime does this when
+    /// extending several selections into each other, e.g.
+    /// Shift+Down from two regions on one line): the union becomes
+    /// one region. Zero-length carets never merge unless identical.
+    /// The merged region containing the primary stays primary.
+    pub fn normalize_cursors(&mut self) {
+        if self.extra_cursors.is_empty() {
+            return;
+        }
+        let regions: Vec<(Pos, Pos, Option<usize>)> = self
+            .all_cursors()
+            .iter()
+            .map(|c| {
+                let a = c.anchor.unwrap_or(c.caret);
+                (a.min(c.caret), a.max(c.caret), c.goal)
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..regions.len()).collect();
+        order.sort_by_key(|&i| regions[i].0);
+        // Groups of overlapping regions: (lo, hi, member indices).
+        let mut groups: Vec<(Pos, Pos, Vec<usize>)> = Vec::new();
+        for i in order {
+            let (lo, hi, _) = regions[i];
+            if let Some(g) = groups.last_mut() {
+                if lo < g.1 {
+                    g.1 = g.1.max(hi);
+                    g.2.push(i);
+                    continue;
+                }
+            }
+            groups.push((lo, hi, vec![i]));
+        }
+        if groups.len() == regions.len() {
+            return;
+        }
+        let mut primary = None;
+        let mut extras = Vec::new();
+        for (lo, hi, members) in groups {
+            let c = crate::multicursor::Cursor {
+                caret: hi,
+                anchor: if lo != hi { Some(lo) } else { None },
+                goal: regions[members[0]].2,
+            };
+            if members.contains(&0) {
+                primary = Some(c);
+            } else {
+                extras.push(c);
+            }
+        }
+        if let Some(p) = primary {
+            self.caret = p.caret;
+            self.anchor = p.anchor;
+        }
+        self.extra_cursors = extras;
     }
 
     /// Move every cursor to a computed target (word-wrap visual
@@ -286,6 +341,7 @@ impl Document {
             }
         }
         self.extra_cursors = kept;
+        self.normalize_cursors();
         self.mergeable = false;
     }
 
@@ -653,6 +709,8 @@ mod tests {
 
     #[test]
     fn collapse_cursors_op() {
+        // Probed Sublime behavior: Esc drops every region but the
+        // first, which is kept as-is (a selection stays selected).
         let mut d = Document::from_text("t", "a\nb", None);
         d.add_cursor(p(1, 0), None);
         d.anchor = Some(p(0, 0));
@@ -660,10 +718,14 @@ mod tests {
         assert_eq!(d.cursor_count(), 2);
         d.collapse_cursors();
         assert_eq!(d.cursor_count(), 1);
-        // No selection left: just the blinking caret.
         assert_eq!(d.caret, p(0, 1));
-        assert_eq!(d.anchor, None);
-        assert_eq!(d.selection_range(), None);
+        assert_eq!(d.anchor, Some(p(0, 0)), "first selection survives Esc");
+        // From bare carets: a single caret, no selection.
+        let mut d = Document::from_text("t", "abc", None);
+        d.add_cursor(p(0, 2), None);
+        d.collapse_cursors();
+        assert_eq!(d.cursor_count(), 1);
+        assert_eq!((d.caret, d.anchor), (p(0, 0), None));
     }
 
     #[test]
@@ -686,6 +748,40 @@ mod tests {
         d.move_caret(Movement::Left, false, 1);
         assert_eq!(d.all_selections().len(), 0);
         assert_eq!(d.all_carets(), vec![p(1, 1), p(2, 4), p(2, 2)]);
+    }
+
+    #[test]
+    fn overlapping_regions_merge_like_sublime() {
+        use crate::document::Movement;
+        // Two selections on one line; Shift+Down extends both onto the
+        // next line so they overlap: they become one region.
+        let mut d = Document::from_text("t", "foo bar foo baz foo\nsecond line\nthird line", None);
+        d.set_caret(p(0, 0), false);
+        d.add_cursor(p(0, 3), Some(p(0, 0)));
+        d.add_cursor(p(0, 11), Some(p(0, 8)));
+        assert_eq!(d.cursor_count(), 3);
+        // Two carets at (0,3) and (0,11) with anchors (0,0)/(0,8):
+        // extend both down a line -> (0,0)-(0? ,23) overlaps.
+        d.move_caret(Movement::Down, true, 1);
+        let sels = d.all_selections();
+        assert_eq!(
+            sels.len(),
+            1,
+            "overlapping regions merged into one: {sels:?}"
+        );
+        assert_eq!(sels[0], (p(0, 0), p(1, 11)), "union of both regions");
+        for (i, a) in sels.iter().enumerate() {
+            for b in &sels[i + 1..] {
+                let overlap = a.0 < b.1 && b.0 < a.1;
+                assert!(!overlap, "overlapping regions left: {a:?} {b:?}");
+            }
+        }
+        // Zero-length carets on the same line never merge.
+        let mut d = Document::from_text("t", "abcdef", None);
+        d.set_caret(p(0, 1), false);
+        d.add_cursor(p(0, 4), None);
+        d.normalize_cursors();
+        assert_eq!(d.cursor_count(), 2);
     }
 
     #[test]

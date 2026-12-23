@@ -1563,14 +1563,21 @@ impl App {
         }
         // Ctrl+D selects the word, then adds occurrences one by
         // one (Sublime style; add_next_occurrence). Ctrl+Shift+D
-        // duplicates the line, as the menu advertises. Placed
-        // after the chord block so Ctrl+K Ctrl+D still skips.
+        // duplicates the line, as the menu advertises. Ctrl+U
+        // undoes the last Ctrl+D step. Placed after the chord
+        // block so Ctrl+K Ctrl+D still skips.
         if ctrl && sym == KEY_d {
             self.exec_action(if shift {
                 Action::DuplicateLine
             } else {
                 Action::NextOccurrence
             });
+            return;
+        }
+        if ctrl && sym == KEY_u {
+            if let Some(doc) = self.active_doc_mut() {
+                doc.soft_undo_cursor();
+            }
             return;
         }
         if ctrl && alt && (sym == KEY_Up || sym == KEY_Down) {
@@ -6685,9 +6692,13 @@ mod tests {
             "moved down a visual row: {carets:?}"
         );
         assert_ne!(carets[0], carets[1]);
-        // Shift extends every cursor's selection.
+        // Shift extends every cursor's selection. The two extended
+        // regions overlap on the next row, so they merge into one
+        // (Sublime does the same).
         assert!(app.wrap_move_cursors(false, true));
-        assert_eq!(app.active_doc().unwrap().all_selections().len(), 2);
+        let sels = app.active_doc().unwrap().all_selections();
+        assert_eq!(sels.len(), 1, "overlapping shift regions merge: {sels:?}");
+        assert!(sels[0].0 < sels[0].1);
     }
 
     #[test]
