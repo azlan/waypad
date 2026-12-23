@@ -3625,7 +3625,12 @@ fn draw_pane(
                     px,
                     py,
                 );
-                if fcx.alt {
+                // The margin left of the line numbers toggles bookmarks.
+                if px < editor_rect.x + 16.0 && style.show_line_numbers {
+                    if !tab.bookmarks.remove(&pos.line) {
+                        tab.bookmarks.insert(pos.line);
+                    }
+                } else if fcx.alt {
                     *fcx.column = Some((pos, pos));
                     tab.doc.set_column_selection(pos, pos);
                 } else if fcx.ctrl {
@@ -5262,6 +5267,37 @@ mod tests {
         assert_eq!(app.tab_doc(0, 0).unwrap().text(), "one!");
         assert!(app.tab_doc(9, 0).is_none());
         assert!(app.tab_doc_mut(0, 9).is_none());
+    }
+
+    #[test]
+    fn gutter_click_toggles_bookmark() {
+        let store = temp_store("gut");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("a\nb\nc\nd\n");
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 400).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 400.0);
+        }
+        let rect = app.panes[0].editor_rect;
+        // Press in the bookmark margin at the top of the view (past
+        // the 8px CSD resize edge).
+        app.ui.on_press(rect.x + 12.0, rect.y + 2.0);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 400.0);
+        }
+        assert!(
+            app.panes[0].tabs[0].bookmarks.contains(&0),
+            "bookmark on line 0"
+        );
+        // Second click toggles it off.
+        app.ui.on_press(rect.x + 12.0, rect.y + 2.0);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 400.0);
+        }
+        assert!(!app.panes[0].tabs[0].bookmarks.contains(&0));
     }
 
     #[test]
