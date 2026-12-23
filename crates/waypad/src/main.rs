@@ -419,17 +419,25 @@ impl App {
         self.toplevel = Some(tl);
     }
 
+    /// May this window adopt a compositor session id (pass its saved
+    /// id to `get_session` and persist a newly issued one)? The
+    /// primary window (session flock holder) and each slot window
+    /// (with its own slot-persisted id) may; an ephemeral second CLI
+    /// instance may not - its session snapshot merely copies the
+    /// primary's id, and passing an in-use id is a protocol error.
+    fn may_adopt_session(&self) -> bool {
+        self.persist_enabled && (self.session_lock.is_some() || self.window_id.is_some())
+    }
+
     /// xdg-session-management: restore (or start tracking) this
     /// window's compositor-side session state. No-op without the
-    /// global (sway/wlroots). A second concurrent instance (session
-    /// flock held by the first) gets an ephemeral session and never
-    /// passes the saved id - get_session with an in-use id is a
-    /// protocol error.
+    /// global (sway/wlroots). Each adopting window passes only its
+    /// own saved id, so several restored windows coexist.
     fn init_session(&mut self, qh: &QueueHandle<Self>, tl: &xdg_toplevel::XdgToplevel) {
         let Some(mgr) = self.session_manager.clone() else {
             return;
         };
-        self.session_adopt = self.persist_enabled && self.session_lock.is_some();
+        self.session_adopt = self.may_adopt_session();
         let saved = if self.session_adopt {
             self.session_id.clone().filter(|s| !s.is_empty())
         } else {
@@ -1171,7 +1179,9 @@ impl Dispatch<xdg_session_v1::XdgSessionV1, ()> for App {
     ) {
         match event {
             // New compositor session: persist its id for the next
-            // launch (only the flock-owning instance may replace it).
+            // launch (only an adopting instance may replace it - see
+            // `may_adopt_session`); autosave writes it into the
+            // primary session or this window's slot file.
             xdg_session_v1::Event::Created { session_id } if state.session_adopt => {
                 state.session_id = Some(session_id);
                 state.session_dirty = true;

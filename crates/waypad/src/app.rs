@@ -8708,6 +8708,36 @@ mod tests {
     }
 
     #[test]
+    fn slot_window_restores_size_and_adopts_its_session_id() {
+        // Slot window: size/maximized/session id come from its slot.
+        let store = temp_store("slotsession");
+        let mut state = WindowState::new("win-pos");
+        state.window.width = 800;
+        state.window.height = 600;
+        state.window.maximized = true;
+        state.window.session_id = Some("sid-slot".into());
+        store.save_window_state(&state).unwrap();
+        let app = App::new_for_window(store.clone(), "win-pos", true, &[]);
+        assert_eq!(app.normal_size, (800, 600));
+        assert!(app.maximize_pending);
+        assert_eq!(app.session_id.as_deref(), Some("sid-slot"));
+        assert!(
+            app.may_adopt_session(),
+            "a slot window passes its own saved session id"
+        );
+        drop(app);
+        // Primary window adopts too (flock holder)...
+        let primary = App::new(store.clone(), true, true, &[]);
+        assert!(primary.may_adopt_session());
+        // ...but an ephemeral second CLI instance (same store, lock
+        // held by the primary) never does: its snapshot merely copies
+        // the primary's id, and passing an in-use id is an error.
+        let ephemeral = App::new(store, true, true, &[]);
+        assert!(ephemeral.window_id.is_none());
+        assert!(!ephemeral.may_adopt_session());
+    }
+
+    #[test]
     fn slot_window_roundtrips_and_primary_spawns_it() {
         let store = temp_store("slotwindow");
         // Primary window exists (session.json on disk).

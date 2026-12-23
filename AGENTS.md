@@ -89,9 +89,10 @@ Model:
   Exit (Ctrl+Q) SIGTERMs every sibling pid (handled as a graceful
   save-and-exit in `main`); Close Window only closes its own
   window. Slot windows never take the session flock, orphan
-  recovery, or the compositor session id, and never clean shared
-  backups (the primary's cleanup keeps slot-referenced backups and
-  is skipped while any slot process is alive).
+  recovery, or shared-backup cleanup (the primary's cleanup keeps
+  slot-referenced backups and is skipped while any slot process is
+  alive), but each adopts its own compositor session id for
+  position restore (see below).
 
 ### Window position (xdg-session-management-v1)
 
@@ -105,11 +106,14 @@ that). Flow: on the `Created` event the compositor's session id is
 stored in `session.json` (`window.session_id`) and saved by the normal
 autosave; the next launch calls `get_session(Reason::Launch, id)`
 then `restore_toplevel` (instead of `add_toplevel`) *before the first
-commit*. Two invariants: only the instance holding the session flock
-may pass the saved id (`get_session` with an in-use id is a protocol
-error; a second instance runs ephemeral), and a restored toplevel
-suppresses the session's own maximize request because the
-compositor-restored state wins.
+commit*. Two invariants: only an instance whose saved id is its own
+may pass it (`App::may_adopt_session`: the flock holder, or a slot
+window with its slot-persisted id - `get_session` with an in-use id
+is a protocol error, and an ephemeral second CLI instance's
+snapshot merely copies the primary's id, so it never adopts), and
+a restored toplevel suppresses the session's own maximize request
+because the compositor-restored state wins. Size/maximized restore
+needs no protocol: they ride in `session.json`/the slot file.
 
 ## Editing model
 
