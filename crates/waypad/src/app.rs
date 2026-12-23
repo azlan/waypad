@@ -45,6 +45,10 @@ pub struct Tab {
     /// Preview tab (Sublime): opened by a single click in the folder
     /// sidebar and reused by the next one; double-click pins it.
     pub transient: bool,
+    /// Implicit empty buffer (startup / after the last tab closed):
+    /// hidden from the tab strip until it has content, unlike a tab
+    /// the user created with Ctrl+N.
+    pub placeholder: bool,
     /// Vertical scroll in pixels.
     pub scroll: f64,
     /// Horizontal scroll in pixels.
@@ -79,6 +83,7 @@ impl Tab {
         Self {
             doc_id,
             transient: false,
+            placeholder: false,
             scroll: 0.0,
             scroll_x: 0.0,
             backup: None,
@@ -707,7 +712,7 @@ impl App {
         // Every pane needs at least one tab to be usable.
         for i in 0..app.panes.len() {
             if app.panes[i].tabs.is_empty() {
-                app.new_tab_in(i);
+                app.new_placeholder_in(i);
             }
         }
         app.active_pane = active_pane.min(app.panes.len() - 1);
@@ -747,6 +752,7 @@ impl App {
             let tab = Tab {
                 doc_id,
                 transient: false,
+                placeholder: false,
                 scroll: 0.0,
                 scroll_x: 0.0,
                 backup: Some(r.name),
@@ -792,6 +798,14 @@ impl App {
     }
 
     // ---- tab / pane operations ----
+
+    /// An implicit empty buffer: shown without a tab until used.
+    fn new_placeholder_in(&mut self, pane_idx: usize) {
+        self.new_tab_in(pane_idx);
+        if let Some(tab) = self.panes.get_mut(pane_idx).and_then(|p| p.tabs.last_mut()) {
+            tab.placeholder = true;
+        }
+    }
 
     pub fn new_tab_in(&mut self, pane_idx: usize) {
         let Some(pane) = self.panes.get(pane_idx) else {
@@ -891,7 +905,8 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| {
-                        !t.transient
+                        t.placeholder
+                            && !t.transient
                             && self.docs.get(t.doc_id).is_some_and(|d| {
                                 d.path.is_none() && !d.dirty && d.buffer.is_empty()
                             })
@@ -1220,7 +1235,7 @@ impl App {
             if self.panes.len() > 1 {
                 self.remove_pane(pane_idx);
             } else {
-                self.new_tab_in(0);
+                self.new_placeholder_in(0);
             }
         }
     }
@@ -3505,6 +3520,7 @@ fn restore_tab(docs: &mut DocumentStore, store: &Store, ts: &TabSession) -> Tab 
     let doc_id = docs.add(doc);
     Tab {
         transient: false,
+        placeholder: false,
         backup_rev,
         backup: if ts.backup.is_some() {
             ts.backup.clone()
@@ -3912,7 +3928,7 @@ fn draw_pane(
         .filter(|&i| {
             let t = &pane.tabs[i];
             let d = t.doc(docs);
-            t.transient || d.path.is_some() || d.dirty || !d.buffer.is_empty()
+            !t.placeholder || t.transient || d.path.is_some() || d.dirty || !d.buffer.is_empty()
         })
         .collect();
     let widths: Vec<f64> = visible
@@ -8031,12 +8047,28 @@ mod tests {
         app.new_tab_in(0);
         app.open_path_as(&dir.join("c.txt"), true);
         assert!(has_draft(&app));
-        assert!(
-            app.panes[0].tabs.iter().all(|t| {
+        // A Ctrl+N buffer is the user's, even when empty: kept, and
+        // shown in the strip (not a placeholder).
+        let untitled_empty = app.panes[0]
+            .tabs
+            .iter()
+            .filter(|t| {
                 let d = t.doc(&app.docs);
-                !(d.path.is_none() && d.text().is_empty())
-            }),
-            "no empty untitled placeholder left"
+                d.path.is_none() && d.text().is_empty()
+            })
+            .count();
+        assert_eq!(untitled_empty, 1, "Ctrl+N empty tab kept");
+        assert!(app.panes[0]
+            .tabs
+            .iter()
+            .filter(|t| {
+                let d = t.doc(&app.docs);
+                d.path.is_none() && d.text().is_empty()
+            })
+            .all(|t| !t.placeholder));
+        assert!(
+            app.panes[0].tabs.iter().all(|t| !t.placeholder),
+            "no placeholder left"
         );
         assert!(app.panes[0]
             .tabs
@@ -8086,7 +8118,7 @@ mod tests {
         let store = temp_store("hide");
         let mut app = App::new(store, false, true, &[]);
         app.open_path(&dir.join("a.txt"));
-        app.new_tab_in(0); // empty untitled, active
+        app.new_placeholder_in(0); // implicit empty buffer, active
         assert_eq!(app.panes[0].active, 1);
         let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
         {
