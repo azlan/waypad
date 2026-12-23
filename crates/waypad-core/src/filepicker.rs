@@ -10,6 +10,51 @@ use std::path::{Path, PathBuf};
 pub struct Entry {
     pub name: String,
     pub is_dir: bool,
+    /// File size in bytes (0 for directories and unknown sizes).
+    pub size: u64,
+}
+
+/// Column the picker entries are sorted by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortField {
+    Name,
+    Size,
+}
+
+/// Name comparison: case-insensitive first, then case-sensitive so
+/// the order stays deterministic for names differing only by case.
+fn name_cmp(a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    a.name
+        .to_lowercase()
+        .cmp(&b.name.to_lowercase())
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+/// Directories always come first; within a group the chosen field
+/// decides (in the chosen direction), name breaks ties.
+fn entry_cmp(field: SortField, ascending: bool, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    b.is_dir.cmp(&a.is_dir).then_with(|| match field {
+        SortField::Name => {
+            let c = name_cmp(a, b);
+            if ascending {
+                c
+            } else {
+                c.reverse()
+            }
+        }
+        SortField::Size => {
+            let c = a.size.cmp(&b.size);
+            let c = if ascending { c } else { c.reverse() };
+            if c == Ordering::Equal {
+                // Size ties (and every directory, whose size is 0)
+                // fall back to name order.
+                name_cmp(a, b)
+            } else {
+                c
+            }
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -21,6 +66,11 @@ pub struct FilePicker {
     pub selected: Option<usize>,
     /// Directory could not be read (shown instead of the list).
     pub error: Option<String>,
+    /// Active sort column and direction. `None` (the default) keeps
+    /// the raw directory order: entries are unsorted until the user
+    /// picks a column in the picker header.
+    pub sort_field: Option<SortField>,
+    pub sort_ascending: bool,
 }
 
 impl FilePicker {
@@ -37,6 +87,8 @@ impl FilePicker {
             entries: Vec::new(),
             selected: None,
             error: None,
+            sort_field: None,
+            sort_ascending: true,
         };
         p.refresh();
         p
@@ -50,6 +102,7 @@ impl FilePicker {
             self.entries.push(Entry {
                 name: "..".into(),
                 is_dir: true,
+                size: 0,
             });
         }
         match std::fs::read_dir(&self.dir) {
@@ -63,15 +116,18 @@ impl FilePicker {
                             return None;
                         }
                         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                        Some(Entry { name, is_dir })
+                        let size = if is_dir {
+                            0
+                        } else {
+                            e.metadata().map(|m| m.len()).unwrap_or(0)
+                        };
+                        Some(Entry { name, is_dir, size })
                     })
                     .collect();
-                items.sort_by(|a, b| {
-                    b.is_dir
-                        .cmp(&a.is_dir)
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
+                if let Some(field) = self.sort_field {
+                    let ascending = self.sort_ascending;
+                    items.sort_by(|a, b| entry_cmp(field, ascending, a, b));
+                }
                 self.entries.extend(items);
             }
             Err(e) => self.error = Some(format!("{}: {e}", self.dir.display())),
@@ -88,6 +144,35 @@ impl FilePicker {
             let p = p.to_path_buf();
             self.navigate(p);
         }
+    }
+
+    /// Sort by `field`: picking a new column sorts ascending,
+    /// picking the active column again flips the direction. The
+    /// selection follows its entry to the new position.
+    pub fn set_sort(&mut self, field: SortField) {
+        if self.sort_field == Some(field) {
+            self.sort_ascending = !self.sort_ascending;
+        } else {
+            self.sort_field = Some(field);
+            self.sort_ascending = true;
+        }
+        self.resort();
+    }
+
+    fn resort(&mut self) {
+        let Some(field) = self.sort_field else {
+            return;
+        };
+        let ascending = self.sort_ascending;
+        let selected = self.selected.and_then(|i| self.entries.get(i).cloned());
+        // ".." is a pseudo-entry, not part of the ordering.
+        let skip = usize::from(
+            self.entries
+                .first()
+                .is_some_and(|e| e.name == ".." && e.is_dir),
+        );
+        self.entries[skip..].sort_by(|a, b| entry_cmp(field, ascending, a, b));
+        self.selected = selected.and_then(|e| self.entries.iter().position(|x| *x == e));
     }
 
     /// Activate entry `i`: a directory (or `..`) navigates and returns
@@ -174,13 +259,89 @@ mod tests {
     }
 
     #[test]
-    fn lists_sorted_with_dirs_first_and_no_dotfiles() {
+    fn lists_entries_with_sizes_and_no_dotfiles() {
         let d = temp_dir("list");
         let p = FilePicker::new(d.clone());
-        let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["..", "sub", "A.txt", "b.txt"]);
-        assert!(p.entries[1].is_dir);
-        assert!(!p.entries[2].is_dir);
+        // Default is unsorted (raw directory order): compare as a set.
+        let mut names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["..", "A.txt", "b.txt", "sub"]);
+        assert_eq!(p.sort_field, None);
+        let size = |n: &str| p.entries.iter().find(|e| e.name == n).unwrap().size;
+        assert_eq!(size("b.txt"), 1);
+        assert_eq!(size("A.txt"), 1);
+        assert!(p.entries.iter().find(|e| e.name == "sub").unwrap().is_dir);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn sorts_by_name_and_size_on_request() {
+        let d = temp_dir("sort");
+        std::fs::write(d.join("big.txt"), "0123456789").unwrap();
+        std::fs::write(d.join("mid.txt"), "012345").unwrap();
+        std::fs::write(d.join("small.txt"), "012").unwrap();
+        let mut p = FilePicker::new(d.clone());
+        let names = |p: &FilePicker| p.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        // By name: directories first, then alphabetical(.. pinned).
+        p.set_sort(SortField::Name);
+        assert_eq!(
+            names(&p),
+            vec![
+                "..",
+                "sub",
+                "A.txt",
+                "b.txt",
+                "big.txt",
+                "mid.txt",
+                "small.txt"
+            ]
+        );
+        // Same column again flips direction (dirs still first).
+        p.set_sort(SortField::Name);
+        assert_eq!(
+            names(&p),
+            vec![
+                "..",
+                "sub",
+                "small.txt",
+                "mid.txt",
+                "big.txt",
+                "b.txt",
+                "A.txt"
+            ]
+        );
+        // By size ascending; the selection follows its entry.
+        let big = p.entries.iter().position(|e| e.name == "big.txt").unwrap();
+        p.selected = Some(big);
+        p.set_sort(SortField::Size);
+        assert_eq!(
+            names(&p),
+            vec![
+                "..",
+                "sub",
+                "A.txt",
+                "b.txt",
+                "small.txt",
+                "mid.txt",
+                "big.txt"
+            ]
+        );
+        assert_eq!(p.entries[p.selected.unwrap()].name, "big.txt");
+        // Size again: descending, largest first.
+        p.set_sort(SortField::Size);
+        assert_eq!(
+            names(&p),
+            vec![
+                "..",
+                "sub",
+                "big.txt",
+                "mid.txt",
+                "small.txt",
+                "A.txt",
+                "b.txt"
+            ]
+        );
+        assert_eq!(p.entries[p.selected.unwrap()].name, "big.txt");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -188,8 +349,9 @@ mod tests {
     fn activate_navigates_dirs_and_returns_files() {
         let d = temp_dir("act");
         let mut p = FilePicker::new(d.clone());
-        // "sub" is the first real entry after "..".
-        assert_eq!(p.activate(1), None);
+        // The "sub" directory (wherever the unsorted order puts it).
+        let i = p.entries.iter().position(|e| e.name == "sub").unwrap();
+        assert_eq!(p.activate(i), None);
         assert_eq!(p.dir, d.join("sub"));
         // ".." goes back up.
         assert_eq!(p.activate(0), None);

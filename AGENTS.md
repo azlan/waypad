@@ -154,9 +154,11 @@ status bar (Ln, Col | Sel | lines | encoding | line ending | "Modified")
 - Clipboard through `wl_data_device` (`text/plain;charset=utf-8`,
   fallbacks text/plain, UTF8_STRING, STRING).
 - File dialogs are in-app (`waypad-core::filepicker` model +
-  `draw_file_picker`): a minimal browser with a directory list, a
-  name field and wheel scrolling, drawn with the toolkit's `dialog()`
-  frame. No portal/GTK dependency - the release binary stays small.
+  `draw_file_picker`): a minimal browser with a directory list
+  (name + size columns, unsorted by default; clicking the Name or
+  Size header sorts, again flips direction), a name field and wheel
+  scrolling, drawn with the toolkit's `dialog()` frame. No
+  portal/GTK dependency - the release binary stays small.
 
 ## Build / test / run
 

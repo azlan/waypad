@@ -4804,6 +4804,25 @@ fn menu_action(path: &[String]) -> Option<Action> {
 
 // ---------------------------------------------------------------- dialogs
 
+/// Human-readable file size for the picker list ("936 B", "1.2K",
+/// "65K", "2.0M"). Binary units, at most one decimal.
+fn format_size(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else if v >= 100.0 || v.fract() == 0.0 {
+        format!("{v:.0}{}", UNITS[u])
+    } else {
+        format!("{v:.1}{}", UNITS[u])
+    }
+}
+
 /// In-app file browser (open / save as / save a copy). Uses the
 /// toolkit's dialog frame; the list is a clipped, wheel-scrollable
 /// column of rows.
@@ -4837,11 +4856,64 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         12.0,
         ui.st.palette.text_dim,
     );
+    // Column headers: clicking Name or Size sorts by that column,
+    // clicking the active column again flips the direction. With
+    // nothing chosen the list keeps the raw directory order.
+    let header_h = 18.0;
+    let header = Rect::new(content.x, content.y + 20.0, content.w, header_h);
+    let size_col_w = 92.0;
+    let name_head = Rect::new(header.x, header.y, header.w - size_col_w, header_h);
+    let size_head = Rect::new(header.right() - size_col_w, header.y, size_col_w, header_h);
+    let mut sort_click = None;
+    for (field, rect, label) in [
+        (waypad_core::filepicker::SortField::Name, name_head, "Name"),
+        (waypad_core::filepicker::SortField::Size, size_head, "Size"),
+    ] {
+        let active = picker.sort_field == Some(field);
+        let (kind, fg) = if active {
+            (FontKind::SansBold, ui.st.palette.text)
+        } else {
+            (FontKind::Sans, ui.st.palette.text_dim)
+        };
+        let tw = ui.measure(label, kind, 12.0);
+        let tx = if field == waypad_core::filepicker::SortField::Size {
+            rect.right() - 8.0 - tw
+        } else {
+            rect.x + 10.0
+        };
+        ui.text(tx, ui.line_top(rect, 12.0), label, kind, 12.0, fg);
+        if active {
+            // Small triangle past the label. Drawn as a path: the
+            // ▲/▼ glyphs are missing from some toy-font faces.
+            let cx = tx + tw + 6.0;
+            let cy = rect.y + rect.h / 2.0;
+            let (apex, base) = if picker.sort_ascending {
+                (cy - 3.0, cy + 3.0)
+            } else {
+                (cy + 3.0, cy - 3.0)
+            };
+            ui.ctx.set_source_rgb(fg.0, fg.1, fg.2);
+            ui.ctx.move_to(cx, apex);
+            ui.ctx.line_to(cx - 4.0, base);
+            ui.ctx.line_to(cx + 4.0, base);
+            ui.ctx.close_path();
+            let _ = ui.ctx.fill();
+        }
+        if ui.pressed(&format!("fp-sort-{label}"), rect) {
+            sort_click = Some(field);
+        }
+    }
+    ui.hline(
+        header.x,
+        header.right(),
+        header.bottom() - 0.5,
+        ui.st.palette.border,
+    );
     let list = Rect::new(
-        content.x,
-        content.y + 20.0,
+        header.x,
+        header.bottom() + 4.0,
         content.w,
-        (content.h - 20.0 - 72.0).max(40.0),
+        (content.h - 20.0 - header_h - 4.0 - 72.0).max(40.0),
     );
     ui.fill_rrect(list, 4.0, ui.st.palette.field_bg);
     ui.stroke_rrect(list, 4.0, ui.st.palette.border, 1.0);
@@ -4869,11 +4941,25 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         } else if ui.hovered(rr) {
             ui.fill_rrect(rr, 3.0, ui.st.palette.button_hover);
         }
-        let label = if e.is_dir {
+        let mut label = if e.is_dir {
             format!("{}/", e.name)
         } else {
             e.name.clone()
         };
+        let size_s = if e.is_dir {
+            String::new()
+        } else {
+            format_size(e.size)
+        };
+        let size_w = ui.measure(&size_s, FontKind::Sans, 12.0);
+        // Keep the name clear of the size column.
+        let max_w = rr.w - 16.0 - size_w - 6.0;
+        if ui.measure(&label, FontKind::Sans, 13.0) > max_w {
+            while label.len() > 1 && ui.measure(&label, FontKind::Sans, 13.0) > max_w {
+                label.pop();
+            }
+            label.push('…');
+        }
         let fg = if sel {
             ui.st.palette.on_accent
         } else {
@@ -4887,6 +4973,16 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
             13.0,
             fg,
         );
+        if !size_s.is_empty() {
+            ui.text(
+                rr.right() - 8.0 - size_w,
+                ui.line_top(rr, 12.0),
+                &size_s,
+                FontKind::Sans,
+                12.0,
+                fg,
+            );
+        }
         if ui.pressed(&format!("fp-row-{i}"), rr) {
             clicked = Some(i);
         }
@@ -4922,6 +5018,11 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
                 };
             }
         }
+    }
+    // Applied after the row click above: sorting reorders entries,
+    // so the clicked index must be consumed first.
+    if let Some(field) = sort_click {
+        picker.set_sort(field);
     }
     let fr = Rect::new(
         content.x + 84.0,
@@ -6141,6 +6242,17 @@ mod tests {
             app.draw_frame(&ctx, 800.0, 600.0);
         }
         assert!(app.dialog.is_some(), "picker stays open");
+        // Sorted state: clicking the Size header shows the arrow.
+        // (Sort applies after the click's frame; the follow-up frame
+        // that the app loop draws next is the one captured here.)
+        app.ui.on_press(PICKER_SORT_SIZE.0, PICKER_SORT_SIZE.1);
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 600.0);
+            app.draw_frame(&ctx, 800.0, 600.0);
+        }
+        let mut f = std::fs::File::create("/tmp/waypad-filepicker-sorted.png").unwrap();
+        surf.write_to_png(&mut f).unwrap();
         // The save flavour draws too (target tab, prefilled name).
         app.open_save_dialog(0, 0, FileMode::SaveAs);
         {
@@ -6173,9 +6285,12 @@ mod tests {
     }
 
     // Picker geometry at 800x600 (560x480 dialog centred): the
-    // "hello.txt" row (entry 1, after "..") and the Open button.
-    const PICKER_ROW: (f64, f64) = (400.0, 149.0);
+    // "hello.txt" row (entry 1, after ".."), the Open button, and
+    // the Name/Size header centres.
+    const PICKER_ROW: (f64, f64) = (400.0, 171.0);
     const PICKER_OPEN: (f64, f64) = (538.0, 511.0);
+    const PICKER_SORT_NAME: (f64, f64) = (300.0, 127.0);
+    const PICKER_SORT_SIZE: (f64, f64) = (622.0, 127.0);
 
     #[test]
     fn picker_single_click_selects_double_click_opens() {
@@ -6242,6 +6357,43 @@ mod tests {
         app.draw_frame(&ctx, 800.0, 600.0);
         assert!(!app.dirty, "a quiet frame must not schedule another");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_sort_headers_toggle_sort_mode() {
+        use waypad_core::filepicker::SortField;
+        let (mut app, dir) = picker_test_app("sorthead");
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let sort_state = |app: &App| match &app.dialog {
+            Some(Dialog::FilePicker { picker, .. }) => (picker.sort_field, picker.sort_ascending),
+            _ => panic!("picker should be open"),
+        };
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(sort_state(&app), (None, true), "unsorted by default");
+        app.ui.on_press(PICKER_SORT_SIZE.0, PICKER_SORT_SIZE.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(sort_state(&app), (Some(SortField::Size), true));
+        app.ui.on_press(PICKER_SORT_SIZE.0, PICKER_SORT_SIZE.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(sort_state(&app), (Some(SortField::Size), false));
+        app.ui.on_press(PICKER_SORT_NAME.0, PICKER_SORT_NAME.1);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(sort_state(&app), (Some(SortField::Name), true));
+        assert!(app.dialog.is_some(), "sorting keeps the picker open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_size_scales_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(936), "936 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1K");
+        assert_eq!(format_size(1536), "1.5K");
+        assert_eq!(format_size(65_400), "63.9K");
+        assert_eq!(format_size(1_048_576), "1M");
+        assert_eq!(format_size(2_500_000), "2.4M");
     }
 
     #[test]
