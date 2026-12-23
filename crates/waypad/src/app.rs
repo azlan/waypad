@@ -3856,8 +3856,8 @@ impl App {
             (ToolIcon::Redo, "Redo", Action::Redo, can_redo),
             (ToolIcon::Find, "Find", Action::Find, true),
             (ToolIcon::Replace, "Replace", Action::Replace, true),
-            (ToolIcon::ZoomIn, "Zoom In", Action::ZoomIn, true),
             (ToolIcon::ZoomOut, "Zoom Out", Action::ZoomOut, true),
+            (ToolIcon::ZoomIn, "Zoom In", Action::ZoomIn, true),
             (ToolIcon::Wrap, "Word Wrap", Action::ToggleWordWrap, true),
             (ToolIcon::SplitH, "Split Right", Action::SplitRow, true),
             (ToolIcon::SplitV, "Split Down", Action::SplitColumn, true),
@@ -4141,8 +4141,14 @@ fn draw_tool_icon(ui: &Ui, icon: ToolIcon, r: Rect, rgb: crate::ui::Rgb) {
             ctx.line_to(cx + 6.5, cy + 6.5);
             let _ = ctx.stroke();
             if icon == ToolIcon::Replace {
+                // A small right arrow inside the glass: "search and
+                // replace", clearly not a zoom-out minus.
                 ctx.move_to(cx - 4.0, cy - 1.0);
-                ctx.line_to(cx + 2.0, cy - 1.0);
+                ctx.line_to(cx + 1.5, cy - 1.0);
+                ctx.move_to(cx - 1.0, cy - 3.0);
+                ctx.line_to(cx + 1.5, cy - 1.0);
+                ctx.move_to(cx - 1.0, cy + 1.0);
+                ctx.line_to(cx + 1.5, cy - 1.0);
                 let _ = ctx.stroke();
             }
         }
