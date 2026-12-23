@@ -1376,6 +1376,35 @@ impl App {
         self.dialog.is_some()
     }
 
+    /// Word-wrap visual up/down for every cursor of the active
+    /// tab. Returns false when there is a single cursor (the
+    /// caller's primary-only path handles it) or when any cursor
+    /// has no visual target (caller falls back to logical moves).
+    fn wrap_move_cursors(&mut self, up: bool, shift: bool) -> bool {
+        let Some(pane) = self.panes.get_mut(self.active_pane) else {
+            return false;
+        };
+        if pane.tabs.is_empty() {
+            return false;
+        }
+        let tw = self.settings.tab_width;
+        let tab = &mut pane.tabs[pane.active];
+        let carets = tab.doc(&self.docs).all_carets();
+        if carets.len() <= 1 {
+            return false;
+        }
+        let mut targets = Vec::with_capacity(carets.len());
+        for c in &carets {
+            match tab.wrap.visual_move_cached(tab.doc(&self.docs), *c, up, tw) {
+                Some(t) => targets.push(t),
+                None => return false,
+            }
+        }
+        tab.doc_mut(&mut self.docs)
+            .apply_cursor_targets(&targets, shift);
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn on_key(
         &mut self,
@@ -1532,6 +1561,18 @@ impl App {
             self.chord = Some(KEY_k);
             return;
         }
+        // Ctrl+D selects the word, then adds occurrences one by
+        // one (Sublime style; add_next_occurrence). Ctrl+Shift+D
+        // duplicates the line, as the menu advertises. Placed
+        // after the chord block so Ctrl+K Ctrl+D still skips.
+        if ctrl && sym == KEY_d {
+            self.exec_action(if shift {
+                Action::DuplicateLine
+            } else {
+                Action::NextOccurrence
+            });
+            return;
+        }
         if ctrl && alt && (sym == KEY_Up || sym == KEY_Down) {
             let line = self.active_doc().map(|d| d.caret.line).unwrap_or(0);
             let col = self.active_doc().map(|d| d.caret.col).unwrap_or(0);
@@ -1580,8 +1621,15 @@ impl App {
             return;
         }
         // Wrapped lines: up/down move by visual row, keeping the
-        // column inside the row.
+        // column inside the row. With several cursors every
+        // cursor moves visually (falling back to logical
+        // movement when one has no visual target).
         if self.settings.word_wrap && !ctrl && (sym == KEY_Up || sym == KEY_Down) {
+            if self.wrap_move_cursors(sym == KEY_Up, shift) {
+                self.pending_ensure = true;
+                self.reset_blink();
+                return;
+            }
             let Some(pane) = self.panes.get_mut(self.active_pane) else {
                 return;
             };
@@ -6582,6 +6630,64 @@ mod tests {
         assert_eq!(format_size(65_400), "63.9K");
         assert_eq!(format_size(1_048_576), "1M");
         assert_eq!(format_size(2_500_000), "2.4M");
+    }
+
+    #[test]
+    fn ctrl_d_action_selects_word_then_adds_occurrences() {
+        let store = temp_store("ctrld");
+        let mut app = App::new(store, false, true, &[]);
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.insert("foo bar foo baz foo");
+            doc.set_caret(Pos::new(0, 1), false);
+        }
+        // First press: word selected, still one cursor.
+        app.exec_action(Action::NextOccurrence);
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.cursor_count(), 1);
+        assert_eq!(
+            doc.selection_range(),
+            Some((Pos::new(0, 0), Pos::new(0, 3)))
+        );
+        // Following presses add one occurrence each.
+        app.exec_action(Action::NextOccurrence);
+        assert_eq!(app.active_doc().unwrap().cursor_count(), 2);
+        app.exec_action(Action::NextOccurrence);
+        assert_eq!(app.active_doc().unwrap().cursor_count(), 3);
+        app.exec_action(Action::NextOccurrence);
+        assert_eq!(app.active_doc().unwrap().cursor_count(), 3, "no fourth foo");
+    }
+
+    #[test]
+    fn wrap_arrows_move_all_cursors() {
+        let store = temp_store("wrapmove");
+        let mut app = App::new(store, false, true, &[]);
+        app.settings.word_wrap = true;
+        app.active_doc_mut().unwrap().insert(&"word ".repeat(60));
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 400).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 400.0);
+        }
+        {
+            let doc = app.active_doc_mut().unwrap();
+            doc.set_caret(Pos::new(0, 5), false);
+            doc.add_cursor(Pos::new(0, 10), None);
+        }
+        assert!(
+            app.wrap_move_cursors(false, false),
+            "both cursors move visually"
+        );
+        let carets = app.active_doc().unwrap().all_carets();
+        assert_eq!(carets.len(), 2);
+        assert!(
+            carets[0].col > 5 && carets[1].col > 10,
+            "moved down a visual row: {carets:?}"
+        );
+        assert_ne!(carets[0], carets[1]);
+        // Shift extends every cursor's selection.
+        assert!(app.wrap_move_cursors(false, true));
+        assert_eq!(app.active_doc().unwrap().all_selections().len(), 2);
     }
 
     #[test]

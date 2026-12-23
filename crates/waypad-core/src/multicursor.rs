@@ -16,6 +16,9 @@ use crate::document::{Document, Edit};
 pub struct Cursor {
     pub caret: Pos,
     pub anchor: Option<Pos>,
+    /// Preferred column for vertical movement (mirrors the
+    /// primary cursor's goal column).
+    pub goal: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +39,7 @@ impl Document {
         let mut out = vec![Cursor {
             caret: self.caret,
             anchor: self.anchor,
+            goal: self.goal_col,
         }];
         out.extend(self.extra_cursors.iter().copied());
         out
@@ -83,7 +87,11 @@ impl Document {
         if caret == self.caret || self.extra_cursors.iter().any(|c| c.caret == caret) {
             return;
         }
-        self.extra_cursors.push(Cursor { caret, anchor });
+        self.extra_cursors.push(Cursor {
+            caret,
+            anchor,
+            goal: None,
+        });
         self.mergeable = false;
     }
 
@@ -108,6 +116,7 @@ impl Document {
                 self.extra_cursors.push(Cursor {
                     caret: b,
                     anchor: Some(a),
+                    goal: None,
                 });
             }
         }
@@ -184,6 +193,7 @@ impl Document {
                 extras.push(Cursor {
                     caret,
                     anchor: None,
+                    goal: None,
                 });
             }
         }
@@ -230,21 +240,74 @@ impl Document {
         }
     }
 
-    /// Escape: back to a single cursor.
+    /// Escape: back to a single cursor with no selection (just
+    /// the blinking caret), like Sublime Text cancelling the
+    /// multi-selection.
     pub fn collapse_cursors(&mut self) {
         self.extra_cursors.clear();
+        self.anchor = None;
         self.multi_pattern = None;
         self.multi_skip = None;
     }
 
-    /// Ctrl+D: select the word, then each press adds the next
-    /// occurrence of the current selection as another cursor.
+    /// Move every cursor to a computed target (word-wrap visual
+    /// movement computes targets per cursor in the frontend):
+    /// `targets[0]` is the primary, the rest follow `all_cursors`
+    /// order. Without `select` each cursor's selection clears;
+    /// with it, a missing anchor starts at the old caret.
+    /// Cursors landing on an earlier caret are dropped.
+    pub fn apply_cursor_targets(&mut self, targets: &[Pos], select: bool) {
+        if let Some(&t) = targets.first() {
+            if select {
+                if self.anchor.is_none() {
+                    self.anchor = Some(self.caret);
+                }
+            } else {
+                self.anchor = None;
+            }
+            self.caret = t;
+        }
+        self.goal_col = None;
+        let mut seen = vec![self.caret];
+        let mut kept = Vec::new();
+        for (cur, &t) in self.extra_cursors.iter_mut().zip(targets.iter().skip(1)) {
+            if select {
+                if cur.anchor.is_none() {
+                    cur.anchor = Some(cur.caret);
+                }
+            } else {
+                cur.anchor = None;
+            }
+            cur.caret = t;
+            cur.goal = None;
+            if !seen.contains(&t) {
+                seen.push(t);
+                kept.push(*cur);
+            }
+        }
+        self.extra_cursors = kept;
+        self.mergeable = false;
+    }
+
+    /// Ctrl+D, Sublime style: with no selection and no active
+    /// pattern, the first press only selects the word at the
+    /// caret. Each following press adds the next occurrence of
+    /// the pattern as another cursor.
     pub fn add_next_occurrence(&mut self) -> bool {
         let pattern = match self.multi_pattern.clone() {
             Some(p) => p,
             None => {
                 if self.selection_range().is_none() {
+                    // First press: select the word, nothing more.
                     self.select_word_at(self.caret);
+                    let Some(p) = self.selected_text() else {
+                        return false;
+                    };
+                    if p.is_empty() || p.contains('\n') {
+                        return false;
+                    }
+                    self.multi_pattern = Some(p);
+                    return true;
                 }
                 let Some(p) = self.selected_text() else {
                     return false;
@@ -313,6 +376,7 @@ impl Document {
             .map(|(a, b)| Cursor {
                 caret: *b,
                 anchor: Some(*a),
+                goal: None,
             })
             .collect();
         self.mergeable = false;
@@ -401,6 +465,7 @@ impl Document {
                 extras.push(Cursor {
                     caret,
                     anchor: None,
+                    goal: None,
                 });
             }
         }
@@ -468,9 +533,13 @@ mod tests {
     fn next_occurrence_selects_and_adds() {
         let mut d = Document::from_text("t", "foo foo foo", None);
         d.set_caret(p(0, 1), false);
+        // First press only selects the word (Sublime style).
+        assert!(d.add_next_occurrence());
+        assert_eq!(d.cursor_count(), 1);
+        assert_eq!(d.selection_range(), Some((p(0, 0), p(0, 3))));
+        // Each following press adds the next occurrence.
         assert!(d.add_next_occurrence());
         assert_eq!(d.cursor_count(), 2);
-        assert_eq!(d.selection_range(), Some((p(0, 0), p(0, 3))));
         assert!(d.add_next_occurrence());
         assert_eq!(d.cursor_count(), 3);
         // No fourth occurrence.
@@ -531,7 +600,8 @@ mod tests {
     fn skip_occurrence_chord() {
         let mut d = Document::from_text("t", "foo foo foo foo", None);
         d.set_caret(p(0, 1), false);
-        assert!(d.add_next_occurrence()); // foo1 + foo2
+        assert!(d.add_next_occurrence()); // selects foo1
+        assert!(d.add_next_occurrence()); // foo2 added
         assert_eq!(d.cursor_count(), 2);
         assert!(d.skip_next_occurrence()); // foo3 skipped
         assert!(d.add_next_occurrence()); // foo4 added
@@ -568,8 +638,9 @@ mod tests {
     fn soft_undo_removes_last_cursor() {
         let mut d = Document::from_text("t", "foo foo foo", None);
         d.set_caret(p(0, 1), false);
-        assert!(d.add_next_occurrence());
-        assert!(d.add_next_occurrence());
+        assert!(d.add_next_occurrence()); // word selected
+        assert!(d.add_next_occurrence()); // second occurrence added
+        assert!(d.add_next_occurrence()); // third added
         assert_eq!(d.cursor_count(), 3);
         let last = d.extra_cursors.last().unwrap().caret;
         assert!(d.soft_undo_cursor());
@@ -584,10 +655,49 @@ mod tests {
     fn collapse_cursors_op() {
         let mut d = Document::from_text("t", "a\nb", None);
         d.add_cursor(p(1, 0), None);
+        d.anchor = Some(p(0, 0));
+        d.caret = p(0, 1);
         assert_eq!(d.cursor_count(), 2);
         d.collapse_cursors();
         assert_eq!(d.cursor_count(), 1);
-        assert_eq!(d.caret, p(0, 0));
+        // No selection left: just the blinking caret.
+        assert_eq!(d.caret, p(0, 1));
+        assert_eq!(d.anchor, None);
+        assert_eq!(d.selection_range(), None);
+    }
+
+    #[test]
+    fn arrows_move_all_cursors() {
+        use crate::document::Movement;
+        let mut d = Document::from_text("t", "aa bb\ncc dd\nee ff", None);
+        d.set_caret(p(0, 0), false);
+        d.add_cursor(p(1, 3), None);
+        d.add_cursor(p(2, 1), None);
+        // Right: every cursor advances.
+        d.move_caret(Movement::Right, false, 1);
+        assert_eq!(d.all_carets(), vec![p(0, 1), p(1, 4), p(2, 2)]);
+        // Down: every cursor wraps to the next line, goal columns kept.
+        d.move_caret(Movement::Down, false, 1);
+        assert_eq!(d.all_carets(), vec![p(1, 1), p(2, 4), p(2, 2)]);
+        // Shift+Right extends every selection.
+        d.move_caret(Movement::Right, true, 1);
+        assert_eq!(d.all_selections().len(), 3);
+        // Plain Left collapses each selection to its start.
+        d.move_caret(Movement::Left, false, 1);
+        assert_eq!(d.all_selections().len(), 0);
+        assert_eq!(d.all_carets(), vec![p(1, 1), p(2, 4), p(2, 2)]);
+    }
+
+    #[test]
+    fn move_dedupes_cursors_clamped_at_line_end() {
+        use crate::document::Movement;
+        let mut d = Document::from_text("t", "aa bb", None);
+        d.set_caret(p(0, 5), false);
+        d.add_cursor(p(0, 4), None);
+        // Both clamp at the line end: the secondary merges away.
+        d.move_caret(Movement::Right, false, 1);
+        assert_eq!(d.cursor_count(), 1);
+        assert_eq!(d.caret, p(0, 5));
     }
 
     #[test]

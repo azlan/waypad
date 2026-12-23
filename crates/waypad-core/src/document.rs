@@ -342,7 +342,7 @@ pub struct Document {
     /// Set when the file on disk had mixed line endings at load.
     pub mixed_endings: Option<LineEndingInfo>,
     /// Preferred column kept by vertical movement.
-    goal_col: Option<usize>,
+    pub(crate) goal_col: Option<usize>,
     undo: Vec<UndoStep>,
     redo: Vec<UndoStep>,
     /// The last step can absorb the next contiguous typing/deleting.
@@ -721,6 +721,9 @@ impl Document {
     // ---- caret movement ----
 
     pub fn set_caret(&mut self, pos: Pos, select: bool) {
+        if self.cursor_count() == 1 {
+            self.multi_pattern = None;
+        }
         let pos = self.buffer.clamp(pos);
         if select {
             if self.anchor.is_none() {
@@ -734,17 +737,28 @@ impl Document {
         self.mergeable = false;
     }
 
-    pub fn move_caret(&mut self, m: Movement, select: bool, page_lines: usize) {
-        let old = self.caret;
-        // Collapse an existing selection first when not extending.
+    /// One cursor's movement step, shared by the primary cursor
+    /// and every secondary cursor (arrows move them all).
+    fn step_pos(
+        &self,
+        caret: Pos,
+        anchor: Option<Pos>,
+        goal_in: Option<usize>,
+        m: Movement,
+        select: bool,
+        page_lines: usize,
+    ) -> (Pos, Option<Pos>, Option<usize>) {
+        let old = caret;
+        let sel = anchor
+            .filter(|a| *a != caret)
+            .map(|a| (a.min(caret), a.max(caret)));
         if !select {
-            if let Some((lo, hi)) = self.selection_range() {
-                self.caret = match m {
+            if let Some((lo, hi)) = sel {
+                let collapsed = match m {
                     Movement::Left | Movement::WordLeft | Movement::Home | Movement::DocStart => lo,
                     Movement::Right | Movement::WordRight | Movement::End | Movement::DocEnd => hi,
                     _ => old,
                 };
-                self.anchor = None;
                 if matches!(
                     m,
                     Movement::Left
@@ -756,32 +770,48 @@ impl Document {
                         | Movement::DocStart
                         | Movement::DocEnd
                 ) {
-                    self.goal_col = None;
-                    self.mergeable = false;
-                    return;
+                    return (collapsed, None, None);
                 }
             }
         }
-        let line_len = self.buffer.line_len(self.caret.line);
+        let (next, goal_out) = self.step_move(old, goal_in, m, page_lines);
+        let next_anchor = if select {
+            Some(anchor.unwrap_or(old))
+        } else {
+            None
+        };
+        (next, next_anchor, goal_out)
+    }
+
+    /// The movement itself for one caret (no selection logic).
+    fn step_move(
+        &self,
+        caret: Pos,
+        goal_in: Option<usize>,
+        m: Movement,
+        page_lines: usize,
+    ) -> (Pos, Option<usize>) {
+        let line_len = self.buffer.line_len(caret.line);
+        let mut goal = goal_in;
         let next = match m {
-            Movement::Left => self.buffer.prev_pos(self.caret),
-            Movement::Right => self.buffer.next_pos(self.caret),
-            Movement::WordLeft => self.buffer.word_left(self.caret),
-            Movement::WordRight => self.buffer.word_right(self.caret),
+            Movement::Left => self.buffer.prev_pos(caret),
+            Movement::Right => self.buffer.next_pos(caret),
+            Movement::WordLeft => self.buffer.word_left(caret),
+            Movement::WordRight => self.buffer.word_right(caret),
             Movement::Home => {
-                let line = self.buffer.line(self.caret.line);
+                let line = self.buffer.line(caret.line);
                 let first = line.chars().position(|c| !c.is_whitespace()).unwrap_or(0);
-                if self.caret.col == first {
-                    Pos::new(self.caret.line, 0)
+                if caret.col == first {
+                    Pos::new(caret.line, 0)
                 } else {
-                    Pos::new(self.caret.line, first)
+                    Pos::new(caret.line, first)
                 }
             }
-            Movement::End => Pos::new(self.caret.line, line_len),
+            Movement::End => Pos::new(caret.line, line_len),
             Movement::DocStart => Pos::new(0, 0),
             Movement::DocEnd => self.buffer.doc_end(),
             Movement::Up | Movement::Down | Movement::PageUp | Movement::PageDown => {
-                let goal = self.goal_col.unwrap_or(self.caret.col);
+                let g = goal_in.unwrap_or(caret.col);
                 let delta: isize = match m {
                     Movement::Up => -1,
                     Movement::Down => 1,
@@ -789,9 +819,9 @@ impl Document {
                     _ => page_lines.max(1) as isize,
                 };
                 let max_line = self.buffer.line_count() as isize - 1;
-                let line = (self.caret.line as isize + delta).clamp(0, max_line) as usize;
-                let col = goal.min(self.buffer.line_len(line));
-                self.goal_col = Some(goal);
+                let line = (caret.line as isize + delta).clamp(0, max_line) as usize;
+                let col = g.min(self.buffer.line_len(line));
+                goal = Some(g);
                 Pos::new(line, col)
             }
         };
@@ -799,22 +829,51 @@ impl Document {
             m,
             Movement::Up | Movement::Down | Movement::PageUp | Movement::PageDown
         ) {
-            // goal_col already set above
+            (next, goal)
         } else {
-            self.goal_col = None;
+            (next, None)
         }
-        if select {
-            if self.anchor.is_none() {
-                self.anchor = Some(old);
+    }
+
+    pub fn move_caret(&mut self, m: Movement, select: bool, page_lines: usize) {
+        if self.cursor_count() == 1 {
+            // Moving the only cursor starts a fresh Ctrl+D word
+            // context (Sublime re-selects the word at the new spot).
+            self.multi_pattern = None;
+        }
+        let (caret, anchor, goal) = self.step_pos(
+            self.caret,
+            self.anchor,
+            self.goal_col,
+            m,
+            select,
+            page_lines,
+        );
+        self.caret = caret;
+        self.anchor = anchor;
+        self.goal_col = goal;
+        if !self.extra_cursors.is_empty() {
+            let extras = std::mem::take(&mut self.extra_cursors);
+            let mut seen = vec![self.caret];
+            let mut kept = Vec::with_capacity(extras.len());
+            for cur in extras {
+                let (c, a, g) =
+                    self.step_pos(cur.caret, cur.anchor, cur.goal, m, select, page_lines);
+                if seen.contains(&c) {
+                    continue;
+                }
+                seen.push(c);
+                kept.push(crate::multicursor::Cursor {
+                    caret: c,
+                    anchor: a,
+                    goal: g,
+                });
             }
-        } else {
-            self.anchor = None;
+            self.extra_cursors = kept;
         }
-        self.caret = next;
         self.mergeable = false;
     }
 
-    /// Caret position for a click, preserving a selection when asked.
     pub fn click_caret(&mut self, pos: Pos, select: bool) {
         self.set_caret(pos, select);
     }
@@ -823,19 +882,23 @@ impl Document {
 
     pub fn insert(&mut self, text: &str) {
         if !text.is_empty() {
+            self.multi_pattern = None;
             self.edit_all(crate::multicursor::EditKind::Insert(text));
         }
     }
 
     pub fn delete_selection(&mut self) -> bool {
+        self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::DeleteSelection)
     }
 
     pub fn backspace(&mut self) -> bool {
+        self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::Backspace)
     }
 
     pub fn delete_forward(&mut self) -> bool {
+        self.multi_pattern = None;
         self.edit_all(crate::multicursor::EditKind::DeleteForward)
     }
 
