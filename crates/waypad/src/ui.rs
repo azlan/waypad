@@ -154,7 +154,9 @@ pub struct UiState {
     pub active: Option<String>,
     pub wheel: i64,
     pub wheel_x: i64,
-    /// Fractional horizontal-axis accumulator (smooth scroll).
+    /// Fractional wheel-axis accumulators (smooth scroll): a touchpad
+    /// sends many sub-step deltas, which only move once they add up.
+    pub wheel_y_acc: f64,
     pub wheel_x_acc: f64,
     pub keys: VecDeque<KeyEv>,
     pub focus: Option<String>,
@@ -211,6 +213,10 @@ impl UiState {
     pub fn on_press(&mut self, x: f64, y: f64) {
         self.press = Some((x, y));
         self.press_claimed = false;
+        // A new press starts a new gesture: a widget left active by a
+        // press whose release happened elsewhere must not fire when a
+        // later release lands on it.
+        self.active = None;
         self.pointer = (x, y);
     }
     pub fn on_release(&mut self, x: f64, y: f64) {
@@ -377,6 +383,11 @@ impl<'a> Ui<'a> {
     }
 
     pub fn end_frame(&mut self) {
+        if self.st.release.is_some() {
+            // Every widget had its chance to see the release this
+            // frame: the press gesture is over either way.
+            self.st.active = None;
+        }
         self.st.press = None;
         self.st.right_press = None;
         self.st.middle_press = None;
@@ -1001,6 +1012,16 @@ impl<'a> Ui<'a> {
     ) -> FieldOutcome {
         use xkbcommon::xkb::keysyms::*;
         self.st.text_rects.push(r);
+        // The stored cursor/anchor may not be on a char boundary: a
+        // caller can pass a length in the wrong unit (`focus_field` takes
+        // bytes) and the value can be rewritten under the cursor (the
+        // file picker's row click). Every slice below assumes a boundary.
+        if let Some(st) = self.st.fields.get_mut(id) {
+            st.cursor = floor_char_boundary(value, st.cursor);
+            if let Some(a) = st.anchor {
+                st.anchor = Some(floor_char_boundary(value, a));
+            }
+        }
         if enabled {
             self.claim_press(id, r);
             if self.st.active.as_deref() == Some(id) {
@@ -1066,7 +1087,9 @@ impl<'a> Ui<'a> {
         }
 
         let mut outcome = FieldOutcome::None;
-        if focused {
+        if focused && !self.st.modal {
+            // A field under a modal dialog must not eat its keys (the
+            // find bar stays focused while About/Message dialogs open).
             // Extract app-delivered paste text before borrowing st.
             let paste_text = if self
                 .st
@@ -2012,6 +2035,15 @@ fn prev_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+/// Largest char boundary `<= idx` (clamped to the string's length).
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 fn next_char_boundary(s: &str, idx: usize) -> usize {
     if idx >= s.len() {
         return s.len();
@@ -2027,4 +2059,66 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
 pub mod keys {
     pub const ESCAPE: u32 = 0xff1b;
     pub const RETURN: u32 = 0xff0d;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run one full frame: begin, draw through `f`, end.
+    fn frame(st: &mut UiState, mut f: impl FnMut(&mut Ui)) {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut ui = Ui::new(&ctx, st);
+        ui.begin_frame();
+        f(&mut ui);
+        ui.end_frame();
+    }
+
+    #[test]
+    fn a_release_over_a_button_does_not_fire_without_a_press_on_it() {
+        let mut st = UiState::new();
+        let r = Rect::new(10.0, 10.0, 80.0, 26.0);
+        // Press on the button, release outside.
+        st.on_press(20.0, 20.0);
+        frame(&mut st, |ui| {
+            ui.button("b", r, "B", true);
+        });
+        st.on_release(150.0, 90.0);
+        frame(&mut st, |ui| {
+            ui.button("b", r, "B", true);
+        });
+        // A press elsewhere, then a release over the button: the old
+        // press gesture is over, so this must not count as a click.
+        st.on_press(150.0, 90.0);
+        frame(&mut st, |ui| {
+            ui.button("b", r, "B", true);
+        });
+        st.on_release(20.0, 20.0);
+        let mut fired = false;
+        frame(&mut st, |ui| fired |= ui.button("b", r, "B", true));
+        assert!(!fired, "release over a button without a press on it");
+        // A real click still fires.
+        st.on_press(20.0, 20.0);
+        frame(&mut st, |ui| {
+            ui.button("b", r, "B", true);
+        });
+        st.on_release(20.0, 20.0);
+        frame(&mut st, |ui| fired |= ui.button("b", r, "B", true));
+        assert!(fired, "a press+release on the button fires");
+    }
+
+    #[test]
+    fn a_field_cursor_is_clamped_to_char_boundaries() {
+        // A caller may pass a cursor in the wrong unit (`focus_field`
+        // takes bytes) or rewrite the value under it: slicing must
+        // still land on a boundary instead of panicking.
+        let mut st = UiState::new();
+        st.focus_field("f", 2, false); // inside the 'é' (bytes 1..3)
+        let mut value = "aé".to_string();
+        frame(&mut st, |ui| {
+            ui.text_field("f", Rect::new(0.0, 0.0, 120.0, 24.0), &mut value, true);
+        });
+        assert_eq!(st.fields.get("f").unwrap().cursor, 1);
+    }
 }

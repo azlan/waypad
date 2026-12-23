@@ -886,16 +886,16 @@ pub fn draw(
     }
 
     ui.ctx.save();
-    // Clip from the editor's left edge, not the text area: the line
-    // numbers are drawn in the gutter (left of text_x) and were being
-    // clipped away. Text itself starts at text_x and only extends
-    // right, so the wider clip loses nothing.
-    ui.ctx
-        .rectangle(rect.x, rect.y, m.text_x - rect.x + m.text_w, rect.h);
+    // Clip to the text area only: the gutter (line numbers, bookmark
+    // dots) is drawn after this clip is restored, so a horizontally
+    // scrolled line can never paint over it.
+    ui.ctx.rectangle(m.text_x, rect.y, m.text_w, rect.h);
     let _ = ui.ctx.clip();
     let mut visible_max = 0usize;
+    let mut gutter_rows: Vec<(usize, f64, bool)> = Vec::new();
     for (line_i, start, end, y, show_number) in rows {
         visible_max = visible_max.max(end);
+        gutter_rows.push((line_i, y, show_number));
         let line = doc.buffer.line(line_i);
         let expanded = expand_tabs(&line, m.tab_width);
         // x is relative to the row's first column: a wrapped
@@ -1045,6 +1045,44 @@ pub fn draw(
                 }
             }
         }
+    }
+    // Carets (primary first, then the multi-cursor ones).
+    if active {
+        for cp in doc.all_carets() {
+            let line = doc.buffer.line(cp.line);
+            let expanded = expand_tabs(&line, m.tab_width);
+            let dc = display_col(&line, cp.col, m.tab_width);
+            let (row, row_start) = if style.word_wrap {
+                wrap.row_of_pos(doc, cp, m.tab_width)
+            } else {
+                (cp.line, 0)
+            };
+            let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w)
+                - x_of_display(ui, &expanded, row_start, m.font_size, m.char_w);
+            let y = rect.y + row as f64 * m.line_h - scroll;
+            // Recorded even while the caret is hidden: the blink
+            // band (snapshot + caret overlay) is built from these.
+            // Only when the caret is actually visible inside the text
+            // area, though: the overlay repaints these unclipped on top
+            // of the finished frame, so a scrolled-off caret (e.g. a
+            // secondary multi-cursor far above the view, or one scrolled
+            // left under the gutter) would otherwise be painted over the
+            // gutter/menubar.
+            if y >= rect.y && y < rect.y + rect.h && x >= m.text_x && x < rect.x + rect.w {
+                ui.st.caret_rects.push(Rect::new(x, y, 1.0, m.line_h));
+            }
+            if blink {
+                // One pixel, exactly at the insertion point: the mono
+                // font has almost no side bearing, so a wider bar would
+                // overlap the next glyph's stem.
+                ui.fill(Rect::new(x, y + 1.0, 1.0, m.line_h - 2.0), pal.text);
+            }
+        }
+    }
+    let _ = ui.ctx.restore();
+    // Gutter marks and numbers, after the text clip is gone: a
+    // horizontally scrolled line can no longer paint over them.
+    for (line_i, y, show_number) in gutter_rows {
         if show_number && bookmarks.contains(&line_i) {
             ui.ctx
                 .set_source_rgb(pal.accent.0, pal.accent.1, pal.accent.2);
@@ -1074,40 +1112,6 @@ pub fn draw(
             );
         }
     }
-    // Carets (primary first, then the multi-cursor ones).
-    if active {
-        for cp in doc.all_carets() {
-            let line = doc.buffer.line(cp.line);
-            let expanded = expand_tabs(&line, m.tab_width);
-            let dc = display_col(&line, cp.col, m.tab_width);
-            let (row, row_start) = if style.word_wrap {
-                wrap.row_of_pos(doc, cp, m.tab_width)
-            } else {
-                (cp.line, 0)
-            };
-            let x = m.text_x - scroll_x + x_of_display(ui, &expanded, dc, m.font_size, m.char_w)
-                - x_of_display(ui, &expanded, row_start, m.font_size, m.char_w);
-            let y = rect.y + row as f64 * m.line_h - scroll;
-            // Recorded even while the caret is hidden: the blink
-            // band (snapshot + caret overlay) is built from these.
-            // Only when the caret is actually inside the editor,
-            // though: the overlay repaints these unclipped on top of
-            // the finished frame, so a scrolled-off caret (e.g. a
-            // secondary multi-cursor far above the view) would
-            // otherwise be painted over the gutter/menubar.
-            if y >= rect.y && y < rect.y + rect.h && x >= m.text_x - scroll_x && x < rect.x + rect.w
-            {
-                ui.st.caret_rects.push(Rect::new(x, y, 1.0, m.line_h));
-            }
-            if blink {
-                // One pixel, exactly at the insertion point: the mono
-                // font has almost no side bearing, so a wider bar would
-                // overlap the next glyph's stem.
-                ui.fill(Rect::new(x, y + 1.0, 1.0, m.line_h - 2.0), pal.text);
-            }
-        }
-    }
-    let _ = ui.ctx.restore();
     width.set_visible_max(visible_max);
     // Overlay scrollbar (drawn above the text clip).
     let content = if style.word_wrap {
@@ -1408,23 +1412,11 @@ pub fn handle_key(
                 EditEffect::Handled
             }
             s if s == KEY_BackSpace => {
-                if doc.selection_range().is_some() {
-                    doc.delete_selection();
-                } else {
-                    let lo = doc.buffer.word_left(doc.caret);
-                    if lo < doc.caret {
-                        doc.replace_range(lo, doc.caret, "");
-                    }
-                }
+                doc.delete_word_back();
                 EditEffect::Handled
             }
             s if s == KEY_Delete => {
-                let hi = doc.buffer.word_right(doc.caret);
-                let (lo, hi) = match doc.selection_range() {
-                    Some((lo, hi)) => (lo, hi),
-                    None => (doc.caret, hi),
-                };
-                doc.replace_range(lo, hi, "");
+                doc.delete_word_forward();
                 EditEffect::Handled
             }
             _ => EditEffect::NotHandled,
@@ -1476,27 +1468,21 @@ pub fn handle_key(
                 EditEffect::Handled
             }
             s if s == KEY_Tab => {
-                if shift {
-                    // Unindent the current line by up to one tab stop.
-                    let line = doc.caret.line;
-                    let start = Pos::new(line, 0);
-                    let text = doc.buffer.line(line);
-                    let mut n = 0;
-                    for c in text.chars().take(tab_width) {
-                        if c == ' ' {
-                            n += 1;
-                        } else if c == '\t' {
-                            n += 1;
-                            break;
-                        } else {
-                            break;
-                        }
-                    }
-                    if n > 0 {
-                        doc.replace_range(start, Pos::new(line, n), "");
+                let tw = tab_width.max(1);
+                if shift || doc.selection_range().is_some() {
+                    // Tab on a selection indents its lines; Shift+Tab
+                    // unindents them (or the caret line).
+                    if shift {
+                        doc.unindent_lines(tw);
+                    } else {
+                        doc.indent_lines(tw);
                     }
                 } else {
-                    let pad = tab_width - (doc.caret.col % tab_width);
+                    // Pad to the next tab stop in *display* columns:
+                    // tabs and wide chars do not advance one column
+                    // per char.
+                    let dc = display_col(&doc.buffer.line(doc.caret.line), doc.caret.col, tw);
+                    let pad = tw - (dc % tw);
                     doc.insert(&" ".repeat(pad));
                 }
                 EditEffect::Handled

@@ -72,6 +72,9 @@ impl Drop for PoolData {
 
 struct Kbd {
     state: State,
+    /// Kept so a focus loss can rebuild `state` (held keys now belong
+    /// to another surface: their releases will never arrive here).
+    keymap: Keymap,
     ctrl_mask: u32,
     shift_mask: u32,
     alt_mask: u32,
@@ -119,6 +122,10 @@ fn csd_edge_shape(x: f64, y: f64, w: f64, h: f64, maximized: bool) -> Option<Cur
 /// Client-side key repeat (Wayland compositors do not repeat keys).
 #[derive(Clone)]
 pub struct KeyRepeat {
+    /// Evdev key code that armed this repeat: a release is matched by
+    /// code, not keysym (the keysym changes if a modifier is pressed
+    /// while the key is held, which used to leave it repeating).
+    pub key: u32,
     pub sym: u32,
     pub utf8: String,
     pub ctrl: bool,
@@ -1289,6 +1296,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 let activated = states.iter().any(|s| *s == 4);
                 if activated != state.activated {
                     state.activated = activated;
+                    if !activated {
+                        // No keys repeat into an inactive window, and
+                        // modifiers can no longer be trusted to get
+                        // their releases here.
+                        state.repeat = None;
+                        state.shift_down = false;
+                        state.ctrl_down = false;
+                        state.alt_down = false;
+                    }
                     // Steady caret while inactive; the switch itself
                     // needs one repaint.
                     state.blink_visible = true;
@@ -1417,11 +1433,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 1u32 << i
                             }
                         };
+                        let (ctrl_mask, shift_mask, alt_mask) =
+                            (mask("Control"), mask("Shift"), mask("Mod1"));
                         state.keyboard = Some(Kbd {
                             state: State::new(&keymap),
-                            ctrl_mask: mask("Control"),
-                            shift_mask: mask("Shift"),
-                            alt_mask: mask("Mod1"),
+                            keymap,
+                            ctrl_mask,
+                            shift_mask,
+                            alt_mask,
                         });
                     }
                 }
@@ -1431,6 +1450,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 if std::env::var_os("WAYPAD_DEBUG").is_some() {
                     eprintln!("kbd: enter serial={serial}");
                 }
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                // Keys held now belong to the newly focused surface:
+                // their releases will be delivered there, never here.
+                // Drop the repeat (it used to fire forever in the
+                // background) and rebuild the xkb state so no key stays
+                // logically pressed, then clear the cached modifiers.
+                state.repeat = None;
+                state.shift_down = false;
+                state.ctrl_down = false;
+                state.alt_down = false;
+                if let Some(kbd) = state.keyboard.as_mut() {
+                    kbd.state = State::new(&kbd.keymap);
+                }
+                state.mark_dirty();
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -1489,6 +1523,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     // a held Ctrl+W must not close tabs in a burst).
                     if !is_modifier_sym(raw) && repeatable(raw, ctrl, &utf8) {
                         state.repeat = Some(KeyRepeat {
+                            key,
                             sym: raw,
                             utf8: utf8.clone(),
                             ctrl,
@@ -1537,9 +1572,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     state.reset_blink();
                 } else if let Some(kbd) = state.keyboard.as_mut() {
                     let kc: xkb::Keycode = (key + 8).into();
-                    let sym = kbd.state.key_get_one_sym(kc).raw();
                     kbd.state.update_key(kc, KeyDirection::Up);
-                    if state.repeat.as_ref().is_some_and(|r| r.sym == sym) {
+                    if state.repeat.as_ref().is_some_and(|r| r.key == key) {
                         state.repeat = None;
                     }
                 }
@@ -1632,34 +1666,33 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     _ => {}
                 }
             }
-            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
-                if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) {
-                    if state.ctrl_down {
-                        // Ctrl+wheel zooms, like every text editor.
-                        // Wheel down (positive) zooms out, matching
-                        // the smooth-axis path.
-                        let fs = (state.settings.font_size - f64::from(discrete.signum()))
-                            .clamp(8.0, 32.0);
-                        state.settings.font_size = fs;
-                        state.session_dirty = true;
-                    } else {
-                        state.ui.on_wheel(discrete as i64);
-                    }
-                } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
-                    state.ui.on_wheel_x(discrete as i64);
-                }
+            wl_pointer::Event::AxisDiscrete { .. } => {
+                // Ignored on purpose: for every axis_discrete the
+                // compositor also sends the matching axis event, which
+                // carries the same scroll. Acting on both applied every
+                // wheel notch twice.
             }
-            wl_pointer::Event::Axis { axis, value, .. } => {
-                if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) && value.abs() >= 10.0 {
-                    if state.ctrl_down {
-                        let fs = (state.settings.font_size + if value > 0.0 { -1.0 } else { 1.0 })
-                            .clamp(8.0, 32.0);
-                        state.settings.font_size = fs;
-                        state.session_dirty = true;
-                    } else {
-                        state.ui.on_wheel(if value > 0.0 { 1 } else { -1 });
+            wl_pointer::Event::Axis { axis, value, .. } => match axis {
+                WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                    // One accumulator for both uses: a wheel notch is
+                    // ±10 (one step), touchpad deltas add up to one.
+                    state.ui.wheel_y_acc += value / 10.0;
+                    let steps = state.ui.wheel_y_acc.trunc() as i64;
+                    if steps != 0 {
+                        state.ui.wheel_y_acc -= steps as f64;
+                        if state.ctrl_down {
+                            // Ctrl+wheel zooms, like every text editor.
+                            // Wheel down (positive) zooms out.
+                            let fs =
+                                (state.settings.font_size - steps as f64).clamp(8.0, 32.0);
+                            state.settings.font_size = fs;
+                            state.session_dirty = true;
+                        } else {
+                            state.ui.on_wheel(steps);
+                        }
                     }
-                } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
+                }
+                WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
                     state.ui.wheel_x_acc += value / 10.0;
                     let steps = state.ui.wheel_x_acc.trunc() as i64;
                     if steps != 0 {
@@ -1667,7 +1700,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         state.ui.on_wheel_x(steps);
                     }
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
         state.mark_dirty();

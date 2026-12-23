@@ -32,6 +32,9 @@ pub const LARGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Above this size a file is memory-mapped instead of loaded
 /// (editable, no copy in RAM); backups are skipped at this size.
 pub const HUGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Bytes read for the bounded read-only preview used when a huge file
+/// cannot be mapped.
+pub const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 /// Cap on a mapped document's add buffer for journal backups:
 /// beyond this a journal would cost as much as the text backup
 /// it replaces, so backup is skipped (as before journals).
@@ -982,7 +985,6 @@ impl App {
         // encodings map through a transcoding source); the
         // bounded read-only preview is only a fallback if the
         // mapped open itself fails.
-        const PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
         let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let huge = file_len > HUGE_FILE_BYTES;
         let large = file_len > LARGE_FILE_BYTES;
@@ -1179,7 +1181,8 @@ impl App {
             .or_else(waypad_core::filepicker::home_dir)
             .unwrap_or_else(|| std::path::PathBuf::from("/"));
         let picker = waypad_core::filepicker::FilePicker::new(dir);
-        let len = name.chars().count();
+        // `focus_field` places a byte cursor: pass the byte length.
+        let len = name.len();
         self.dialog = Some(Dialog::FilePicker {
             picker,
             mode,
@@ -1412,6 +1415,10 @@ impl App {
         }
         self.session_dirty = true;
         let pane = &mut self.panes[pane_idx];
+        if tab_idx < pane.active {
+            // Closing a tab left of the active one must not switch it.
+            pane.active -= 1;
+        }
         if pane.active >= pane.tabs.len() {
             pane.active = pane.tabs.len().saturating_sub(1);
         }
@@ -1541,6 +1548,9 @@ impl App {
         self.panes[target].active = self.panes[target].tabs.len() - 1;
         self.active_pane = target;
         let pane = &mut self.panes[src];
+        if tab < pane.active {
+            pane.active -= 1;
+        }
         if pane.active >= pane.tabs.len() {
             pane.active = pane.tabs.len().saturating_sub(1);
         }
@@ -1584,6 +1594,9 @@ impl App {
             let tab = self.panes[target].tabs.remove(ti);
             self.docs.release(tab.doc_id);
             let pane = &mut self.panes[target];
+            if ti < pane.active {
+                pane.active -= 1;
+            }
             if pane.active >= pane.tabs.len() {
                 pane.active = pane.tabs.len().saturating_sub(1);
             }
@@ -3049,8 +3062,14 @@ impl App {
         let case = self.find.match_case;
         let whole = self.find.whole_word;
         let mut count = 0usize;
+        // Mirrored tabs share one document: replacing per view would
+        // rewrite the already-replaced text a second time.
+        let mut seen: HashSet<DocId> = HashSet::new();
         for pane in &mut self.panes {
             for tab in &mut pane.tabs {
+                if !seen.insert(tab.doc_id) {
+                    continue;
+                }
                 count += replace_all_in_doc(
                     tab.doc_mut(&mut self.docs),
                     &query,
@@ -4081,11 +4100,15 @@ fn restore_tab(
     }
     let mut doc = doc.unwrap_or_else(|| match &path {
         Some(p) if p.exists() => {
-            // Huge files restore through the mapped path (plain
-            // UTF-8 or UTF-16) instead of loading into RAM.
+            // Huge files restore through the mapped path instead of
+            // loading into RAM, and a bounded-preview tab stays
+            // bounded; a full read is never a fallback.
             let huge = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) > HUGE_FILE_BYTES;
-            let opened = if huge {
-                Document::open_mapped(id.clone(), p).or_else(|_| Document::open(id.clone(), p))
+            let opened = if ts.readonly {
+                Document::open_preview(id.clone(), p, PREVIEW_BYTES)
+            } else if huge {
+                Document::open_mapped(id.clone(), p)
+                    .or_else(|_| Document::open_preview(id.clone(), p, PREVIEW_BYTES))
             } else {
                 Document::open(id.clone(), p)
             };
@@ -4095,16 +4118,35 @@ fn restore_tab(
                 d
             })
         }
+        _ if path.is_some() => {
+            // The file is gone: keep the tab as an *untitled, dirty*
+            // buffer named after it. Keeping the path with an empty
+            // clean buffer would make Ctrl+S silently recreate an
+            // empty file.
+            let mut d = Document::from_text(id.clone(), "", None);
+            d.dirty = true;
+            d.untitled_title = ts.title.clone();
+            d
+        }
         _ => {
             let mut d = Document::from_text(id.clone(), "", path.clone());
             d.untitled_title = ts.title.clone();
             d
         }
     });
+    if ts.dirty && !doc.dirty {
+        // The session says this tab had unsaved changes, but no backup
+        // could be applied (missing, unreadable, or a journal taken
+        // against different bytes). Keep it marked modified: silently
+        // presenting the disk copy as clean is how work disappears.
+        doc.dirty = true;
+    }
     doc.line_ending = parse_le(&ts.line_ending);
     doc.encoding = waypad_core::Encoding::from_key(&ts.encoding);
     doc.bom = ts.bom;
-    doc.readonly = ts.readonly;
+    // Sticky: a tab opened as a bounded preview must never become
+    // editable just because the session did not record it.
+    doc.readonly = ts.readonly || doc.readonly;
     doc.untitled_title = ts.title.clone();
     doc.caret = doc.buffer.clamp(Pos::new(ts.caret.0, ts.caret.1));
     doc.anchor = ts.anchor.map(|(l, c)| doc.buffer.clamp(Pos::new(l, c)));
@@ -4576,7 +4618,7 @@ fn draw_pane(
                 *fcx.tab_drag = Some((pane_idx, i, ui.st.press.map(|p| p.0).unwrap_or(tr.x)));
             }
             if let Some((mx, my)) = ui.st.middle_press {
-                if tr.contains(mx, my) {
+                if tr.contains(mx, my) && !fcx.modal {
                     fcx.actions.push(Action::CloseTabAt(pane_idx, i));
                 }
             }
@@ -5836,6 +5878,14 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Trim Trailing Whitespace") => Action::TrimWhitespace,
         ("Edit", "Tabs to Spaces (Indent)") => Action::IndentToSpaces,
         ("Edit", "Spaces to Tabs (Indent)") => Action::IndentToTabs,
+        // The EOL Conversion and Tab Width submenu entries are matched
+        // by their (unique) labels.
+        ("Edit", "Unix (LF)") => Action::SetLineEnding(LineEnding::Lf),
+        ("Edit", "Windows (CRLF)") => Action::SetLineEnding(LineEnding::Crlf),
+        ("Edit", "Macintosh (CR)") => Action::SetLineEnding(LineEnding::Cr),
+        ("View", "2") => Action::SetTabWidth(2),
+        ("View", "4") => Action::SetTabWidth(4),
+        ("View", "8") => Action::SetTabWidth(8),
         ("Edit", "Insert Date/Time") => Action::InsertDateTime,
         ("Edit", "Document Statistics") => Action::DocStats,
         ("Edit", "Find...") => Action::Find,
@@ -6149,6 +6199,23 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         ui.st.palette.text,
     );
     let out = ui.text_field("fp_name", fr, name, true);
+    // The picker returns before the generic dialog key drain, so
+    // Escape must be handled here: the field reports it as Cancelled,
+    // and with no focused field (Open Folder) the key is still queued.
+    if out == FieldOutcome::Cancelled {
+        return DialogAction::Close;
+    }
+    if ui
+        .st
+        .keys
+        .iter()
+        .any(|k| k.sym == xkbcommon::xkb::keysyms::KEY_Escape)
+    {
+        ui.st
+            .keys
+            .retain(|k| k.sym != xkbcommon::xkb::keysyms::KEY_Escape);
+        return DialogAction::Close;
+    }
     let accept = out == FieldOutcome::Submitted
         || ui.button(
             "fp_ok",
@@ -6658,6 +6725,70 @@ mod tests {
         let path = std::env::temp_dir().join("waypad-draw-empty.png");
         let mut f = std::fs::File::create(&path).unwrap();
         surf.write_to_png(&mut f).unwrap();
+    }
+
+    #[test]
+    fn save_as_dialog_with_multibyte_name_does_not_panic() {
+        // The Save-As name field is focused with a cursor placed by
+        // byte length; a name like "aé" used to focus it with the char
+        // count, landing inside the 'é' and panicking on the first draw.
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-mbname-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aé");
+        std::fs::write(&path, "x").unwrap();
+        let store = temp_store("mbname");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&path);
+        app.exec_action(Action::SaveAs);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        // The field cursor is a valid char boundary of the name.
+        let name = app
+            .dialog
+            .as_ref()
+            .and_then(|d| match d {
+                Dialog::FilePicker { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .expect("Save-As opened the file picker");
+        assert_eq!(name, "aé");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_closes_the_file_picker() {
+        let store = temp_store("escpicker");
+        let mut app = App::new(store, false, true, &[]);
+        let esc = || crate::ui::KeyEv {
+            sym: xkbcommon::xkb::keysyms::KEY_Escape,
+            ctrl: false,
+            shift: false,
+            utf8: String::new(),
+        };
+        let draw = |app: &mut App| {
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        };
+        // Save As: the focused name field reports the Escape.
+        app.exec_action(Action::SaveAs);
+        assert!(matches!(app.dialog, Some(Dialog::FilePicker { .. })));
+        app.ui.push_key(esc());
+        draw(&mut app);
+        assert!(app.dialog.is_none(), "Escape closed Save As");
+        // Open Folder: no field is focused, the picker drains it.
+        app.exec_action(Action::OpenFolder);
+        assert!(matches!(app.dialog, Some(Dialog::FilePicker { .. })));
+        app.ui.push_key(esc());
+        draw(&mut app);
+        assert!(app.dialog.is_none(), "Escape closed Open Folder");
     }
 
     #[test]
@@ -9242,6 +9373,37 @@ mod tests {
         assert_eq!(tab_index_at(&lefts, &widths, 61.0), 1);
         assert_eq!(tab_index_at(&lefts, &widths, 999.0), 2);
         assert_eq!(tab_index_at(&[], &[], 5.0), 0);
+    }
+
+    #[test]
+    fn closing_a_tab_left_of_the_active_one_keeps_it_active() {
+        let store = temp_store("closeactive");
+        let mut app = App::new(store, false, true, &[]);
+        app.new_tab_in(0);
+        app.new_tab_in(0);
+        app.new_tab_in(0);
+        app.panes[0].active = 2;
+        let shown = app.panes[0].tabs[2].doc_id;
+        app.close_tab_now(0, 0);
+        assert_eq!(app.panes[0].active, 1, "active index follows its tab");
+        assert_eq!(app.panes[0].tabs[1].doc_id, shown, "same tab still shown");
+    }
+
+    #[test]
+    fn submenu_entries_map_to_actions() {
+        let path = |a: &str, b: &str, c: &str| vec![a.to_string(), b.to_string(), c.to_string()];
+        assert!(matches!(
+            menu_action(&path("Edit", "EOL Conversion", "Windows (CRLF)")),
+            Some(Action::SetLineEnding(LineEnding::Crlf))
+        ));
+        assert!(matches!(
+            menu_action(&path("Edit", "EOL Conversion", "Macintosh (CR)")),
+            Some(Action::SetLineEnding(LineEnding::Cr))
+        ));
+        assert!(matches!(
+            menu_action(&path("View", "Tab Width", "8")),
+            Some(Action::SetTabWidth(8))
+        ));
     }
 
     #[test]
