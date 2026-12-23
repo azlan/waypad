@@ -108,6 +108,88 @@ impl Store {
         }
     }
 
+    /// A Store rooted at this base's per-PID namespace: used by a
+    /// second concurrent instance that must not touch the owner's
+    /// session or backups.
+    pub fn instance(&self, pid: u32) -> Store {
+        let base = &self.paths;
+        let dir = pid.to_string();
+        Store {
+            paths: Paths {
+                config_dir: base.config_dir.join("instances").join(&dir),
+                data_dir: base.data_dir.join("instances").join(&dir),
+            },
+        }
+    }
+
+    /// PIDs that have (or had) an instance namespace, from both roots.
+    pub fn instance_pids(&self) -> Vec<u32> {
+        let mut set = std::collections::BTreeSet::new();
+        for root in [
+            self.paths.config_dir.join("instances"),
+            self.paths.data_dir.join("instances"),
+        ] {
+            if let Ok(rd) = fs::read_dir(root) {
+                for e in rd.flatten() {
+                    if let Some(name) = e.file_name().to_str() {
+                        if let Ok(pid) = name.parse::<u32>() {
+                            set.insert(pid);
+                        }
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn process_alive(pid: u32) -> bool {
+        let procfs = Path::new("/proc");
+        if !procfs.exists() {
+            // Cannot tell: keep the data.
+            return true;
+        }
+        procfs.join(pid.to_string()).exists()
+    }
+
+    /// Recover buffers left behind by instances that died without a
+    /// clean exit (their namespace is still on disk). Dead namespaces
+    /// are removed after reading; live ones are untouched.
+    pub fn recover_dead_instances(&self) -> Vec<Recovered> {
+        let mut out = Vec::new();
+        for pid in self.instance_pids() {
+            if Self::process_alive(pid) {
+                continue;
+            }
+            let inst = self.instance(pid);
+            if let Ok(list) = inst.list_backups() {
+                for f in list {
+                    if let Ok(text) = inst.read_backup(&f.name) {
+                        out.push(Recovered {
+                            name: f.name,
+                            text,
+                            modified: f.modified,
+                        });
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&inst.paths.config_dir);
+            let _ = fs::remove_dir_all(&inst.paths.data_dir);
+        }
+        out
+    }
+
+    /// Remove this namespace (called on a clean exit of an instance).
+    pub fn cleanup_instance(&self) -> io::Result<()> {
+        for dir in [&self.paths.config_dir, &self.paths.data_dir] {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     // ---- session ----
 
     pub fn load_session(&self) -> Option<Session> {
@@ -350,6 +432,39 @@ mod tests {
         assert_eq!(store.read_backup(&referenced).unwrap(), "tab a");
         assert_eq!(store.cleanup_backups(&keep), 1);
         assert_eq!(store.list_backups().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn instance_namespaces_are_separate() {
+        let base = Store::new(temp_paths("inst")).unwrap();
+        let other = base.instance(4242);
+        let n1 = base.write_backup("a", "base text").unwrap();
+        let n2 = other.write_backup("a", "other text").unwrap();
+        assert_eq!(n1, n2); // same buffer id, different namespace
+        assert_eq!(base.read_backup(&n1).unwrap(), "base text");
+        assert_eq!(other.read_backup(&n2).unwrap(), "other text");
+        // Sessions do not collide either.
+        base.save_session(&session_with_tab("x", None)).unwrap();
+        assert!(other.load_session().is_none());
+    }
+
+    #[test]
+    fn dead_instance_recovery() {
+        let base = Store::new(temp_paths("dead")).unwrap();
+        let dead = base.instance(999_999_999);
+        dead.write_backup("x", "lost text").unwrap();
+        let rec = base.recover_dead_instances();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].text, "lost text");
+        // Namespace removed: nothing left to recover.
+        assert!(base.recover_dead_instances().is_empty());
+        // A live instance is left alone.
+        let live = base.instance(std::process::id());
+        live.write_backup("y", "live").unwrap();
+        assert!(base.recover_dead_instances().is_empty());
+        assert_eq!(live.read_backup(&Store::backup_name("y")).unwrap(), "live");
+        live.cleanup_instance().unwrap();
+        assert!(!live.paths.config_dir.exists());
     }
 
     #[test]

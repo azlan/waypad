@@ -160,10 +160,9 @@ comparing buffer content.
       README, GUI smoke test
 
 Known gaps / next: multi-gigabyte files (needs mmap + piece table +
-virtualized rendering; a 512 MB open guard exists), per-instance
-sessions for a second concurrent instance, and the remaining Sublime
-multi-cursor nuances (Ctrl+U soft-undo, per-cursor scrolling, more
-Ctrl+K chords). Syntax highlighting is a hand-written lexer; the user
+virtualized rendering; a 512 MB open guard exists) and the remaining
+Sublime multi-cursor nuances (Ctrl+U soft-undo, per-cursor scrolling,
+more Ctrl+K chords). Syntax highlighting is a hand-written lexer; the user
 suggested tree-sitter as a possible future replacement for accurate,
 incremental highlighting.
 

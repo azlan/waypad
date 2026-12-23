@@ -319,15 +319,22 @@ fn parse_le(s: &str) -> LineEnding {
 
 impl App {
     pub fn new(store: Store, restore: bool, persist: bool, files: &[PathBuf]) -> Self {
-        // One instance owns the session state; a second concurrent
-        // instance runs ephemeral rather than clobbering it.
+        // One instance owns the base session state. A second
+        // concurrent instance restores a read-only snapshot of it but
+        // persists under its own per-PID namespace, so neither can
+        // clobber the other.
+        let base = store.clone();
         let lock = store.acquire_lock();
-        let persist_enabled = persist && lock.is_some();
-        if persist && lock.is_none() {
-            eprintln!("waypad: another instance owns the session; running without persistence");
-        }
-        let restore = restore && persist_enabled;
-        let session = if restore { store.load_session() } else { None };
+        let (store, persist_enabled, session) = if !persist {
+            (store, false, None)
+        } else if lock.is_some() {
+            let session = if restore { store.load_session() } else { None };
+            (store, true, session)
+        } else {
+            eprintln!("waypad: another instance owns the session; using a per-instance session");
+            let session = if restore { base.load_session() } else { None };
+            (base.instance(std::process::id()), true, session)
+        };
         let mut panes: Vec<Pane> = Vec::new();
         let mut layout = LayoutNode::Leaf { pane: 0 };
         let mut settings = EditorSettings::default();
@@ -446,7 +453,9 @@ impl App {
             drop_mimes: Vec::new(),
         };
         app.active_pane = app.active_pane.min(app.panes.len() - 1);
-        if restore {
+        // Only the lock owner may reclaim leftovers (base or dead
+        // instances); a second instance never touches them.
+        if app.session_lock.is_some() {
             app.recover_orphans(referenced);
         }
         // Every pane needs at least one tab to be usable.
@@ -463,7 +472,9 @@ impl App {
     }
 
     fn recover_orphans(&mut self, referenced: HashSet<String>) {
-        let recovered = self.store.recover_orphans(&referenced).unwrap_or_default();
+        let mut recovered = self.store.recover_orphans(&referenced).unwrap_or_default();
+        // Crashed second instances left their own namespaces behind.
+        recovered.extend(self.store.recover_dead_instances());
         if !recovered.is_empty() {
             self.session_dirty = true;
         }
@@ -1734,6 +1745,18 @@ impl App {
         let snapshot = self.session_snapshot();
         let _ = self.store.save_session(&snapshot);
         self.store.cleanup_backups(&keep);
+        if self.session_lock.is_none() {
+            // Second instance: its namespace is scratch. Keep it when
+            // modified buffers are pending so the owner can recover
+            // them on its next start.
+            let any_dirty = self
+                .panes
+                .iter()
+                .any(|p| p.tabs.iter().any(|t| t.doc.dirty));
+            if !any_dirty {
+                let _ = self.store.cleanup_instance();
+            }
+        }
     }
 
     // ---- drawing ----
@@ -4014,6 +4037,31 @@ mod tests {
         app.close_targets(None);
         assert_eq!(app.panes.len(), 1);
         assert_eq!(app.panes[0].tabs.len(), 1);
+    }
+
+    #[test]
+    fn second_instance_gets_its_own_store() {
+        let store = temp_store("second");
+        let app1 = App::new(store.clone(), true, true, &[]);
+        let app2 = App::new(store, true, true, &[]);
+        assert!(app1.persist_enabled, "first instance persists");
+        assert!(app2.persist_enabled, "second instance persists too");
+        assert_ne!(
+            app1.store.paths().config_dir,
+            app2.store.paths().config_dir,
+            "second instance must not share the owner's session dir"
+        );
+        assert!(app2
+            .store
+            .paths()
+            .config_dir
+            .to_string_lossy()
+            .contains("instances"));
+        // The first instance still owns the base lock.
+        assert!(app1.session_lock.is_some());
+        assert!(app2.session_lock.is_none());
+        drop(app1);
+        drop(app2);
     }
 
     #[test]
