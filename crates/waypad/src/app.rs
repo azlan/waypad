@@ -171,6 +171,16 @@ pub enum Dialog {
     GoTo {
         text: String,
     },
+    /// Ctrl+P quick file palette.
+    QuickOpen {
+        query: String,
+        files: Vec<waypad_core::QuickFile>,
+        matches: Vec<usize>,
+        filtered_query: String,
+        selected: usize,
+        scroll: f64,
+        root: PathBuf,
+    },
     Message {
         title: String,
         text: String,
@@ -419,6 +429,7 @@ pub enum Action {
     CloseWindow,
     Open,
     OpenFolder,
+    QuickOpen,
     ToggleSidebar,
     OpenPath(std::path::PathBuf),
     Save,
@@ -2229,6 +2240,10 @@ impl App {
                     self.open_files_dialog();
                     return;
                 }
+                s if s == KEY_p => {
+                    self.open_quick_open();
+                    return;
+                }
                 s if s == KEY_w && shift => {
                     self.exec_action(Action::CloseWindow);
                     return;
@@ -2555,6 +2570,86 @@ impl App {
         self.ui.focus_field(id, len, true);
     }
 
+    /// Workspace root for Ctrl+P: the open folder sidebar, else the
+    /// active file's directory, else the launch directory.
+    fn quick_open_root(&self) -> PathBuf {
+        if let Some(sb) = self.sidebar.as_ref() {
+            if sb.root.is_dir() {
+                return sb.root.clone();
+            }
+        }
+        if let Some(dir) = self
+            .active_doc()
+            .and_then(|d| d.path.as_ref())
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+        {
+            return dir.to_path_buf();
+        }
+        if let Some(dir) = self
+            .recent_files
+            .first()
+            .and_then(|p| Path::new(p).parent())
+            .filter(|p| p.is_dir())
+        {
+            return dir.to_path_buf();
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    fn quick_open_seeds(&self) -> Vec<PathBuf> {
+        let mut seeds = Vec::new();
+        if let Some(p) = self
+            .panes
+            .get(self.active_pane)
+            .and_then(|p| p.tabs.get(p.active))
+            .and_then(|t| t.doc(&self.docs).path.clone())
+        {
+            seeds.push(p);
+        }
+        for pane in &self.panes {
+            for tab in &pane.tabs {
+                if let Some(p) = &tab.doc(&self.docs).path {
+                    seeds.push(p.clone());
+                }
+            }
+        }
+        for p in &self.recent_files {
+            seeds.push(PathBuf::from(p));
+        }
+        seeds
+    }
+
+    /// Ctrl+P (Sublime Goto Anything): fuzzy file palette over open
+    /// tabs, recent files and the workspace folder. Pressing again or
+    /// Escape closes it.
+    fn open_quick_open(&mut self) {
+        if matches!(self.dialog, Some(Dialog::QuickOpen { .. })) {
+            self.dialog = None;
+            self.ui.focus = None;
+            self.mark_dirty();
+            return;
+        }
+        if self.dialog.is_some() {
+            return;
+        }
+        let root = self.quick_open_root();
+        let seeds = self.quick_open_seeds();
+        let files = waypad_core::quickopen::collect_files(&root, &seeds, 10_000);
+        let matches = waypad_core::quickopen::filter_indices(&files, "", 500);
+        self.dialog = Some(Dialog::QuickOpen {
+            query: String::new(),
+            files,
+            matches,
+            filtered_query: String::new(),
+            selected: 0,
+            scroll: 0.0,
+            root,
+        });
+        self.ui.focus_field("quickopen_q", 0, false);
+        self.mark_dirty();
+    }
+
     fn goto_dialog(&mut self) {
         let line = self.active_doc().map(|d| d.caret.line + 1).unwrap_or(1);
         self.dialog = Some(Dialog::GoTo {
@@ -2596,6 +2691,7 @@ impl App {
             Action::CloseWindow => self.request_close_window(),
             Action::Open => self.open_files_dialog(),
             Action::OpenFolder => self.open_folder_dialog(),
+            Action::QuickOpen => self.open_quick_open(),
             Action::ToggleSidebar => match self.sidebar.as_mut() {
                 Some(sb) => {
                     sb.visible = !sb.visible;
@@ -3996,6 +4092,7 @@ impl App {
                         MenuItem::action("Close Window", "Ctrl+Shift+W"),
                         MenuItem::action("Open...", "Ctrl+O"),
                         MenuItem::action("Open Folder...", "Ctrl+K Ctrl+O"),
+                        MenuItem::action("Quick Open...", "Ctrl+P"),
                         MenuItem::sep(),
                         MenuItem::action("Save", "Ctrl+S"),
                         MenuItem::action("Save As...", "Ctrl+Shift+S"),
@@ -5980,6 +6077,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("File", "Close Window") => Action::CloseWindow,
         ("File", "Open...") => Action::Open,
         ("File", "Open Folder...") => Action::OpenFolder,
+        ("File", "Quick Open...") => Action::QuickOpen,
         ("File", "Save") => Action::Save,
         ("File", "Save As...") => Action::SaveAs,
         ("File", "Reload from Disk") => Action::Reload,
@@ -6409,6 +6507,254 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
     action
 }
 
+/// Sublime-style Goto File palette: a top-centred query field over a
+/// scrollable, clickable list of fuzzy matches.
+fn draw_quick_open(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
+    use xkbcommon::xkb::keysyms::*;
+    let Dialog::QuickOpen {
+        query,
+        files,
+        matches,
+        filtered_query,
+        selected,
+        scroll,
+        root,
+    } = dlg
+    else {
+        return DialogAction::None;
+    };
+    ui.block_press(win);
+    ui.fill_rgba(win, (0.0, 0.0, 0.0, 0.18));
+    let dw = (win.w - 24.0).max(80.0).min(660.0);
+    let dh = (win.h - 16.0).max(80.0).min(360.0);
+    let x = win.x + ((win.w - dw) / 2.0).max(0.0);
+    let y = (win.y + 64.0).min((win.bottom() - dh).max(win.y));
+    let panel = Rect::new(x, y, dw, dh);
+    ui.panel_shadow(panel, 8.0);
+    ui.fill_rrect(panel, 8.0, ui.st.palette.surface);
+    ui.stroke_rrect(panel, 8.0, ui.st.palette.border, 1.0);
+    // The full-window block above must not shield the palette's own
+    // widgets from claiming a press.
+    ui.st.claim_priority = true;
+
+    let field = Rect::new(panel.x + 10.0, panel.y + 10.0, (panel.w - 20.0).max(20.0), 28.0);
+    let list = Rect::new(
+        panel.x + 6.0,
+        panel.y + 46.0,
+        (panel.w - 12.0).max(20.0),
+        (panel.h - 46.0 - 26.0).max(16.0),
+    );
+    let row_h = 22.0;
+    let rows = (list.h / row_h).floor().max(1.0) as usize;
+
+    // Up/Down/Page keys steer the result list; text keys stay for the
+    // focused field.
+    let mut nav = 0i32;
+    let mut page = 0i32;
+    ui.st.keys.retain(|k| {
+        if k.ctrl {
+            return true;
+        }
+        match k.sym {
+            KEY_Up => {
+                nav -= 1;
+                false
+            }
+            KEY_Down => {
+                nav += 1;
+                false
+            }
+            KEY_Page_Up => {
+                page -= 1;
+                false
+            }
+            KEY_Page_Down => {
+                page += 1;
+                false
+            }
+            _ => true,
+        }
+    });
+
+    let out = ui.text_field("quickopen_q", field, query, true);
+    let mut fallback_escape = false;
+    let mut fallback_submit = false;
+    ui.st.keys.retain(|k| {
+        if !k.ctrl && k.sym == KEY_Escape {
+            fallback_escape = true;
+            false
+        } else if !k.ctrl && (k.sym == KEY_Return || k.sym == KEY_KP_Enter) {
+            fallback_submit = true;
+            false
+        } else {
+            true
+        }
+    });
+    if out == FieldOutcome::Cancelled || fallback_escape {
+        return DialogAction::Close;
+    }
+
+    if *query != *filtered_query {
+        *matches = waypad_core::quickopen::filter_indices(files, query, 500);
+        *filtered_query = query.clone();
+        *selected = 0;
+        *scroll = 0.0;
+    }
+    if page != 0 {
+        nav += page.signum() * rows as i32;
+    }
+    if !matches.is_empty() {
+        let max = (matches.len() - 1) as i32;
+        *selected = ((*selected as i32) + nav).clamp(0, max) as usize;
+    } else {
+        *selected = 0;
+    }
+    let max_scroll = (matches.len().saturating_sub(rows)) as f64 * row_h;
+    *scroll = scroll.clamp(0.0, max_scroll);
+    // Keep the selected row inside the visible list.
+    let sel_y = *selected as f64 * row_h;
+    if sel_y < *scroll {
+        *scroll = sel_y;
+    }
+    if sel_y + row_h > *scroll + list.h {
+        *scroll = (sel_y + row_h - list.h).min(max_scroll);
+    }
+    if ui.hovered(list) && ui.st.wheel != 0 {
+        *scroll = (*scroll + ui.st.wheel as f64 * row_h * 3.0).clamp(0.0, max_scroll);
+        ui.st.wheel = 0;
+    }
+
+    ui.fill_rrect(list, 4.0, ui.st.palette.field_bg);
+    ui.stroke_rrect(list, 4.0, ui.st.palette.border, 1.0);
+    let mut chosen: Option<PathBuf> = None;
+    if matches.is_empty() {
+        let msg = if files.is_empty() {
+            "No files found in this folder"
+        } else {
+            "No matching files"
+        };
+        ui.text(
+            list.x + 10.0,
+            ui.line_top(list, 13.0),
+            msg,
+            FontKind::Sans,
+            13.0,
+            ui.st.palette.text_dim,
+        );
+    } else {
+        let first = (*scroll / row_h).floor() as usize;
+        ui.ctx.save();
+        ui.ctx.rectangle(list.x, list.y, list.w, list.h);
+        let _ = ui.ctx.clip();
+        for midx in first..(first + rows).min(matches.len()) {
+            let f = &files[matches[midx]];
+            let ry = list.y + midx as f64 * row_h - *scroll;
+            let rr = Rect::new(list.x, ry, list.w, row_h);
+            let is_sel = midx == *selected;
+            if is_sel {
+                ui.fill_rrect(rr, 3.0, ui.st.palette.sel_bg);
+            } else if ui.hovered(rr) {
+                ui.fill_rrect(rr, 3.0, ui.st.palette.button_hover);
+            }
+            let fg = if is_sel {
+                ui.st.palette.on_accent
+            } else {
+                ui.st.palette.text
+            };
+            let detail_fg = if is_sel {
+                ui.st.palette.on_accent
+            } else {
+                ui.st.palette.text_dim
+            };
+            let name_w = (list.w * 0.55).max(60.0);
+            let name = elide(ui, &f.name, FontKind::SansBold, 13.0, name_w - 16.0);
+            let nx = rr.x + 8.0;
+            ui.text(nx, ui.line_top(rr, 13.0), &name, FontKind::SansBold, 13.0, fg);
+            let detail = if f.display == f.name {
+                String::new()
+            } else {
+                f.display
+                    .strip_suffix(&f.name)
+                    .unwrap_or(&f.display)
+                    .trim_end_matches('/')
+                    .to_string()
+            };
+            let dx = nx + ui.measure(&name, FontKind::SansBold, 13.0) + 12.0;
+            let avail = rr.right() - dx - 8.0;
+            if !detail.is_empty() && avail > 20.0 {
+                let shown = elide(ui, &detail, FontKind::Sans, 12.0, avail);
+                ui.text(
+                    dx,
+                    ui.line_top(rr, 12.0),
+                    &shown,
+                    FontKind::Sans,
+                    12.0,
+                    detail_fg,
+                );
+            }
+            if ui.clickable(&format!("qo-row-{midx}"), rr) {
+                chosen = Some(f.path.clone());
+            }
+        }
+        let _ = ui.ctx.restore();
+    }
+
+    let submit = out == FieldOutcome::Submitted || fallback_submit;
+    if chosen.is_none() && submit && !matches.is_empty() {
+        if let Some(&fi) = matches.get(*selected) {
+            chosen = Some(files[fi].path.clone());
+        }
+    }
+
+    // Footer: count + workspace root on the left, key hints on the right.
+    let footer = Rect::new(panel.x + 10.0, panel.bottom() - 24.0, (panel.w - 20.0).max(20.0), 20.0);
+    let count = if matches.is_empty() {
+        format!("{} files", files.len())
+    } else if matches.len() >= 500 && files.len() > matches.len() {
+        format!("500+ matches of {} files", files.len())
+    } else {
+        format!("{} of {} files", matches.len(), files.len())
+    };
+    let left = format!("{} · {}", count, short_path(&root.display().to_string(), 48));
+    let hint = "↑↓ Navigate   Enter Open   Esc Cancel";
+    let hint_w = ui.measure(hint, FontKind::Sans, 11.0);
+    let left_w = (footer.w - hint_w - 12.0).max(20.0);
+    let left = elide(ui, &left, FontKind::Sans, 11.0, left_w);
+    ui.text(
+        footer.x,
+        ui.line_top(footer, 11.0),
+        &left,
+        FontKind::Sans,
+        11.0,
+        ui.st.palette.text_dim,
+    );
+    if hint_w + 8.0 < footer.w {
+        ui.text(
+            footer.right() - hint_w,
+            ui.line_top(footer, 11.0),
+            hint,
+            FontKind::Sans,
+            11.0,
+            ui.st.palette.text_dim,
+        );
+    }
+
+    if let Some(path) = chosen {
+        return DialogAction::FileChosen {
+            path,
+            mode: FileMode::Open,
+            target: None,
+            close_after: false,
+        };
+    }
+    if let Some((px, py)) = ui.st.press {
+        if !panel.contains(px, py) {
+            return DialogAction::Close;
+        }
+    }
+    DialogAction::None
+}
+
 fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
     let win = Rect::new(0.0, 0.0, w, h);
     // The file picker uses the toolkit's dialog frame (title row and
@@ -6416,11 +6762,15 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
     if let Dialog::FilePicker { .. } = dlg {
         return draw_file_picker(ui, dlg, win);
     }
+    if let Dialog::QuickOpen { .. } = dlg {
+        return draw_quick_open(ui, dlg, win);
+    }
     ui.fill_rgba(win, (0.0, 0.0, 0.0, 0.28));
     let dw = 460.0f64.min(w - 40.0);
     let (dh, _title): (f64, String) = match dlg {
         Dialog::About => (170.0, "About Waypad".into()),
         Dialog::GoTo { .. } => (140.0, "Go to Line".into()),
+        Dialog::QuickOpen { .. } => (0.0, String::new()),
         Dialog::Message { title, .. } => (170.0, title.clone()),
         Dialog::ConfirmClose { title, .. } => (160.0, format!("Save changes to \"{title}\"?")),
         Dialog::ConfirmDiscard { .. } => (160.0, "Discard unsaved changes?".into()),
@@ -6437,8 +6787,9 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
     let mut action = DialogAction::None;
     let mut close = false;
     match dlg {
-        // Handled above by draw_file_picker.
+        // Handled above by draw_file_picker / draw_quick_open.
         Dialog::FilePicker { .. } => {}
+        Dialog::QuickOpen { .. } => {}
         Dialog::About => {
             ui.text(
                 r.x + 20.0,
@@ -10554,5 +10905,120 @@ mod tests {
             matches!(app.dialog, Some(Dialog::ConfirmCloseWindow { .. })),
             "mid-frame confirm dialog was overwritten"
         );
+    }
+
+    #[test]
+    fn quick_open_filters_files_and_enter_opens_selected() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-qo-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("alpha.txt"), "alpha body").unwrap();
+        std::fs::write(dir.join("beta.txt"), "beta body").unwrap();
+        std::fs::write(dir.join("sub/gamma.txt"), "gamma body").unwrap();
+        let store = temp_store("quickopen");
+        let mut app = App::new(store, false, true, &[]);
+        app.sidebar = Some(Sidebar::new(dir.clone()));
+        let menu_path = vec!["File".to_string(), "Quick Open...".to_string()];
+        assert!(matches!(
+            menu_action(&menu_path),
+            Some(Action::QuickOpen)
+        ));
+        app.exec_action(Action::QuickOpen);
+        assert!(matches!(app.dialog, Some(Dialog::QuickOpen { .. })));
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        let draw = |app: &mut App| {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        };
+        draw(&mut app);
+        // Type a query into the focused palette field.
+        app.ui.push_key(crate::ui::KeyEv {
+            sym: 0,
+            ctrl: false,
+            shift: false,
+            utf8: "beta".into(),
+        });
+        draw(&mut app);
+        match &app.dialog {
+            Some(Dialog::QuickOpen {
+                matches, files, ..
+            }) => {
+                assert_eq!(matches.len(), 1, "{matches:?}");
+                assert!(files[matches[0]].path.ends_with("beta.txt"));
+            }
+            _ => panic!("palette closed while typing"),
+        }
+        app.ui.push_key(crate::ui::KeyEv {
+            sym: xkbcommon::xkb::keysyms::KEY_Return,
+            ctrl: false,
+            shift: false,
+            utf8: String::new(),
+        });
+        draw(&mut app);
+        assert!(app.dialog.is_none(), "Enter opens and closes the palette");
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(dir.join("beta.txt").as_path())
+        );
+        assert_eq!(app.active_doc().unwrap().text(), "beta body");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_open_arrows_escape_and_toggle() {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-qo-keys-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let store = temp_store("quickopenkeys");
+        let mut app = App::new(store, false, true, &[]);
+        app.sidebar = Some(Sidebar::new(dir.clone()));
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 500).unwrap();
+        let draw = |app: &mut App| {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 500.0);
+        };
+        let key = |sym: u32| crate::ui::KeyEv {
+            sym,
+            ctrl: false,
+            shift: false,
+            utf8: String::new(),
+        };
+        use xkbcommon::xkb::keysyms::*;
+        app.exec_action(Action::QuickOpen);
+        draw(&mut app);
+        // Down selects the second sorted project file, Enter opens it.
+        app.ui.push_key(key(KEY_Down));
+        app.ui.push_key(key(KEY_Return));
+        draw(&mut app);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(dir.join("b.txt").as_path())
+        );
+        // Reopen, verify Escape closes without changing the tab.
+        app.exec_action(Action::QuickOpen);
+        draw(&mut app);
+        app.ui.push_key(key(KEY_Escape));
+        draw(&mut app);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.active_doc().unwrap().path.as_deref(),
+            Some(dir.join("b.txt").as_path())
+        );
+        // Pressing Ctrl+P again toggles the palette closed.
+        app.exec_action(Action::QuickOpen);
+        assert!(matches!(app.dialog, Some(Dialog::QuickOpen { .. })));
+        app.exec_action(Action::QuickOpen);
+        assert!(app.dialog.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

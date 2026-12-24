@@ -18,6 +18,7 @@ pub mod multicursor;
 pub mod persist;
 pub mod piece_table;
 pub mod probe;
+pub mod quickopen;
 pub mod search;
 pub mod session;
 
@@ -33,6 +34,7 @@ pub use multicursor::Cursor;
 pub use persist::{Paths, Store};
 pub use piece_table::{ByteSource, PieceLines, PieceTable};
 pub use probe::{probe_file, FileProbe};
+pub use quickopen::{collect_files, filter_indices, QuickFile};
 pub use session::{
     EditorSettings, LayoutNode, PaneSession, Session, SidebarState, SplitDir, TabSession,
     WindowState,

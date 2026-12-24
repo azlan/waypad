@@ -21,6 +21,10 @@ open buffer - including unsaved changes - survives a restart.
   drag tabs to reorder, move or mirror a tab into the other view,
   reopen closed tabs (Ctrl+Shift+T), close others/all from the tab
   menu.
+- **Quick Open (Ctrl+P)**: Sublime-style fuzzy file finder over the
+  open folder, open tabs and recent files, using exhaustive
+  best-alignment scoring (camel-case, separator, consecutive-match and
+  start bonuses); arrows/Page keys navigate, Enter opens, Esc closes.
 - **Large files**: files over 64 MB automatically turn off syntax
   highlighting, bracket matching and word wrap; files over 512 MB
   are memory-mapped and stay editable without loading into RAM,
@@ -76,6 +80,7 @@ State lives in `~/.config/waypad/` (session) and
 | Chord | Action |
 | --- | --- |
 | Ctrl+N / Ctrl+O | new tab / open file |
+| Ctrl+P | quick open file (fuzzy search workspace/open/recent files) |
 | Ctrl+S / Ctrl+Shift+S | save / save as |
 | Ctrl+W / Ctrl+Shift+T | close tab / reopen closed tab |
 | Ctrl+Q | quit |

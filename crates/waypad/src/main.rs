@@ -1738,6 +1738,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 xkbcommon::xkb::keysyms::KEY_s
                                     | xkbcommon::xkb::keysyms::KEY_n
                                     | xkbcommon::xkb::keysyms::KEY_o
+                                    | xkbcommon::xkb::keysyms::KEY_p
                                     | xkbcommon::xkb::keysyms::KEY_w
                                     | xkbcommon::xkb::keysyms::KEY_q
                             );
