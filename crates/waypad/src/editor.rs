@@ -38,6 +38,10 @@ pub struct Metrics {
     pub text_h: f64,
     pub char_w: f64,
     pub gutter_w: f64,
+    /// Gap between the gutter's right border and the first text
+    /// column (0 when the gutter is hidden: its 8px width already
+    /// separates border from text).
+    pub text_pad: f64,
     pub text_x: f64,
     pub text_w: f64,
     pub view_h: f64,
@@ -61,14 +65,19 @@ pub fn metrics_for(ui: &Ui, line_count: usize, rect: Rect, style: &EditorStyle) 
     } else {
         8.0
     };
+    // Keep the first glyph off the gutter border: without this it
+    // starts a bare glyph-bearing away from the line, visually
+    // glued to it. Clicks in the pad still map to column 0.
+    let text_pad = if style.show_line_numbers { 2.0 } else { 0.0 };
     Metrics {
         font_size,
         line_h,
         text_h,
         char_w,
         gutter_w,
-        text_x: rect.x + gutter_w,
-        text_w: (rect.w - gutter_w).max(10.0),
+        text_pad,
+        text_x: rect.x + gutter_w + text_pad,
+        text_w: (rect.w - gutter_w - text_pad).max(10.0),
         view_h: rect.h,
         tab_width: style.tab_width,
     }
@@ -874,7 +883,10 @@ pub fn draw(
     // Gutter.
     let gutter = Rect::new(rect.x, rect.y, m.gutter_w, rect.h);
     ui.fill(gutter, pal.window);
-    ui.fill(Rect::new(m.text_x - 1.0, rect.y, 1.0, rect.h), pal.border);
+    ui.fill(
+        Rect::new(m.text_x - m.text_pad - 1.0, rect.y, 1.0, rect.h),
+        pal.border,
+    );
 
     let cols = text_cols(ui, doc, rect, style);
     if style.word_wrap {
@@ -958,7 +970,7 @@ pub fn draw(
         };
         if active && caret_lines.contains(&line_i) {
             ui.fill_rgba(
-                Rect::new(m.text_x, y, m.text_w, m.line_h),
+                Rect::new(m.text_x - m.text_pad, y, m.text_w + m.text_pad, m.line_h),
                 rgba(pal.accent, 0.06),
             );
         }
@@ -1186,7 +1198,7 @@ pub fn draw(
             let num = (line_i + 1).to_string();
             let nw = ui.measure(&num, FontKind::Sans, 12.0);
             ui.text(
-                m.text_x - 8.0 - nw,
+                m.text_x - m.text_pad - 8.0 - nw,
                 y + (m.line_h - 15.0) / 2.0,
                 &num,
                 FontKind::Sans,
@@ -1257,7 +1269,10 @@ pub fn draw_mapped(
     let pal = ui.st.palette;
     ui.fill(rect, pal.field_bg);
     ui.fill(Rect::new(rect.x, rect.y, m.gutter_w, rect.h), pal.window);
-    ui.fill(Rect::new(m.text_x - 1.0, rect.y, 1.0, rect.h), pal.border);
+    ui.fill(
+        Rect::new(m.text_x - m.text_pad - 1.0, rect.y, 1.0, rect.h),
+        pal.border,
+    );
     let content_h = view.line_count() as f64 * m.line_h;
     let scroll = scroll.clamp(0.0, (content_h - rect.h).max(0.0));
     let first = (scroll / m.line_h).floor().max(0.0) as usize;
@@ -1292,7 +1307,7 @@ pub fn draw_mapped(
             let num = (line_i + 1).to_string();
             let nw = ui.measure(&num, FontKind::Sans, 12.0);
             ui.text(
-                m.text_x - 8.0 - nw,
+                m.text_x - m.text_pad - 8.0 - nw,
                 y + (m.line_h - 15.0) / 2.0,
                 &num,
                 FontKind::Sans,
@@ -2023,6 +2038,29 @@ mod tests {
             "off-screen long line leaked into the width: {}",
             width.visible_max()
         );
+    }
+
+    #[test]
+    fn text_starts_after_a_pad_past_the_gutter_border() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 520, 240).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = crate::ui::UiState::new();
+        let ui = Ui::new(&ctx, &mut st);
+        let doc = Document::from_text("t", "one\ntwo\nthree\n", None);
+        let rect = Rect::new(10.0, 0.0, 520.0, 240.0);
+        // Line numbers on: 2px pad between the gutter border
+        // (rect.x + gutter_w) and the first text column.
+        let style = EditorStyle::default();
+        let m = metrics(&ui, &doc, rect, &style);
+        assert_eq!(m.text_pad, 2.0);
+        assert_eq!(m.text_x, rect.x + m.gutter_w + 2.0);
+        assert_eq!(m.text_w, rect.w - m.gutter_w - 2.0);
+        // Line numbers off: the 8px gutter itself is the gap.
+        let mut style = EditorStyle::default();
+        style.show_line_numbers = false;
+        let m = metrics(&ui, &doc, rect, &style);
+        assert_eq!(m.text_pad, 0.0);
+        assert_eq!(m.text_x, rect.x + m.gutter_w);
     }
 
     #[test]
