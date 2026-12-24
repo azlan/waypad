@@ -24,6 +24,17 @@ use waypad_core::lsp;
 /// Quiet period before an edited buffer is re-synced to its server.
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// Grace for a server to act on `shutdown`+`exit` before it is
+/// killed. Shutdown runs on the UI thread (closing the window
+/// waits for it), and a warmed-up rust-analyzer takes ~250 ms to
+/// tear down gracefully - far too long to leave the window
+/// frozen on close. So the grace stays short: fast servers exit
+/// within it, slower ones are killed (a language server holds no
+/// state the editor still needs at that point). The deadline is
+/// shared across clients (all are told to exit first, then waited
+/// on together), so N servers cost one grace, not N.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(40);
+
 /// Work for the app layer produced by polling the hub.
 #[derive(Debug)]
 pub enum LspEffect {
@@ -137,6 +148,24 @@ fn auto_reply(msg: &Value) -> Value {
         Value::Null
     };
     lsp::response(&id, result)
+}
+
+/// Reap a killed child for at most a few milliseconds. Even
+/// SIGKILLed, a busy server can take ~100 ms to become waitable,
+/// and shutdown must not stall the close on that. Dropping the
+/// handle without a wait is safe: the dying child is reaped by
+/// init when we exit, or by the event loop's `waitpid(-1)` while
+/// running. Callers must only call this on a still-running child
+/// they just killed - never signal a pid of unknown state.
+fn reap_briefly(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_millis(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => return,
+        }
+    }
 }
 
 impl LspClient {
@@ -407,9 +436,11 @@ impl LspClient {
         out
     }
 
-    /// Polite shutdown, then a kill if the server dawdles: the editor
-    /// is exiting, so a bounded wait is all this may spend.
-    fn shutdown(&mut self) {
+    /// Start the polite shutdown (`shutdown` request + `exit`
+    /// notification) without waiting: the hub starts every client
+    /// first, then waits on them together (see
+    /// [`LspHub::shutdown_all`]).
+    fn begin_shutdown(&mut self) {
         if self.state != ClientState::Dead {
             let id = self.alloc_id();
             let _ = self.send(&lsp::request(id, "shutdown", Value::Null));
@@ -421,19 +452,37 @@ impl LspClient {
         // child sees EOF on stdin.
         let (writer, _) = mpsc::channel();
         self.writer = writer;
-        if let Some(mut child) = self.child.take() {
-            for _ in 0..30 {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                    // Already reaped or unknown status: never signal a
-                    // pid that may have been recycled.
-                    Err(_) => return,
+    }
+
+    /// Wait for the exit started by [`Self::begin_shutdown`] until
+    /// `deadline`, then kill the child if it is still running.
+    fn finish_shutdown(&mut self, deadline: Instant) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2))
                 }
+                // Grace expired: fall through to the kill below.
+                Ok(None) => break,
+                // Already reaped or unknown status: never signal a
+                // pid that may have been recycled.
+                Err(_) => return,
             }
-            let _ = child.kill();
-            let _ = child.wait();
         }
+        let _ = child.kill();
+        reap_briefly(&mut child);
+    }
+
+    /// Polite shutdown with the short shared grace, then a kill if
+    /// the server dawdles: shutdown runs on the UI thread, so a
+    /// bounded (and small) wait is all this may spend.
+    fn shutdown(&mut self) {
+        self.begin_shutdown();
+        self.finish_shutdown(Instant::now() + SHUTDOWN_GRACE);
     }
 }
 
@@ -447,7 +496,7 @@ impl Drop for LspClient {
                 Ok(None) => {}
             }
             let _ = child.kill();
-            let _ = child.wait();
+            reap_briefly(&mut child);
         }
     }
 }
@@ -766,8 +815,15 @@ impl LspHub {
     /// state, including cached spawn failures, so re-enabling LSP
     /// retries from scratch.
     pub fn shutdown_all(&mut self) {
+        // Tell every server to exit first, then share one grace
+        // deadline across them: waiting per client in turn would
+        // multiply the close delay by the number of servers.
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
         for client in self.clients.values_mut() {
-            client.shutdown();
+            client.begin_shutdown();
+        }
+        for client in self.clients.values_mut() {
+            client.finish_shutdown(deadline);
         }
         self.clients.clear();
         self.diagnostics.clear();
@@ -1171,6 +1227,77 @@ while True:
         assert!(calls > 0, "new client never received document text");
         assert!(cleared, "new client did not publish clean diagnostics");
         hub.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_kills_a_server_that_ignores_exit() {
+        let Some(py) = lsp::find_on_path_in("python3", &std::env::var("PATH").unwrap_or_default())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("waypad-lsp-hung-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hung_lsp.py");
+        // Answers `initialize`, then ignores everything (including
+        // shutdown + exit) forever.
+        std::fs::write(
+            &script,
+            r#"
+import sys, json, time
+headers = {}
+while True:
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    line = line.strip()
+    if not line:
+        break
+    k, v = line.decode().split(':', 1)
+    headers[k.strip().lower()] = v.strip()
+n = int(headers.get('content-length', '0'))
+msg = json.loads(sys.stdin.buffer.read(n) or b'null')
+body = json.dumps({'jsonrpc': '2.0', 'id': msg.get('id'), 'result': {'capabilities': {}}}).encode()
+sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
+sys.stdout.buffer.flush()
+while True:
+    time.sleep(3600)
+"#,
+        )
+        .unwrap();
+        let cmd = vec![
+            py.to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        ];
+        let mut client = LspClient::spawn("hung".into(), &cmd, "file:///tmp", "tmp", None).unwrap();
+        wait_for(&mut client, "ready", |e| matches!(e, ClientEvent::Ready));
+        let pid = client.child.as_ref().unwrap().id();
+        let started = Instant::now();
+        client.shutdown();
+        // The grace is short (closing the window must not freeze
+        // on a slow server teardown); the bound here stays generous
+        // so a loaded test machine cannot flake it.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown of a hung server took {:?}",
+            started.elapsed()
+        );
+        // Shutdown may return before the killed child is reaped;
+        // it must still be gone promptly (SIGKILL cannot be ignored).
+        // Reap it ourselves here: in the app the event loop's tick
+        // (`waitpid(-1)`) does this, a unit test has no tick.
+        let proc_dir = format!("/proc/{pid}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(&proc_dir).exists() && Instant::now() < deadline {
+            unsafe {
+                libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !std::path::Path::new(&proc_dir).exists(),
+            "hung server {pid} survived shutdown"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
