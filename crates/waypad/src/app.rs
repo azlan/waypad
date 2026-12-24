@@ -469,6 +469,9 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     ResetZoom,
+    SidebarFontIn,
+    SidebarFontOut,
+    SidebarFontReset,
     ToggleWordWrap,
     ToggleIndentGuides,
     ToggleWhitespace,
@@ -2428,6 +2431,18 @@ impl App {
                     self.cycle_tab(if shift { -1 } else { 1 });
                     return;
                 }
+                s if (s == KEY_plus || s == KEY_equal) && alt => {
+                    self.exec_action(Action::SidebarFontIn);
+                    return;
+                }
+                s if s == KEY_minus && alt => {
+                    self.exec_action(Action::SidebarFontOut);
+                    return;
+                }
+                s if s == KEY_0 && alt => {
+                    self.exec_action(Action::SidebarFontReset);
+                    return;
+                }
                 s if s == KEY_plus || s == KEY_equal => {
                     self.settings.font_size = (self.settings.font_size + 1.0).min(32.0);
                     self.session_dirty = true;
@@ -3473,6 +3488,18 @@ impl App {
                 self.settings.font_size = 13.0;
                 self.session_dirty = true;
             }
+            Action::SidebarFontIn => {
+                self.settings.sidebar_font_size = (self.settings.sidebar_font_size + 1.0).min(24.0);
+                self.session_dirty = true;
+            }
+            Action::SidebarFontOut => {
+                self.settings.sidebar_font_size = (self.settings.sidebar_font_size - 1.0).max(8.0);
+                self.session_dirty = true;
+            }
+            Action::SidebarFontReset => {
+                self.settings.sidebar_font_size = 12.0;
+                self.session_dirty = true;
+            }
             Action::About => {
                 self.dialog = Some(Dialog::About);
             }
@@ -4279,19 +4306,24 @@ impl App {
                     let max_w = (w - 200.0).max(140.0);
                     sb.width = (ui.st.pointer.0 - sr.x).clamp(120.0, max_w);
                 }
+                // Sidebar font is its own setting (12pt default,
+                // 8..24 via View menu / Ctrl+Alt+=/-/0); header and
+                // row heights scale with it (24/20px at the default).
+                let sb_font = self.settings.sidebar_font_size.clamp(8.0, 24.0);
+                let header_h = sb_font * 2.0;
                 ui.text(
                     sr.x + 10.0,
-                    ui.line_top(Rect::new(sr.x, sr.y, sr.w, 24.0), 12.0),
+                    ui.line_top(Rect::new(sr.x, sr.y, sr.w, header_h), sb_font),
                     &sb.root
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| sb.root.display().to_string()),
                     FontKind::SansBold,
-                    12.0,
+                    sb_font,
                     ui.st.palette.text_dim,
                 );
-                let list = Rect::new(sr.x, sr.y + 24.0, sr.w, (sr.h - 24.0).max(0.0));
-                let row_h = 20.0;
+                let list = Rect::new(sr.x, sr.y + header_h, sr.w, (sr.h - header_h).max(0.0));
+                let row_h = (sb_font * 5.0 / 3.0).max(sb_font + 4.0);
                 let rows = (list.h / row_h).floor().max(1.0) as usize;
                 let max_scroll = (sb.rows.len().saturating_sub(rows)) as f64 * row_h;
                 if ui.hovered(list) && ui.st.wheel != 0 {
@@ -4334,10 +4366,10 @@ impl App {
                     }
                     ui.text(
                         indent + 12.0,
-                        ui.line_top(rr, 12.0),
+                        ui.line_top(rr, sb_font),
                         &row.name,
                         FontKind::Sans,
-                        12.0,
+                        sb_font,
                         if row.is_dir {
                             ui.st.palette.text
                         } else {
@@ -4858,6 +4890,9 @@ impl App {
                     MenuItem::action("Zoom In", "Ctrl++"),
                     MenuItem::action("Zoom Out", "Ctrl+-"),
                     MenuItem::action("Reset Zoom", "Ctrl+0"),
+                    MenuItem::action("Increase Sidebar Font", "Ctrl+Alt++"),
+                    MenuItem::action("Decrease Sidebar Font", "Ctrl+Alt+-"),
+                    MenuItem::action("Reset Sidebar Font", "Ctrl+Alt+0"),
                 ],
             },
             MenuDef {
@@ -6903,6 +6938,9 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("View", "Zoom In") => Action::ZoomIn,
         ("View", "Zoom Out") => Action::ZoomOut,
         ("View", "Reset Zoom") => Action::ResetZoom,
+        ("View", "Increase Sidebar Font") => Action::SidebarFontIn,
+        ("View", "Decrease Sidebar Font") => Action::SidebarFontOut,
+        ("View", "Reset Sidebar Font") => Action::SidebarFontReset,
         ("Tabs", "Next Tab") => Action::NextTab,
         ("Tabs", "Previous Tab") => Action::PrevTab,
         ("Tabs", "Move to Other View") => Action::MoveTabOther,
@@ -10261,6 +10299,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let app = App::new(store, true, true, &[]);
         assert!(app.sidebar.is_none());
+    }
+
+    #[test]
+    fn sidebar_font_size_actions_clamp_reset_and_draw() {
+        let store = temp_store("sbfont");
+        let mut app = App::new(store, false, true, &[]);
+        assert_eq!(app.settings.sidebar_font_size, 12.0);
+        for _ in 0..30 {
+            app.exec_action(Action::SidebarFontIn);
+        }
+        assert_eq!(app.settings.sidebar_font_size, 24.0);
+        for _ in 0..30 {
+            app.exec_action(Action::SidebarFontOut);
+        }
+        assert_eq!(app.settings.sidebar_font_size, 8.0);
+        app.exec_action(Action::SidebarFontIn);
+        app.exec_action(Action::SidebarFontReset);
+        assert_eq!(app.settings.sidebar_font_size, 12.0);
+        // Editor zoom is independent.
+        assert_eq!(app.settings.font_size, 13.0);
+        // Menu paths resolve.
+        let path = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        assert!(matches!(
+            menu_action(&path("View", "Increase Sidebar Font")),
+            Some(Action::SidebarFontIn)
+        ));
+        assert!(matches!(
+            menu_action(&path("View", "Decrease Sidebar Font")),
+            Some(Action::SidebarFontOut)
+        ));
+        // Drawing at the maximum size (scaled header/rows) works.
+        app.settings.sidebar_font_size = 24.0;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../waypad-core/src");
+        app.sidebar = Some(Sidebar::new(root));
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 900.0, 600.0);
     }
 
     #[test]

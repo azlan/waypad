@@ -300,6 +300,8 @@ impl Default for WindowSession {
 #[serde(default)]
 pub struct EditorSettings {
     pub font_size: f64,
+    /// Folder sidebar text size (independent of the editor font).
+    pub sidebar_font_size: f64,
     pub dark_theme: bool,
     pub tab_width: usize,
     pub show_line_numbers: bool,
@@ -316,6 +318,7 @@ impl Default for EditorSettings {
     fn default() -> Self {
         Self {
             font_size: 13.0,
+            sidebar_font_size: 12.0,
             dark_theme: false,
             tab_width: 4,
             show_line_numbers: true,
