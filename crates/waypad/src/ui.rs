@@ -166,6 +166,10 @@ pub struct UiState {
     pub open_combo: Option<String>,
     /// Keyboard-highlighted item in the open menu dropdown.
     pub menu_sel: Option<usize>,
+    /// Keyboard-highlighted item in the open submenu.
+    pub submenu_sel: Option<usize>,
+    /// True when the submenu was entered by keyboard (not hover).
+    pub submenu_kbd: bool,
     /// Overlay widgets (menus, combo lists, dialogs) claim presses
     /// ahead of widgets drawn earlier beneath them.
     pub claim_priority: bool,
@@ -217,6 +221,7 @@ impl UiState {
         // press whose release happened elsewhere must not fire when a
         // later release lands on it.
         self.active = None;
+        self.submenu_kbd = false;
         self.pointer = (x, y);
     }
     pub fn on_release(&mut self, x: f64, y: f64) {
@@ -232,6 +237,9 @@ impl UiState {
         self.pointer = (x, y);
     }
     pub fn on_move(&mut self, x: f64, y: f64) {
+        if (x, y) != self.pointer {
+            self.submenu_kbd = false;
+        }
         self.pointer = (x, y);
     }
     pub fn on_wheel(&mut self, steps: i64) {
@@ -1278,7 +1286,11 @@ impl<'a> Ui<'a> {
         if w_total + dx < avail && w_total > avail {
             dx = (avail - w_total).max(dx);
         }
-        // selection highlight
+        let _ = self.ctx.save();
+        self.ctx
+            .rectangle(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
+        let _ = self.ctx.clip();
+        // selection highlight (clipped to the field)
         if let Some(a) = anchor {
             let (lo, hi) = (a.min(cursor), a.max(cursor).min(value.len()));
             if lo < hi {
@@ -1296,10 +1308,6 @@ impl<'a> Ui<'a> {
                 );
             }
         }
-        let _ = self.ctx.save();
-        self.ctx
-            .rectangle(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
-        let _ = self.ctx.clip();
         let fg = if enabled {
             self.st.palette.text
         } else {
@@ -1788,8 +1796,16 @@ impl<'a> Ui<'a> {
         let mut iy = y - 1.0 + pad;
         let mut idx = 0usize;
         for item in items {
-            // Keyboard highlight only applies to the top-level list.
-            let kbd = path.len() == 1 && self.st.menu_sel == Some(idx);
+            // Keyboard highlight applies to the active level (top
+            // menu or the currently open submenu).
+            let level = path.join("/");
+            let kbd = (path.len() == 1
+                && self.st.open_submenu.is_none()
+                && self.st.menu_sel == Some(idx))
+                || (path.len() > 1
+                    && self.st.submenu_kbd
+                    && self.st.open_submenu.as_deref() == Some(level.as_str())
+                    && self.st.submenu_sel == Some(idx));
             idx += 1;
             match item {
                 MenuItem::Separator => {

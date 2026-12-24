@@ -14,8 +14,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -44,8 +44,9 @@ pub enum LspEffect {
     Status(String),
 }
 
-/// One open buffer as the app wants it synced this round. `text` is
-/// only materialized by the caller when the hub revision differs.
+/// One open buffer as the app wants it synced this round. Document
+/// text is only materialized by the hub for clients that actually
+/// need a `didOpen`/`didChange`.
 pub struct SyncDoc {
     pub uri: String,
     pub language_id: String,
@@ -54,10 +55,9 @@ pub struct SyncDoc {
     pub command: Vec<String>,
     pub server_name: String,
     pub revision: u64,
-    pub text: String,
 }
 
-type ClientKey = (String, String); // (command line, root uri)
+pub type ClientKey = (String, String); // (command line, root uri)
 
 fn key_of(doc: &SyncDoc) -> ClientKey {
     (doc.command.join(" "), doc.root_uri.clone())
@@ -108,20 +108,17 @@ struct SentDoc {
 
 pub struct LspClient {
     name: String,
-    stdin: Arc<Mutex<ChildStdin>>,
+    /// Dedicated writer thread owns `ChildStdin`: neither the Wayland
+    /// loop nor the reader thread ever blocks on a full server pipe.
+    writer: mpsc::Sender<Vec<u8>>,
     child: Option<Child>,
     rx: mpsc::Receiver<Wire>,
     state: ClientState,
+    dead_emitted: bool,
     next_id: i64,
     init_id: i64,
     pending: HashMap<i64, PendingKind>,
     open_docs: HashMap<String, SentDoc>,
-}
-
-fn write_frame(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) -> std::io::Result<()> {
-    let mut w = stdin.lock().unwrap();
-    w.write_all(&lsp::encode_message(msg))?;
-    w.flush()
 }
 
 /// Reader-thread auto-reply for a server->client request: null, except
@@ -162,10 +159,29 @@ impl LspClient {
             cmd.stderr(Stdio::null());
         }
         let mut child = cmd.spawn()?;
-        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("piped stdin")));
+        let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
         let (tx, rx) = mpsc::channel::<Wire>();
-        let thread_stdin = Arc::clone(&stdin);
+        let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
+        let writer_tx_reply = writer_tx.clone();
+        let writer_dead = tx.clone();
+        let wake_writer = wake_w.as_ref().and_then(|f| f.try_clone().ok());
+        std::thread::spawn(move || {
+            let mut w = stdin;
+            while let Ok(frame) = writer_rx.recv() {
+                if let Err(e) = w.write_all(&frame).and_then(|_| w.flush()) {
+                    let _ = writer_dead.send(Wire::Eof);
+                    if let Some(fd) = wake_writer.as_ref() {
+                        let mut f = std::mem::ManuallyDrop::new(unsafe {
+                            std::fs::File::from_raw_fd(fd.as_raw_fd())
+                        });
+                        let _ = f.write_all(&[1u8]);
+                    }
+                    eprintln!("LSP writer stopped: {e}");
+                    break;
+                }
+            }
+        });
         std::thread::spawn(move || {
             let mut parser = lsp::FrameParser::new();
             let mut buf = [0u8; 8192];
@@ -192,9 +208,14 @@ impl LspClient {
                             };
                             let is_request = msg.get("id").is_some() && msg.get("method").is_some();
                             if is_request {
-                                // Answer here: the writer lock is the
-                                // only shared state, no main-thread hop.
-                                let _ = write_frame(&thread_stdin, &auto_reply(&msg));
+                                // Enqueue the reply for the writer
+                                // thread instead of taking its lock.
+                                if writer_tx_reply
+                                    .send(lsp::encode_message(&auto_reply(&msg)))
+                                    .is_err()
+                                {
+                                    return;
+                                }
                                 continue;
                             }
                             if tx.send(Wire::Msg(msg)).is_err() {
@@ -208,10 +229,11 @@ impl LspClient {
         });
         let mut client = LspClient {
             name,
-            stdin,
+            writer: writer_tx,
             child: Some(child),
             rx,
             state: ClientState::Initializing,
+            dead_emitted: false,
             next_id: 10,
             init_id: 1,
             pending: HashMap::new(),
@@ -222,7 +244,7 @@ impl LspClient {
             "initialize",
             lsp::initialize_params(root_uri, root_name, std::process::id()),
         );
-        if write_frame(&client.stdin, &init).is_err() {
+        if !client.send(&init) {
             client.state = ClientState::Dead;
         }
         Ok(client)
@@ -236,7 +258,14 @@ impl LspClient {
         if self.state == ClientState::Dead {
             return false;
         }
-        write_frame(&self.stdin, msg).is_ok()
+        if self.writer.send(lsp::encode_message(msg)).is_ok() {
+            true
+        } else {
+            // A dead writer thread means the server pipe is gone.
+            self.state = ClientState::Dead;
+            self.pending.clear();
+            false
+        }
     }
 
     fn alloc_id(&mut self) -> i64 {
@@ -311,10 +340,7 @@ impl LspClient {
         while let Ok(wire) = self.rx.try_recv() {
             match wire {
                 Wire::Eof => {
-                    if self.state != ClientState::Dead {
-                        self.state = ClientState::Dead;
-                        out.push(ClientEvent::Dead);
-                    }
+                    self.state = ClientState::Dead;
                 }
                 Wire::Msg(msg) => {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
@@ -373,6 +399,11 @@ impl LspClient {
                 }
             }
         }
+        if self.state == ClientState::Dead && !self.dead_emitted {
+            self.dead_emitted = true;
+            self.pending.clear();
+            out.push(ClientEvent::Dead);
+        }
         out
     }
 
@@ -385,12 +416,19 @@ impl LspClient {
             let _ = self.send(&lsp::notification("exit", Value::Null));
         }
         self.state = ClientState::Dead;
+        self.dead_emitted = true;
+        // Drop the writer queue so the writer thread finishes and the
+        // child sees EOF on stdin.
+        let (writer, _) = mpsc::channel();
+        self.writer = writer;
         if let Some(mut child) = self.child.take() {
             for _ in 0..30 {
                 match child.try_wait() {
                     Ok(Some(_)) => return,
                     Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => break,
+                    // Already reaped or unknown status: never signal a
+                    // pid that may have been recycled.
+                    Err(_) => return,
                 }
             }
             let _ = child.kill();
@@ -404,6 +442,10 @@ impl Drop for LspClient {
         // A leaked language server would outlive the editor (tests
         // drop clients without a polite shutdown).
         if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => {}
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -420,8 +462,10 @@ pub struct LspHub {
     /// Keys whose spawn/startup failed: never retry this session
     /// (a missing rust-analyzer must not be re-exec'd per keystroke).
     failed: HashSet<ClientKey>,
-    /// Uri -> when its changed revision was first seen (debounce).
-    pending_change: HashMap<String, Instant>,
+    /// (client, uri) -> when its changed revision was first seen
+    /// (debounce). Keyed per client so a server's death cannot leave
+    /// an eternal zero-timeout entry behind.
+    pending_change: HashMap<(ClientKey, String), Instant>,
     /// Whether `sync` may spawn servers. Off in unit tests (they
     /// must never talk to the user's toolchain); the hub test flips
     /// it on to drive a fake server. The app only calls `sync` from
@@ -502,16 +546,6 @@ impl LspHub {
         due
     }
 
-    /// Revision last sent for `uri`, so the caller can skip copying
-    /// the buffer text when nothing changed.
-    pub fn doc_sent_revision(&self, uri: &str) -> Option<u64> {
-        self.clients
-            .values()
-            .filter_map(|c| c.open_docs.get(uri))
-            .map(|s| s.revision)
-            .next()
-    }
-
     pub fn has_server_for(&self, uri: &str) -> bool {
         self.clients.values().any(|c| c.open_docs.contains_key(uri))
     }
@@ -528,9 +562,14 @@ impl LspHub {
     }
 
     /// Diff the wanted buffers against what the servers were told:
-    /// open new ones, close vanished ones, debounce changes. Called
-    /// every event-loop tick.
-    pub fn sync(&mut self, docs: Vec<SyncDoc>) -> Vec<LspEffect> {
+    /// open new ones, close vanished ones, debounce changes. The diff
+    /// is per `(client, uri)` so changing workspace roots closes the
+    /// old server's view and opens the new one with real text.
+    /// Called every event-loop tick.
+    pub fn sync<F>(&mut self, docs: Vec<SyncDoc>, mut text_for: F) -> Vec<LspEffect>
+    where
+        F: FnMut(&ClientKey, &str) -> String,
+    {
         let mut effects = Vec::new();
         if std::env::var_os("WAYPAD_DISABLE_LSP").is_some() {
             return effects;
@@ -538,25 +577,35 @@ impl LspHub {
         if !self.allow_spawn {
             return effects;
         }
-        let wanted: HashSet<&str> = docs.iter().map(|d| d.uri.as_str()).collect();
-        // Close buffers that vanished (tab closed, saved elsewhere).
-        let mut closed: Vec<String> = Vec::new();
-        for client in self.clients.values_mut() {
+        let wanted: HashSet<(ClientKey, String)> =
+            docs.iter().map(|d| (key_of(d), d.uri.clone())).collect();
+        // Close (client, uri) pairs that are no longer wanted: the
+        // tab closed, or its workspace root changed to another server.
+        let mut closed: Vec<(ClientKey, String)> = Vec::new();
+        for (key, client) in &mut self.clients {
             let gone: Vec<String> = client
                 .open_docs
                 .keys()
-                .filter(|u| !wanted.contains(u.as_str()))
+                .filter(|u| !wanted.contains(&(key.clone(), (*u).clone())))
                 .cloned()
                 .collect();
             for uri in gone {
                 client.close_doc(&uri);
-                closed.push(uri);
+                closed.push((key.clone(), uri));
             }
         }
-        for uri in closed {
-            self.diagnostics.remove(&uri);
-            self.pending_change.remove(&uri);
+        for (key, uri) in closed {
+            self.pending_change.remove(&(key, uri.clone()));
+            if !self
+                .clients
+                .values()
+                .any(|c| c.open_docs.contains_key(&uri))
+            {
+                self.diagnostics.remove(&uri);
+            }
         }
+        self.pending_change
+            .retain(|(key, _), _| self.clients.contains_key(key) && !self.failed.contains(key));
 
         for doc in &docs {
             let key = key_of(doc);
@@ -591,23 +640,26 @@ impl LspHub {
             if !client.is_ready() {
                 continue; // opened next round, once initialized
             }
+            let pc_key = (key.clone(), doc.uri.clone());
             match client.open_docs.get(&doc.uri) {
                 None => {
-                    client.open_doc(&doc.uri, &doc.language_id, doc.revision, &doc.text);
-                    self.pending_change.remove(&doc.uri);
+                    let text = text_for(&key, &doc.uri);
+                    client.open_doc(&doc.uri, &doc.language_id, doc.revision, &text);
+                    self.pending_change.remove(&pc_key);
                 }
                 Some(sent) if sent.revision != doc.revision => {
                     let first = *self
                         .pending_change
-                        .entry(doc.uri.clone())
+                        .entry(pc_key.clone())
                         .or_insert_with(Instant::now);
                     if first.elapsed() >= SYNC_DEBOUNCE {
-                        client.change_doc(&doc.uri, doc.revision, &doc.text);
-                        self.pending_change.remove(&doc.uri);
+                        let text = text_for(&key, &doc.uri);
+                        client.change_doc(&doc.uri, doc.revision, &text);
+                        self.pending_change.remove(&pc_key);
                     }
                 }
                 Some(_) => {
-                    self.pending_change.remove(&doc.uri);
+                    self.pending_change.remove(&pc_key);
                 }
             }
         }
@@ -653,8 +705,23 @@ impl LspHub {
             }
         }
         for key in dead {
+            let open_uris: Vec<String> = self
+                .clients
+                .get(&key)
+                .map(|c| c.open_docs.keys().cloned().collect())
+                .unwrap_or_default();
+            self.pending_change.retain(|(k, _), _| k != &key);
             self.failed.insert(key.clone());
             self.clients.remove(&key);
+            for uri in open_uris {
+                if !self
+                    .clients
+                    .values()
+                    .any(|c| c.open_docs.contains_key(&uri))
+                {
+                    self.diagnostics.remove(&uri);
+                }
+            }
         }
         effects
     }
@@ -877,7 +944,7 @@ while True:
             script.to_string_lossy().into_owned(),
         ];
         let uri = "file:///tmp/x.rs".to_string();
-        let make_doc = |revision: u64, text: &str| SyncDoc {
+        let make_doc = |revision: u64| SyncDoc {
             uri: uri.clone(),
             language_id: "rust".to_string(),
             root_uri: "file:///tmp".to_string(),
@@ -885,19 +952,19 @@ while True:
             command: command.clone(),
             server_name: "fake".to_string(),
             revision,
-            text: text.to_string(),
         };
         // Pump sync+poll until `pred` accepts an effect (sync drives
         // spawning, opening, debounced changes; poll delivers).
         fn pump_until<F: FnMut(&LspEffect) -> bool>(
             hub: &mut LspHub,
             make: &dyn Fn() -> SyncDoc,
+            text: &str,
             what: &str,
             mut pred: F,
         ) -> LspEffect {
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                let _ = hub.sync(vec![make()]);
+                let _ = hub.sync(vec![make()], |_, _| text.to_string());
                 for effect in hub.poll() {
                     if pred(&effect) {
                         return effect;
@@ -913,7 +980,8 @@ while True:
         // didOpen publishes the BAD diagnostic.
         let effect = pump_until(
             &mut hub,
-            &|| make_doc(1, "ok\nBAD now\n"),
+            &|| make_doc(1),
+            "ok\nBAD now\n",
             "open diagnostics",
             |e| matches!(e, LspEffect::Diagnostics { .. }),
         );
@@ -929,7 +997,6 @@ while True:
             _ => unreachable!(),
         }
         assert!(hub.has_server_for(&uri));
-        assert_eq!(hub.doc_sent_revision(&uri), Some(1));
         // Store converted diagnostics, then edit the BAD away: the
         // debounced didChange must produce a fresh (empty) publish.
         hub.set_diagnostics(
@@ -944,16 +1011,165 @@ while True:
         );
         let effect = pump_until(
             &mut hub,
-            &|| make_doc(2, "all good\n"),
+            &|| make_doc(2),
+            "all good\n",
             "change diagnostics",
             |e| matches!(e, LspEffect::Diagnostics { diagnostics, .. } if diagnostics.is_empty()),
         );
         assert!(matches!(effect, LspEffect::Diagnostics { .. }));
-        assert_eq!(hub.doc_sent_revision(&uri), Some(2));
         // Closing the last view sends didClose and drops diagnostics.
-        let _ = hub.sync(vec![]);
+        let _ = hub.sync(vec![], |_, _| String::new());
         assert!(!hub.has_server_for(&uri));
         assert!(hub.diagnostics_for(&uri).is_empty());
+        hub.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_server_clears_diagnostics_and_debounce() {
+        let Some(py) = lsp::find_on_path_in("python3", &std::env::var("PATH").unwrap_or_default())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("waypad-lsp-dead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_die.py");
+        // Publish a diagnostic, then die when asked to change to "DIE".
+        let mut src = FAKE_SERVER.to_string();
+        src = src.replace(
+            "        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics'",
+            "        if 'DIE' in text: sys.exit(0)\n        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics'",
+        );
+        std::fs::write(&script, src).unwrap();
+        let command = vec![
+            py.to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        ];
+        let uri = "file:///tmp/die.rs".to_string();
+        let make_doc = |revision: u64| SyncDoc {
+            uri: uri.clone(),
+            language_id: "rust".to_string(),
+            root_uri: "file:///tmp".to_string(),
+            root_name: "tmp".to_string(),
+            command: command.clone(),
+            server_name: "fake".to_string(),
+            revision,
+        };
+        let mut hub = LspHub::new();
+        hub.allow_spawn = true;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut got_diag = false;
+        while Instant::now() < deadline {
+            let _ = hub.sync(vec![make_doc(1)], |_, _| "BAD\n".to_string());
+            for eff in hub.poll() {
+                if matches!(eff, LspEffect::Diagnostics { .. }) {
+                    got_diag = true;
+                }
+            }
+            if got_diag {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_diag, "fake server never published diagnostics");
+        hub.set_diagnostics(
+            uri.clone(),
+            vec![lsp::Diagnostic {
+                start: waypad_core::Pos::new(0, 0),
+                end: waypad_core::Pos::new(0, 3),
+                severity: lsp::Severity::Error,
+                message: "fake error".into(),
+                source: None,
+            }],
+        );
+        let mut died = false;
+        while Instant::now() < deadline {
+            let _ = hub.sync(vec![make_doc(2)], |_, _| "DIE\n".to_string());
+            for eff in hub.poll() {
+                if matches!(eff, LspEffect::Status(s) if s.contains("exited")) {
+                    died = true;
+                }
+            }
+            if died {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(died, "fake server exit was not reported");
+        assert!(hub.diagnostics_for(&uri).is_empty());
+        assert_ne!(hub.next_due(), Some(Duration::ZERO));
+        // No respawn loop after failure.
+        let _ = hub.sync(vec![make_doc(3)], |_, _| "ok\n".to_string());
+        assert!(!hub.has_clients());
+        hub.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_root_change_sends_full_text_to_new_client() {
+        let Some(py) = lsp::find_on_path_in("python3", &std::env::var("PATH").unwrap_or_default())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("waypad-lsp-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_lsp.py");
+        std::fs::write(&script, FAKE_SERVER).unwrap();
+        let command = vec![
+            py.to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        ];
+        let uri = "file:///tmp/root.rs".to_string();
+        let make_doc = |root_uri: &str, revision: u64| SyncDoc {
+            uri: uri.clone(),
+            language_id: "rust".to_string(),
+            root_uri: root_uri.to_string(),
+            root_name: "tmp".to_string(),
+            command: command.clone(),
+            server_name: "fake".to_string(),
+            revision,
+        };
+        let mut hub = LspHub::new();
+        hub.allow_spawn = true;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut got_bad = false;
+        while Instant::now() < deadline {
+            let _ = hub.sync(vec![make_doc("file:///tmp", 1)], |_, _| {
+                "ok\nBAD line\n".to_string()
+            });
+            for eff in hub.poll() {
+                if matches!(eff, LspEffect::Diagnostics { diagnostics, .. } if !diagnostics.is_empty())
+                {
+                    got_bad = true;
+                }
+            }
+            if got_bad {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_bad);
+        let mut calls = 0;
+        let mut cleared = false;
+        while Instant::now() < deadline {
+            let _ = hub.sync(vec![make_doc("file:///tmp/other", 2)], |_, u| {
+                assert_eq!(u, uri);
+                calls += 1;
+                "ok\n".to_string()
+            });
+            for eff in hub.poll() {
+                if matches!(eff, LspEffect::Diagnostics { diagnostics, .. } if diagnostics.is_empty())
+                {
+                    cleared = true;
+                }
+            }
+            if cleared {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(calls > 0, "new client never received document text");
+        assert!(cleared, "new client did not publish clean diagnostics");
         hub.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
     }

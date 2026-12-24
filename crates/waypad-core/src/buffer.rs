@@ -93,12 +93,12 @@ fn fenwick_find(bit: &[u64], target: u64) -> usize {
 
 /// Per-line char counts (`+1` each) in variable-size blocks (split
 /// at 2x `COUNT_BLOCK_LINES`) with Fenwick trees over block char
-/// sums and block line counts. Storage is 4 bytes per line, which
+/// sums and block line counts. Storage is 8 bytes per line, which
 /// matters for multi-million-line files; edits touch one block plus
 /// O(log blocks) updates (a split or a spanning removal rebuilds).
 #[derive(Clone, Debug)]
 struct LineCounts {
-    blocks: Vec<Vec<u32>>,
+    blocks: Vec<Vec<u64>>,
     /// Fenwick over block char sums.
     bit: Vec<u64>,
     /// Fenwick over block lengths (line offset of each block).
@@ -118,7 +118,7 @@ impl LineCounts {
         }
     }
 
-    fn from_values(values: impl Iterator<Item = u32>) -> Self {
+    fn from_values(values: impl Iterator<Item = u64>) -> Self {
         let mut s = Self::new();
         for v in values {
             s.len += 1;
@@ -180,7 +180,7 @@ impl LineCounts {
         self.total
     }
 
-    fn get(&self, i: usize) -> u32 {
+    fn get(&self, i: usize) -> u64 {
         if i >= self.len {
             return 0;
         }
@@ -189,7 +189,7 @@ impl LineCounts {
         self.blocks[b][off]
     }
 
-    fn set(&mut self, i: usize, value: u32) {
+    fn set(&mut self, i: usize, value: u64) {
         if i >= self.len {
             return;
         }
@@ -202,8 +202,8 @@ impl LineCounts {
         Self::tree_add(&mut self.bit, b, delta);
     }
 
-    fn insert_at(&mut self, i: usize, values: impl Iterator<Item = u32>) {
-        let values: Vec<u32> = values.collect();
+    fn insert_at(&mut self, i: usize, values: impl Iterator<Item = u64>) {
+        let values: Vec<u64> = values.collect();
         if values.is_empty() {
             return;
         }
@@ -240,7 +240,7 @@ impl LineCounts {
         }
         let bs = self.block_of_line(s);
         let be = self.block_of_line(e - 1);
-        let mut vals: Vec<u32> = Vec::new();
+        let mut vals: Vec<u64> = Vec::new();
         let mut removed: u64 = 0;
         for b in bs..=be {
             let base = self.block_line(b);
@@ -255,7 +255,7 @@ impl LineCounts {
         }
         self.len -= e - s;
         self.total -= removed;
-        let chunks: Vec<Vec<u32>> = vals.chunks(COUNT_BLOCK_LINES).map(|c| c.to_vec()).collect();
+        let chunks: Vec<Vec<u64>> = vals.chunks(COUNT_BLOCK_LINES).map(|c| c.to_vec()).collect();
         self.blocks.splice(bs..=be, chunks);
         self.rebuild();
     }
@@ -296,7 +296,7 @@ impl LineCounts {
 /// UTF-8): every byte that is not a continuation (`10xxxxxx`).
 /// SWAR: per byte, `masked` holds the top two bits; a continuation
 /// byte is where `masked ^ 0x80..` has a zero byte.
-fn count_leading(bytes: &[u8]) -> u32 {
+fn count_leading(bytes: &[u8]) -> u64 {
     let mut cont = 0usize;
     let mut chunks = bytes.chunks_exact(8);
     for c in &mut chunks {
@@ -310,14 +310,14 @@ fn count_leading(bytes: &[u8]) -> u32 {
         .iter()
         .filter(|b| **b & 0xC0 == 0x80)
         .count();
-    (bytes.len() - cont) as u32
+    (bytes.len() - cont) as u64
 }
 
 /// Per-line char counts (`+1` each) over a whole table, in one
 /// sequential windowed pass.
-fn counts_from_table(table: &PieceTable) -> Vec<u32> {
+fn counts_from_table(table: &PieceTable) -> Vec<u64> {
     let mut out = Vec::new();
-    let mut cur: u32 = 0;
+    let mut cur: u64 = 0;
     let mut pos = 0usize;
     while pos < table.len() {
         let end = (pos + 65_536).min(table.len());
@@ -362,7 +362,7 @@ impl TextBuffer {
         // One sequential pass over the source; per-line index
         // lookups would rescan within blocks.
         let counts =
-            LineCounts::from_values(text.split('\n').map(|l| l.chars().count() as u32 + 1));
+            LineCounts::from_values(text.split('\n').map(|l| l.chars().count() as u64 + 1));
         debug_assert_eq!(counts.len(), lines.line_count());
         Self {
             table,
@@ -477,6 +477,26 @@ impl TextBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.table.is_empty()
+    }
+
+    /// Streaming check for characters outside ISO-8859-1, without
+    /// materializing a mapped document. In valid UTF-8, only a lead
+    /// byte >= 0xC4 can encode a char above U+00FF (0xC2/0xC3 lead
+    /// U+0080..U+00FF; continuation bytes are < 0xC0).
+    pub fn has_non_latin1(&self) -> bool {
+        struct Scan(bool);
+        impl std::io::Write for Scan {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0 |= data.iter().any(|&b| b >= 0xC4);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut scan = Scan(false);
+        let _ = self.write_to(&mut scan);
+        scan.0
     }
 
     /// Streaming document statistics (lines, words, chars) over the
@@ -639,15 +659,15 @@ impl TextBuffer {
             None => (text, None),
         };
         if let Some(rest) = rest {
-            self.counts.set(line, (prefix + char_len(first) + 1) as u32);
+            self.counts.set(line, (prefix + char_len(first) + 1) as u64);
             // Insert one node per new line; the trailing suffix
             // belongs to the last inserted line.
             let added = rest.split('\n').count();
             let mut parts = rest.split('\n');
             let values = (0..added).map(|k| {
-                let n = char_len(parts.next().unwrap_or("")) as u32 + 1;
+                let n = char_len(parts.next().unwrap_or("")) as u64 + 1;
                 if k + 1 == added {
-                    n + suffix as u32
+                    n + suffix as u64
                 } else {
                     n
                 }
@@ -656,7 +676,7 @@ impl TextBuffer {
         } else {
             // No newline: one update, the suffix stays on the line.
             self.counts
-                .set(line, (prefix + char_len(first) + suffix + 1) as u32);
+                .set(line, (prefix + char_len(first) + suffix + 1) as u64);
         }
         self.table.insert(at, text);
         self.lines.apply_insert(&self.table, at, text);
@@ -698,7 +718,7 @@ impl TextBuffer {
         let (qls, _) = self.lines.byte_range(&self.table, q);
         let (prefix, _) = self.prefix_suffix(p, sa - pls);
         let (_, suffix) = self.prefix_suffix(q, sb - qls);
-        self.counts.set(p, (prefix + suffix + 1) as u32);
+        self.counts.set(p, (prefix + suffix + 1) as u64);
         if p != q {
             self.counts.remove_range(p + 1..q + 1);
         }
@@ -1035,11 +1055,11 @@ mod tests {
         };
         for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 1000] {
             let bytes: Vec<u8> = (0..len).map(|_| rnd()).collect();
-            let want = bytes.iter().filter(|b| **b & 0xC0 != 0x80).count() as u32;
+            let want = bytes.iter().filter(|b| **b & 0xC0 != 0x80).count() as u64;
             assert_eq!(count_leading(&bytes), want, "len {len}");
         }
         let all: Vec<u8> = (0..=255u8).collect();
-        let want = all.iter().filter(|b| **b & 0xC0 != 0x80).count() as u32;
+        let want = all.iter().filter(|b| **b & 0xC0 != 0x80).count() as u64;
         assert_eq!(count_leading(&all), want);
     }
 
@@ -1109,7 +1129,7 @@ mod tests {
         // fixed block size: positions must still map correctly.
         let n = 5000usize;
         let mut t = LineCounts::from_values((0..n).map(|_| 2));
-        let mut model: Vec<u32> = vec![2; n];
+        let mut model: Vec<u64> = vec![2; n];
         t.insert_at(10, [7, 7].into_iter());
         model.splice(10..10, [7, 7]);
         assert_eq!(t.len(), model.len());
@@ -1139,9 +1159,19 @@ mod tests {
     }
 
     #[test]
+    fn line_counts_accept_lines_longer_than_u32() {
+        let big = (u32::MAX as u64) + 4096;
+        let t = LineCounts::from_values([big, 2].into_iter());
+        assert_eq!(t.get(0), big);
+        assert_eq!(t.total(), big + 2);
+        assert_eq!(t.find(big - 1), (0, big - 1));
+        assert_eq!(t.find(big), (1, 0));
+    }
+
+    #[test]
     fn line_counts_index_matches_vec_model() {
         let mut t = LineCounts::new();
-        let mut model: Vec<u32> = Vec::new();
+        let mut model: Vec<u64> = Vec::new();
         let mut seed: u64 = 99;
         let mut rnd = |n: usize| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1152,7 +1182,7 @@ mod tests {
                 0 => {
                     let at = rnd(model.len() + 1);
                     let k = 1 + rnd(4);
-                    let vals: Vec<u32> = (0..k).map(|_| (rnd(5) + 1) as u32).collect();
+                    let vals: Vec<u64> = (0..k).map(|_| (rnd(5) + 1) as u64).collect();
                     t.insert_at(at, vals.iter().copied());
                     for (j, v) in vals.iter().enumerate() {
                         model.insert(at + j, *v);
@@ -1166,7 +1196,7 @@ mod tests {
                 }
                 2 if !model.is_empty() => {
                     let at = rnd(model.len());
-                    let v = (rnd(5) + 1) as u32;
+                    let v = (rnd(5) + 1) as u64;
                     t.set(at, v);
                     model[at] = v;
                 }

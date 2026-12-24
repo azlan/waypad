@@ -267,7 +267,7 @@ the journal. Syntax highlighting stays a hand-written
 lexer: accurate enough, and it keeps the binary small and startup
 fast. Multi-GB editing itself is done: chunked line index
 (`largefile::LineIndex`), chunked `PieceLines` with edit resync,
-blocked line counts (4 B/line, replacing the 24 B/line treap),
+blocked line counts (8 B/line with `u64` per-line counts so single lines can exceed 4 GiB chars, replacing the 24 B/line treap),
 and `TextBuffer::from_source` over a `MappedFile` piece-table
 source (`Document::open_mapped`, temp+rename in-place saves);
 measured on a 1 GiB / 14.4M-line tmpfs file: open 576 ms,

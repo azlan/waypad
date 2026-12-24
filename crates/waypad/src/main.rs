@@ -299,6 +299,10 @@ pub struct App {
     /// Extra-window slot ids a launching primary must spawn as
     /// `--window <id>` child processes (drained by `main`).
     pub pending_window_spawns: Vec<String>,
+    /// Pids of `--window` children spawned by this process; only
+    /// these are reaped in `tick` (never `waitpid(-1)`, which would
+    /// steal LSP server statuses).
+    pub slot_children: Vec<u32>,
     /// Scrollbar drag: (pane, tab, grab offset inside the thumb).
     pub sb_drag: Option<(usize, usize, bool, f64)>,
     /// Right-click menu over the editor.
@@ -404,15 +408,13 @@ impl App {
 
     /// Run due timer work: caret blink toggle, key repeat, autosave.
     pub fn tick(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
-        // Reap child window processes so crashed slots do not linger
-        // as zombies under this window.
-        loop {
+        // Reap only our own `--window` children so crashed slots do
+        // not linger as zombies, without stealing LSP child statuses.
+        self.slot_children.retain(|&pid| {
             let mut status = 0i32;
-            let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if r <= 0 {
-                break;
-            }
-        }
+            let r = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+            r == 0
+        });
         // A sibling's Exit (or `kill`, a desktop shutdown) lands here
         // as SIGTERM: save and close just like a local Ctrl+Q.
         if QUIT_SIGNAL.swap(false, std::sync::atomic::Ordering::SeqCst) && !self.quit_all {
@@ -436,8 +438,15 @@ impl App {
         }
         let mut fired = false;
         if let Some(r) = &mut self.repeat {
+            let now = Instant::now();
+            // After a long stall (suspend, slow save, blocking read),
+            // don't emit a burst of synthetic keys that were never
+            // held: at most one repeat per tick to catch up.
+            if r.next + Duration::from_millis(150) < now {
+                r.next = now;
+            }
             let mut n = 0;
-            while r.next <= Instant::now() && n < 8 {
+            while r.next <= now && n < 8 {
                 r.next += r.interval;
                 n += 1;
             }
@@ -1755,9 +1764,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         state.repeat = None;
                     }
                     if state.ui.focus.is_some() || state.dialog_field_focused() {
-                        // File/quit chords stay global even while a text
-                        // field owns the keyboard.
-                        let global = ctrl
+                        // File/quit chords stay global while a text
+                        // field owns the keyboard, but never behind a
+                        // modal dialog or open menu.
+                        let global = state.dialog.is_none()
+                            && state.ui.open_menu.is_none()
+                            && state.ctx_menu.is_none()
+                            && ctrl
                             && matches!(
                                 raw,
                                 xkbcommon::xkb::keysyms::KEY_s
@@ -1903,8 +1916,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         if state.ctrl_down {
                             // Ctrl+wheel zooms, like every text editor.
                             // Wheel down (positive) zooms out.
-                            let fs =
-                                (state.settings.font_size - steps as f64).clamp(8.0, 32.0);
+                            let fs = (state.settings.font_size - steps as f64).clamp(8.0, 32.0);
                             state.settings.font_size = fs;
                             state.session_dirty = true;
                         } else {
@@ -2023,10 +2035,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                     // v3+: tell the source the drop completed with a
                     // non-null mime and a chosen action; otherwise just
                     // destroy (cancels the drag).
-                    if offer.version() >= 3
-                        && received
-                        && action.is_some_and(|a| !a.is_empty())
-                    {
+                    if offer.version() >= 3 && received && action.is_some_and(|a| !a.is_empty()) {
                         offer.finish();
                     }
                     offer.destroy();
@@ -2316,10 +2325,13 @@ fn main() {
     if !app.pending_window_spawns.is_empty() {
         if let Ok(exe) = std::env::current_exe() {
             for id in app.pending_window_spawns.drain(..) {
-                let _ = std::process::Command::new(exe.clone())
+                if let Ok(child) = std::process::Command::new(exe.clone())
                     .arg("--window")
                     .arg(&id)
-                    .spawn();
+                    .spawn()
+                {
+                    app.slot_children.push(child.id());
+                }
             }
         }
     }

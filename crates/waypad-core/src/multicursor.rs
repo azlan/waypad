@@ -133,6 +133,8 @@ impl Document {
         if self.readonly {
             return;
         }
+        let norm = crate::document::LineEnding::Lf.normalize_cow(text);
+        let text = &norm;
         if self.cursor_count() <= 1 || !text.contains('\n') {
             self.insert(text);
             return;
@@ -432,8 +434,10 @@ impl Document {
             return false;
         }
         let cursors = self.all_cursors();
-        let old_offsets: Vec<usize> =
-            cursors.iter().map(|c| self.buffer.offset(c.caret)).collect();
+        let old_offsets: Vec<usize> = cursors
+            .iter()
+            .map(|c| self.buffer.offset(c.caret))
+            .collect();
         let extras_before = self.extra_cursors.clone();
         let caret_before = self.caret;
         let anchor_before = self.anchor;

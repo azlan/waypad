@@ -633,7 +633,9 @@ impl App {
         // persists under its own per-PID namespace, so neither can
         // clobber the other.
         let base = store.clone();
-        let lock = store.acquire_lock();
+        // --no-session is ephemeral: never hold the flock that grants
+        // other instances permission to persist the shared session.
+        let lock = if persist { store.acquire_lock() } else { None };
         let (store, persist_enabled, session, adopted_slot, pending_window_spawns) = if !persist {
             (store, false, None, None, Vec::new())
         } else if lock.is_some() {
@@ -867,6 +869,7 @@ impl App {
             close_discards_state: false,
             pending_close_window_save: false,
             pending_window_spawns,
+            slot_children: Vec::new(),
             sb_drag: None,
             ctx_menu: None,
             recent_files,
@@ -969,10 +972,7 @@ impl App {
             .and_then(|t| t.path.clone())
             .filter(|p| !p.is_empty())
             .map(PathBuf::from);
-        let mut doc = if r
-            .data
-            .starts_with(waypad_core::piece_table::JOURNAL_MAGIC)
-        {
+        let mut doc = if r.data.starts_with(waypad_core::piece_table::JOURNAL_MAGIC) {
             // A journal is only meaningful replayed over the file
             // it was taken against (checked by apply_journal).
             let Some(p) = path.filter(|p| p.exists()) else {
@@ -1010,9 +1010,9 @@ impl App {
         let (backup, backup_rev) = if need_copy {
             // Make the recovered data durable in the base backup dir
             // before dropping a dead namespace's copy.
-            let res = self.store.write_backup_with(&id, |f| {
-                std::io::Write::write_all(f, &r.data)
-            });
+            let res = self
+                .store
+                .write_backup_with(&id, |f| std::io::Write::write_all(f, &r.data));
             match res {
                 Ok(name) => (Some(name), rev),
                 Err(_) => return false,
@@ -1154,6 +1154,9 @@ impl App {
                     let t = self.panes[pi].tabs.remove(ti);
                     self.docs.release(t.doc_id);
                     let pane = &mut self.panes[pi];
+                    if ti < pane.active {
+                        pane.active -= 1;
+                    }
                     if pane.active >= pane.tabs.len() {
                         pane.active = pane.tabs.len().saturating_sub(1);
                     }
@@ -1610,11 +1613,19 @@ impl App {
             .unwrap_or(0);
         let tabs = std::mem::take(&mut self.panes[src].tabs);
         // A mirrored (shared) tab is just a view: merging closes the
-        // view here instead of duplicating it in the target pane. The
-        // document lives on in its other view.
+        // view here instead of duplicating it in the target pane.
+        // Count only *live* views: closed-tab history holds DocId
+        // references for Ctrl+Shift+T and must not count as mirrors.
+        let mut seen: HashSet<DocId> = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != src)
+            .flat_map(|(_, p)| p.tabs.iter().map(|t| t.doc_id))
+            .collect();
         let mut moved = Vec::new();
         for t in tabs {
-            if self.docs.is_shared(t.doc_id) {
+            if !seen.insert(t.doc_id) {
                 self.docs.release(t.doc_id);
             } else {
                 moved.push(t);
@@ -2027,6 +2038,34 @@ impl App {
         })
     }
 
+    /// Resolve the active menu level (top menu or open submenu) and
+    /// its full action path.
+    fn menu_level<'a>(
+        menus: &'a [crate::ui::MenuDef],
+        open: &str,
+        sub: Option<&str>,
+    ) -> Option<(&'a [crate::ui::MenuItem], Vec<String>)> {
+        let m = menus.iter().find(|m| m.label == open)?;
+        let mut path = vec![open.to_string()];
+        let mut items: &'a [crate::ui::MenuItem] = &m.items;
+        if let Some(sub) = sub {
+            let rest = sub.strip_prefix(&format!("{open}/"))?;
+            for label in rest.split('/') {
+                let MenuItem::Submenu {
+                    items: sub_items, ..
+                } = items
+                    .iter()
+                    .find(|i| matches!(i, MenuItem::Submenu { label: l, .. } if l == label))?
+                else {
+                    return None;
+                };
+                path.push(label.to_string());
+                items = sub_items;
+            }
+        }
+        Some((items, path))
+    }
+
     /// Keys while a menu dropdown is open. Returns true when consumed.
     fn menu_key(&mut self, sym: u32) -> bool {
         use xkbcommon::xkb::keysyms::*;
@@ -2038,21 +2077,37 @@ impl App {
             self.ui.open_menu = None;
             return true;
         };
+        let sub = self.ui.open_submenu.clone();
+        let close_all = |app: &mut Self| {
+            app.ui.open_menu = None;
+            app.ui.open_submenu = None;
+            app.ui.menu_sel = None;
+            app.ui.submenu_sel = None;
+            app.ui.submenu_kbd = false;
+        };
+        let in_submenu = sub.is_some() && self.ui.submenu_kbd;
         match sym {
             s if s == KEY_Escape => {
-                self.ui.open_menu = None;
-                self.ui.open_submenu = None;
-                self.ui.menu_sel = None;
+                close_all(self);
                 true
             }
             s if s == KEY_Down || s == KEY_Up => {
-                let items = &menus[mi].items;
+                let active_sub = if in_submenu { sub.as_deref() } else { None };
+                let Some((items, _)) = Self::menu_level(&menus, &open, active_sub) else {
+                    close_all(self);
+                    return true;
+                };
                 let n = items.len();
                 if n == 0 {
                     return true;
                 }
                 let down = s == KEY_Down;
-                let mut cur = match self.ui.menu_sel {
+                let cur = if in_submenu {
+                    self.ui.submenu_sel
+                } else {
+                    self.ui.menu_sel
+                };
+                let mut cur = match cur {
                     Some(c) => c,
                     None => {
                         if down {
@@ -2072,10 +2127,30 @@ impl App {
                         break;
                     }
                 }
-                self.ui.menu_sel = Some(cur);
+                if in_submenu {
+                    self.ui.submenu_sel = Some(cur);
+                } else {
+                    self.ui.menu_sel = Some(cur);
+                }
                 true
             }
             s if s == KEY_Left || s == KEY_Right => {
+                if in_submenu && s == KEY_Left {
+                    self.ui.open_submenu = None;
+                    self.ui.submenu_sel = None;
+                    self.ui.submenu_kbd = false;
+                    return true;
+                }
+                if !in_submenu && s == KEY_Right {
+                    if let Some(sel) = self.ui.menu_sel {
+                        if let Some(MenuItem::Submenu { label, .. }) = menus[mi].items.get(sel) {
+                            self.ui.open_submenu = Some(format!("{open}/{}", label));
+                            self.ui.submenu_sel = None;
+                            self.ui.submenu_kbd = true;
+                            return true;
+                        }
+                    }
+                }
                 let n = menus.len();
                 let next = if s == KEY_Right {
                     (mi + 1) % n
@@ -2085,20 +2160,45 @@ impl App {
                 self.ui.open_menu = Some(menus[next].label.to_string());
                 self.ui.open_submenu = None;
                 self.ui.menu_sel = None;
+                self.ui.submenu_sel = None;
+                self.ui.submenu_kbd = false;
                 true
             }
             s if s == KEY_Return || s == KEY_KP_Enter => {
-                if let Some(sel) = self.ui.menu_sel {
-                    let act = match menus[mi].items.get(sel) {
+                let sel = if in_submenu {
+                    self.ui.submenu_sel
+                } else {
+                    self.ui.menu_sel
+                };
+                if let Some(sel) = sel {
+                    let active_sub = if in_submenu { sub.as_deref() } else { None };
+                    let Some((items, path)) = Self::menu_level(&menus, &open, active_sub) else {
+                        close_all(self);
+                        return true;
+                    };
+                    let mut entered_submenu = false;
+                    let act = match items.get(sel) {
                         Some(MenuItem::Action {
                             label,
                             enabled: true,
                             ..
-                        }) => menu_action(&[open.clone(), label.clone()]),
+                        }) => {
+                            let mut p = path;
+                            p.push(label.clone());
+                            menu_action(&p)
+                        }
+                        Some(MenuItem::Submenu { label, .. }) if !in_submenu => {
+                            entered_submenu = true;
+                            self.ui.open_submenu = Some(format!("{open}/{}", label));
+                            self.ui.submenu_sel = None;
+                            self.ui.submenu_kbd = true;
+                            None
+                        }
                         _ => None,
                     };
-                    self.ui.open_menu = None;
-                    self.ui.menu_sel = None;
+                    if !entered_submenu {
+                        close_all(self);
+                    }
                     if let Some(a) = act {
                         self.exec_action(a);
                     }
@@ -2107,9 +2207,7 @@ impl App {
             }
             _ => {
                 // Any other key dismisses the menu.
-                self.ui.open_menu = None;
-                self.ui.open_submenu = None;
-                self.ui.menu_sel = None;
+                close_all(self);
                 true
             }
         }
@@ -2607,6 +2705,12 @@ impl App {
     fn open_find(&mut self, replace: bool) {
         self.find.open = true;
         self.find.replace = replace;
+        // The "In files" row and the replace row share the second
+        // line: entering Replace leaves In files mode so the focused
+        // `find_r` field is actually drawn.
+        if replace {
+            self.find.in_files = false;
+        }
         // Prefill with the selection.
         if let Some(sel) = self.active_doc().and_then(|d| d.selected_text()) {
             self.find.query = sel;
@@ -2762,6 +2866,7 @@ impl App {
         }
         let mut seen: HashSet<DocId> = HashSet::new();
         let mut wanted: Vec<crate::lsp_client::SyncDoc> = Vec::new();
+        let mut by_uri: HashMap<String, DocId> = HashMap::new();
         for pane in &self.panes {
             for tab in &pane.tabs {
                 if !seen.insert(tab.doc_id) {
@@ -2783,11 +2888,7 @@ impl App {
                 };
                 let uri = doc_uri(doc).unwrap();
                 let root = self.lsp_root(path);
-                let text = if self.lsp.doc_sent_revision(&uri) == Some(doc.revision) {
-                    String::new()
-                } else {
-                    doc.text()
-                };
+                by_uri.insert(uri.clone(), tab.doc_id);
                 wanted.push(crate::lsp_client::SyncDoc {
                     uri,
                     language_id: language_id.to_string(),
@@ -2799,11 +2900,18 @@ impl App {
                     server_name: waypad_core::lsp::command_name(&command),
                     command,
                     revision: doc.revision,
-                    text,
                 });
             }
         }
-        for effect in self.lsp.sync(wanted) {
+        let docs_store = &self.docs;
+        let text_for = |_: &crate::lsp_client::ClientKey, uri: &str| -> String {
+            by_uri
+                .get(uri)
+                .and_then(|id| docs_store.get(*id))
+                .map(|d| d.text())
+                .unwrap_or_default()
+        };
+        for effect in self.lsp.sync(wanted, text_for) {
             self.lsp_apply(effect);
         }
     }
@@ -2943,9 +3051,7 @@ impl App {
                     let open = self.panes.iter().flat_map(|p| p.tabs.iter()).find_map(|t| {
                         let d = t.doc(&self.docs);
                         let same = match (d.path.as_deref(), &canon) {
-                            (Some(a), Some(b)) => {
-                                std::fs::canonicalize(a).ok().as_ref() == Some(b)
-                            }
+                            (Some(a), Some(b)) => std::fs::canonicalize(a).ok().as_ref() == Some(b),
                             (Some(a), None) => a == path.as_path(),
                             _ => false,
                         };
@@ -3066,6 +3172,7 @@ impl App {
         }
         let eligible = self.settings.lsp_enabled
             && self.dialog.is_none()
+            && !ui.st.modal
             && self.ctx_menu.is_none()
             && ui.st.open_menu.is_none()
             && ui.st.focus.is_none()
@@ -3677,11 +3784,16 @@ impl App {
                 self.session_dirty = true;
             }
             Action::SetEncoding(enc) => {
-                if let Some(d) = self.active_doc_mut() {
-                    d.set_encoding(enc);
+                let ok = self.active_doc_mut().is_some_and(|d| d.set_encoding(enc));
+                if ok {
+                    self.backup_due = true;
+                    self.session_dirty = true;
+                } else if enc == waypad_core::Encoding::Latin1 {
+                    self.dialog = Some(Dialog::Message {
+                        title: "Cannot convert to Latin-1".into(),
+                        text: "This buffer contains characters outside ISO-8859-1;\nconverting would lose text.".into(),
+                    });
                 }
-                self.backup_due = true;
-                self.session_dirty = true;
             }
         }
         self.mark_dirty();
@@ -3725,15 +3837,17 @@ impl App {
             return;
         }
         let case = self.find.match_case;
-        let sel = self
-            .active_doc()
-            .and_then(|d| d.selection_range())
-            .map(|(lo, hi)| {
-                let text = self.active_doc().unwrap().buffer.slice(lo, hi);
-                (lo, hi, text)
-            });
-        if let Some((lo, hi, sel)) = sel {
-            if text_matches(&sel, &query, case) {
+        let whole = self.find.whole_word;
+        let sel = self.active_doc().and_then(|d| {
+            let (lo, hi) = d.selection_range()?;
+            let text = d.buffer.slice(lo, hi);
+            let boundaries_ok = !whole
+                || (!(lo.col > 0 && d.buffer.is_word_char_at(Pos::new(lo.line, lo.col - 1)))
+                    && !d.buffer.is_word_char_at(hi));
+            Some((lo, hi, text, boundaries_ok))
+        });
+        if let Some((lo, hi, sel, boundaries_ok)) = sel {
+            if boundaries_ok && text_matches(&sel, &query, case) {
                 if let Some(doc) = self.active_doc_mut() {
                     doc.replace_range(lo, hi, &replacement);
                 }
@@ -4151,7 +4265,11 @@ impl App {
                     );
                 }
                 if let Some((px, py)) = ui.st.press {
-                    if edge.contains(px, py) && !ui.st.press_claimed && !ui.st.blocked(px, py) {
+                    if edge.contains(px, py)
+                        && !ui.st.modal
+                        && !ui.st.press_claimed
+                        && !ui.st.blocked(px, py)
+                    {
                         ui.st.press_claimed = true;
                         self.sidebar_dragging = true;
                     }
@@ -4302,6 +4420,7 @@ impl App {
                     modal,
                     multi_pane: self.panes.len() > 1,
                 };
+                let shared = live_shared_docs(&self.panes);
                 for pi in 0..self.panes.len() {
                     draw_pane(
                         &mut ui,
@@ -4312,6 +4431,7 @@ impl App {
                         &mut fcx,
                         &mut self.docs,
                         &self.lsp,
+                        &shared,
                     );
                 }
             }
@@ -4815,6 +4935,7 @@ fn restore_tab(
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
     let mut doc = None;
+    let mut backup_applied = false;
     if let Some(b) = &ts.backup {
         if let Ok(bytes) = store.read_backup_bytes(b) {
             if bytes.starts_with(waypad_core::piece_table::JOURNAL_MAGIC) {
@@ -4827,6 +4948,7 @@ fn restore_tab(
                         if d.apply_journal(&bytes) {
                             d.dirty = true;
                             doc = Some(d);
+                            backup_applied = true;
                         }
                     }
                 }
@@ -4834,7 +4956,13 @@ fn restore_tab(
                 let mut d = Document::from_text(id.clone(), &text, path.clone());
                 d.dirty = true;
                 doc = Some(d);
+                backup_applied = true;
             }
+        }
+        if !backup_applied {
+            // An unusable backup must not stay referenced by the
+            // session: `sync_tab_backups` would skip rewriting it.
+            let _ = store.remove_backup(b);
         }
     }
     let mut doc = doc.unwrap_or_else(|| match &path {
@@ -4880,6 +5008,7 @@ fn restore_tab(
         // presenting the disk copy as clean is how work disappears.
         doc.dirty = true;
     }
+    let keep_backup = backup_applied && doc.dirty;
     doc.line_ending = parse_le(&ts.line_ending);
     doc.encoding = waypad_core::Encoding::from_key(&ts.encoding);
     doc.bom = ts.bom;
@@ -4889,18 +5018,14 @@ fn restore_tab(
     doc.untitled_title = ts.title.clone();
     doc.caret = doc.buffer.clamp(Pos::new(ts.caret.0, ts.caret.1));
     doc.anchor = ts.anchor.map(|(l, c)| doc.buffer.clamp(Pos::new(l, c)));
-    let backup_rev = doc.revision;
+    let backup_rev = if keep_backup { doc.revision } else { 0 };
     let doc_id = docs.add(doc);
     shared_docs.insert(id, doc_id);
     Tab {
         transient: false,
         placeholder: false,
         backup_rev,
-        backup: if ts.backup.is_some() {
-            ts.backup.clone()
-        } else {
-            None
-        },
+        backup: if keep_backup { ts.backup.clone() } else { None },
         lex: crate::syntax::LexCache::new(),
         wrap: crate::editor::WrapCache::new(),
         lang: crate::syntax::Lang::from_key(&ts.language),
@@ -5227,18 +5352,33 @@ fn tab_index_at(lefts: &[f64], widths: &[f64], x: f64) -> usize {
     widths.len() - 1
 }
 
-fn tab_title(tab: &Tab, docs: &DocumentStore) -> String {
+/// Document ids with more than one *live* tab view (mirrors). Closed
+/// tab history still holds DocId references for reopen, so
+/// `DocumentStore::is_shared` is not enough here.
+fn live_shared_docs(panes: &[Pane]) -> HashSet<DocId> {
+    let mut counts: HashMap<DocId, usize> = HashMap::new();
+    for t in panes.iter().flat_map(|p| p.tabs.iter()) {
+        *counts.entry(t.doc_id).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn tab_title(tab: &Tab, docs: &DocumentStore, shared: &HashSet<DocId>) -> String {
     // Mirrored tabs (a second view of a shared document) carry the
     // same marker the old read-only mirror strip showed.
-    if docs.is_shared(tab.doc_id) {
+    if shared.contains(&tab.doc_id) {
         format!("⇄ {}", tab.doc(docs).title())
     } else {
         tab.doc(docs).title()
     }
 }
 
-fn tab_width(ui: &Ui, tab: &Tab, docs: &DocumentStore) -> f64 {
-    (ui.measure(&tab_title(tab, docs), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
+fn tab_width(ui: &Ui, tab: &Tab, docs: &DocumentStore, shared: &HashSet<DocId>) -> f64 {
+    (ui.measure(&tab_title(tab, docs, shared), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5251,6 +5391,7 @@ fn draw_pane(
     fcx: &mut FrameCtx,
     docs: &mut DocumentStore,
     lsp: &crate::lsp_client::LspHub,
+    shared: &HashSet<DocId>,
 ) {
     let strip = pane.strip_rect;
     let editor_rect = pane.editor_rect;
@@ -5268,7 +5409,7 @@ fn draw_pane(
         .collect();
     let widths: Vec<f64> = visible
         .iter()
-        .map(|&i| tab_width(ui, &pane.tabs[i], docs))
+        .map(|&i| tab_width(ui, &pane.tabs[i], docs, shared))
         .collect();
     let avail = (strip.w - 32.0).max(10.0);
     let total: f64 = widths.iter().map(|w| w + 2.0).sum::<f64>();
@@ -5302,7 +5443,7 @@ fn draw_pane(
                     .path
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| tab_title(&pane.tabs[i], docs));
+                    .unwrap_or_else(|| tab_title(&pane.tabs[i], docs, shared));
                 *fcx.hint = Some((label, tr));
             }
             let bg = if is_active_tab {
@@ -5326,7 +5467,7 @@ fn draw_pane(
                 );
                 tx += 10.0;
             }
-            let title = tab_title(&pane.tabs[i], docs);
+            let title = tab_title(&pane.tabs[i], docs, shared);
             // Preview tabs are italic, like Sublime.
             let kind = if pane.tabs[i].transient {
                 FontKind::SansItalic
@@ -6295,7 +6436,7 @@ fn draw_find_results(ui: &mut Ui, find: &mut FindState, r: Rect, actions: &mut V
     let max = (find.hits.len() as f64 * row_h - r.h).max(0.0);
     find.hits_scroll = find.hits_scroll.clamp(0.0, max);
     let first = (find.hits_scroll / row_h).floor() as usize;
-    let count = (r.h / row_h).floor() as usize + 1;
+    let count = (r.h / row_h).floor() as usize;
     for i in first..(first + count).min(find.hits.len()) {
         let hit = &find.hits[i];
         let rr = Rect::new(r.x, r.y + (i - first) as f64 * row_h, r.w, row_h);
@@ -6382,12 +6523,21 @@ fn draw_find_bar(
     );
     x += w_word + 10.0;
     let w_files = 20.0 + ui.measure("In files", FontKind::Sans, 13.0);
+    let was_in_files = find.in_files;
     ui.checkbox(
         "find_in_files",
         Rect::new(x, y, w_files, 24.0),
         "In files",
         &mut find.in_files,
     );
+    if find.in_files != was_in_files {
+        if find.in_files {
+            find.replace = false;
+        } else {
+            find.hits.clear();
+            find.hits_scroll = 0.0;
+        }
+    }
     x += w_files + 10.0;
     if ui.button("find_prev", Rect::new(x, y, 72.0, 24.0), "Previous", true) {
         actions.push(Action::FindPrev);
@@ -6433,8 +6583,10 @@ fn draw_find_bar(
             ui.st.palette.text,
         );
         let f2 = Rect::new(field_x, y2, 420.0, 24.0);
-        if ui.text_field("find_dir", f2, &mut find.dir, true) == FieldOutcome::Cancelled {
-            actions.push(Action::CloseFind);
+        match ui.text_field("find_dir", f2, &mut find.dir, true) {
+            FieldOutcome::Cancelled => actions.push(Action::CloseFind),
+            FieldOutcome::Submitted => actions.push(Action::RunFindInFiles),
+            _ => {}
         }
         if ui.button(
             "find_all",
@@ -7148,7 +7300,12 @@ fn draw_quick_open(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
     // widgets from claiming a press.
     ui.st.claim_priority = true;
 
-    let field = Rect::new(panel.x + 10.0, panel.y + 10.0, (panel.w - 20.0).max(20.0), 28.0);
+    let field = Rect::new(
+        panel.x + 10.0,
+        panel.y + 10.0,
+        (panel.w - 20.0).max(20.0),
+        28.0,
+    );
     let list = Rect::new(
         panel.x + 6.0,
         panel.y + 46.0,
@@ -7280,7 +7437,14 @@ fn draw_quick_open(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
             let name_w = (list.w * 0.55).max(60.0);
             let name = elide(ui, &f.name, FontKind::SansBold, 13.0, name_w - 16.0);
             let nx = rr.x + 8.0;
-            ui.text(nx, ui.line_top(rr, 13.0), &name, FontKind::SansBold, 13.0, fg);
+            ui.text(
+                nx,
+                ui.line_top(rr, 13.0),
+                &name,
+                FontKind::SansBold,
+                13.0,
+                fg,
+            );
             let detail = if f.display == f.name {
                 String::new()
             } else {
@@ -7318,7 +7482,12 @@ fn draw_quick_open(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
     }
 
     // Footer: count + workspace root on the left, key hints on the right.
-    let footer = Rect::new(panel.x + 10.0, panel.bottom() - 24.0, (panel.w - 20.0).max(20.0), 20.0);
+    let footer = Rect::new(
+        panel.x + 10.0,
+        panel.bottom() - 24.0,
+        (panel.w - 20.0).max(20.0),
+        20.0,
+    );
     let count = if matches.is_empty() {
         format!("{} files", files.len())
     } else if matches.len() >= 500 && files.len() > matches.len() {
@@ -7326,7 +7495,11 @@ fn draw_quick_open(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
     } else {
         format!("{} of {} files", matches.len(), files.len())
     };
-    let left = format!("{} · {}", count, short_path(&root.display().to_string(), 48));
+    let left = format!(
+        "{} · {}",
+        count,
+        short_path(&root.display().to_string(), 48)
+    );
     let hint = "↑↓ Navigate   Enter Open   Esc Cancel";
     let hint_w = ui.measure(hint, FontKind::Sans, 11.0);
     let left_w = (footer.w - hint_w - 12.0).max(20.0);
@@ -11322,11 +11495,17 @@ mod tests {
         app.backup_due = false;
         app.exec_action(Action::Undo);
         assert_eq!(app.active_doc().unwrap().text(), "");
-        assert!(app.backup_due, "menu Undo must schedule a backup/session write");
+        assert!(
+            app.backup_due,
+            "menu Undo must schedule a backup/session write"
+        );
         app.backup_due = false;
         app.exec_action(Action::Redo);
         assert_eq!(app.active_doc().unwrap().text(), "abc");
-        assert!(app.backup_due, "menu Redo must schedule a backup/session write");
+        assert!(
+            app.backup_due,
+            "menu Redo must schedule a backup/session write"
+        );
         app.active_doc_mut().unwrap().select_all();
         app.backup_due = false;
         app.exec_action(Action::Cut);
@@ -11533,10 +11712,7 @@ mod tests {
         let mut app = App::new(store, false, true, &[]);
         app.sidebar = Some(Sidebar::new(dir.clone()));
         let menu_path = vec!["Goto".to_string(), "Quick Open...".to_string()];
-        assert!(matches!(
-            menu_action(&menu_path),
-            Some(Action::QuickOpen)
-        ));
+        assert!(matches!(menu_action(&menu_path), Some(Action::QuickOpen)));
         app.exec_action(Action::QuickOpen);
         assert!(matches!(app.dialog, Some(Dialog::QuickOpen { .. })));
         let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
@@ -11554,9 +11730,7 @@ mod tests {
         });
         draw(&mut app);
         match &app.dialog {
-            Some(Dialog::QuickOpen {
-                matches, files, ..
-            }) => {
+            Some(Dialog::QuickOpen { matches, files, .. }) => {
                 assert_eq!(matches.len(), 1, "{matches:?}");
                 assert!(files[matches[0]].path.ends_with("beta.txt"));
             }
@@ -11731,7 +11905,11 @@ mod tests {
             app.find
                 .hits
                 .iter()
-                .map(|h| (h.path.file_name().unwrap().to_string_lossy().into_owned(), h.line, h.col))
+                .map(|h| (
+                    h.path.file_name().unwrap().to_string_lossy().into_owned(),
+                    h.line,
+                    h.col
+                ))
                 .collect::<Vec<_>>(),
             vec![
                 ("a.rs".to_string(), 0, 3),
@@ -11743,7 +11921,10 @@ mod tests {
         app.exec_action(Action::OpenHit(2));
         let doc = app.active_doc().unwrap();
         assert_eq!(doc.path.as_deref(), Some(b.as_path()));
-        assert_eq!(doc.selection_range(), Some((Pos::new(0, 8), Pos::new(0, 14))));
+        assert_eq!(
+            doc.selection_range(),
+            Some((Pos::new(0, 8), Pos::new(0, 14)))
+        );
         // Empty results only set a status note.
         app.lsp_apply(crate::lsp_client::LspEffect::References(vec![]));
         assert_eq!(app.status_msg.as_deref(), Some("No references found"));
@@ -11780,7 +11961,10 @@ mod tests {
         // Navigation moved out of Edit/File into the Goto menu.
         let menus = app.build_menus();
         let labels: Vec<&str> = menus.iter().map(|m| m.label).collect();
-        assert_eq!(labels, vec!["File", "Edit", "Goto", "View", "Tabs", "Encoding", "Help"]);
+        assert_eq!(
+            labels,
+            vec!["File", "Edit", "Goto", "View", "Tabs", "Encoding", "Help"]
+        );
         let item_labels = |menu: &str| -> Vec<String> {
             menus
                 .iter()
@@ -11809,5 +11993,100 @@ mod tests {
             assert!(goto_items.iter().any(|l| l == want), "Goto missing {want}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_pane_keeps_tab_when_only_closed_history_shares_doc() {
+        let store = temp_store("merge-history");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("A");
+        let id = app.panes[0].tabs[0].doc_id;
+        app.exec_action(Action::SplitRow);
+        app.active_pane = 0;
+        app.exec_action(Action::MirrorToOtherView);
+        // Close the mirror: its DocId stays alive in closed_tabs.
+        app.active_pane = 1;
+        app.exec_action(Action::CloseActiveTab);
+        assert_eq!(app.closed_tabs.len(), 1);
+        assert!(app.docs.is_shared(id));
+        assert!(!live_shared_docs(&app.panes).contains(&id));
+        assert_eq!(
+            tab_title(
+                &app.panes[0].tabs[0],
+                &app.docs,
+                &live_shared_docs(&app.panes)
+            ),
+            "A"
+        );
+        app.exec_action(Action::ClosePane);
+        assert_eq!(app.panes.len(), 1);
+        assert!(
+            app.panes[0].tabs.iter().any(|t| t.doc_id == id),
+            "merge must keep the live document view"
+        );
+    }
+
+    #[test]
+    fn keyboard_submenu_navigation_executes_action() {
+        let store = temp_store("kbd-submenu");
+        let mut app = App::new(store, false, true, &[]);
+        app.ui.open_menu = Some("View".to_string());
+        let items = app
+            .build_menus()
+            .into_iter()
+            .find(|m| m.label == "View")
+            .unwrap()
+            .items;
+        let sub_idx = items
+            .iter()
+            .position(|i| matches!(i, MenuItem::Submenu { label, .. } if label == "Tab Width"))
+            .unwrap();
+        app.ui.menu_sel = Some(sub_idx);
+        app.menu_key(xkbcommon::xkb::keysyms::KEY_Right);
+        assert_eq!(app.ui.open_submenu.as_deref(), Some("View/Tab Width"));
+        // Down selects the first non-separator entry ("2").
+        app.menu_key(xkbcommon::xkb::keysyms::KEY_Down);
+        app.menu_key(xkbcommon::xkb::keysyms::KEY_Return);
+        assert_eq!(app.settings.tab_width, 2);
+        assert!(app.ui.open_menu.is_none());
+        assert!(app.ui.open_submenu.is_none());
+        assert_eq!(app.ui.submenu_sel, None);
+    }
+
+    #[test]
+    fn replace_one_honours_whole_word() {
+        let store = temp_store("replace-whole");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut().unwrap().insert("cat category cat");
+        app.find.open = true;
+        app.find.query = "cat".into();
+        app.find.replacement = "dog".into();
+        app.find.whole_word = true;
+        // Select the "cat" inside "category".
+        app.active_doc_mut().unwrap().anchor = Some(Pos::new(0, 4));
+        app.active_doc_mut().unwrap().caret = Pos::new(0, 7);
+        app.replace_one();
+        assert_eq!(app.active_doc().unwrap().text(), "cat category cat");
+    }
+
+    #[test]
+    fn ctrl_h_leaves_in_files_mode() {
+        let store = temp_store("find-modes");
+        let mut app = App::new(store, false, true, &[]);
+        app.open_find(false);
+        app.find.in_files = true;
+        app.open_find(true);
+        assert!(app.find.replace);
+        assert!(!app.find.in_files);
+        assert_eq!(app.ui.focus.as_deref(), Some("find_r"));
+    }
+
+    #[test]
+    fn no_session_does_not_hold_lock() {
+        let store = temp_store("no-session-lock");
+        let app = App::new(store.clone(), false, false, &[]);
+        assert!(app.session_lock.is_none());
+        let other = App::new(store, false, true, &[]);
+        assert!(other.session_lock.is_some());
     }
 }

@@ -159,10 +159,15 @@ impl LineEnding {
     /// mixed-ending file may contain all three styles regardless of
     /// the dominant one saved for later).
     pub fn normalize(self, text: &str) -> String {
+        self.normalize_cow(text).into_owned()
+    }
+
+    /// Borrowed fast path for text that already has LF endings.
+    pub fn normalize_cow(self, text: &str) -> std::borrow::Cow<'_, str> {
         if !text.contains('\r') {
-            text.to_string()
+            std::borrow::Cow::Borrowed(text)
         } else {
-            text.replace("\r\n", "\n").replace('\r', "\n")
+            std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
         }
     }
 
@@ -466,77 +471,63 @@ impl Document {
     /// mapped source: bytes are never copied into RAM and edits
     /// append to the piece table, so huge files are editable with
     /// index+counts memory only. Plain UTF-8 with LF endings
-    /// (detected on a bounded prefix) maps directly; everything
+    /// (validated over the whole mapping) maps directly; everything
     /// else (UTF-8 BOM/CRLF, UTF-16 LE/BE, Latin-1) maps through
     /// a transcoding source presenting LF-normalized UTF-8.
     pub fn open_mapped(id: impl Into<String>, path: &Path) -> io::Result<Self> {
         let map = crate::largefile::MappedFile::open(path)?;
         let prefix_len = map.len().min(64 * 1024);
         let prefix = &map[..prefix_len];
-        let (mut encoding, mut bom) = Encoding::detect(prefix);
-        if encoding == Encoding::Latin1 && map.len() > prefix_len {
-            // The prefix may simply cut a multi-byte UTF-8 sequence
-            // at the 64 KiB boundary; retry on the trimmed valid
-            // prefix. A complete small file that fails UTF-8 is
-            // genuinely Latin-1 (e.g. ending in a lone 0xE9).
-            let valid_len = match std::str::from_utf8(prefix) {
-                Ok(_) => prefix_len,
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                Err(_) => prefix_len,
-            };
-            let (e2, b2) = Encoding::detect(&prefix[..valid_len]);
-            if e2 == Encoding::Utf8 {
-                encoding = e2;
-                bom = b2;
-            }
-        }
+        let (prefix_enc, prefix_bom) = Encoding::detect(prefix);
+        // A 64 KiB prefix cannot prove the whole mapping is valid UTF-8
+        // with LF endings: invalid bytes or CRs later would corrupt
+        // char offsets and line endings. Validate the full mapping in
+        // one streaming pass (no copy) before taking the direct path.
+        let full_utf8 = !matches!(prefix_enc, Encoding::Utf16Le | Encoding::Utf16Be)
+            && std::str::from_utf8(&map).is_ok();
+        let has_cr = full_utf8 && map.contains(&b'\r');
         let mut doc = Self::new_untitled(id, "new");
         doc.path = Some(path.to_path_buf());
         doc.mapped = true;
-        match encoding {
-            Encoding::Utf8 if !bom && !prefix.contains(&b'\r') => {
-                // Trim a possibly cut UTF-8 sequence at the prefix
-                // end so ending analysis sees valid text.
-                let valid_len = match std::str::from_utf8(prefix) {
-                    Ok(_) => prefix_len,
-                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                    Err(_) => prefix_len,
-                };
-                let text_prefix = String::from_utf8_lossy(&prefix[..valid_len]).into_owned();
-                let info = LineEndingInfo::analyze(&text_prefix);
-                doc.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
-                doc.line_ending = LineEnding::Lf;
-                doc.encoding = Encoding::Utf8;
-                doc.bom = false;
-                doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
-                Ok(doc)
-            }
-            _ => {
-                // UTF-8 with BOM and/or CR endings, UTF-16, Latin-1:
-                // present LF-normalized UTF-8 via transcoding.
-                // (Mixed endings unify to the dominant style; the
-                // counts below are over the whole file.)
-                let kind = match encoding {
-                    Encoding::Utf16Le => crate::largefile::TranscodeKind::Utf16Le,
-                    Encoding::Utf16Be => crate::largefile::TranscodeKind::Utf16Be,
-                    Encoding::Latin1 => crate::largefile::TranscodeKind::Latin1,
-                    _ => crate::largefile::TranscodeKind::Utf8,
-                };
-                let src = crate::largefile::TranscodedSource::open(map, kind, bom);
-                let info = LineEndingInfo {
-                    lf: src.lf as usize,
-                    crlf: src.crlf as usize,
-                    cr: src.cr as usize,
-                };
-                // Most frequent raw ending (ties CRLF then LF); mixed
-                // files unify to this style on save.
-                doc.line_ending = info.dominant();
-                doc.encoding = encoding;
-                doc.bom = bom;
-                doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
-                doc.buffer = TextBuffer::from_source(std::sync::Arc::new(src));
-                Ok(doc)
-            }
+        if full_utf8 && !prefix_bom && !has_cr {
+            doc.buffer = TextBuffer::from_source(std::sync::Arc::new(map));
+            doc.line_ending = LineEnding::Lf;
+            doc.encoding = Encoding::Utf8;
+            doc.bom = false;
+            doc.mixed_endings = None;
+            Ok(doc)
+        } else {
+            // On invalid UTF-8, detect over the whole file so a
+            // Latin-1 byte after the prefix matches Document::open.
+            let (encoding, bom) = if full_utf8 {
+                (Encoding::Utf8, prefix_bom)
+            } else {
+                Encoding::detect(&map)
+            };
+            // UTF-8 with BOM and/or CR endings, UTF-16, Latin-1:
+            // present LF-normalized UTF-8 via transcoding.
+            // (Mixed endings unify to the dominant style; the
+            // counts below are over the whole file.)
+            let kind = match encoding {
+                Encoding::Utf16Le => crate::largefile::TranscodeKind::Utf16Le,
+                Encoding::Utf16Be => crate::largefile::TranscodeKind::Utf16Be,
+                Encoding::Latin1 => crate::largefile::TranscodeKind::Latin1,
+                _ => crate::largefile::TranscodeKind::Utf8,
+            };
+            let src = crate::largefile::TranscodedSource::open(map, kind, bom);
+            let info = LineEndingInfo {
+                lf: src.lf as usize,
+                crlf: src.crlf as usize,
+                cr: src.cr as usize,
+            };
+            // Most frequent raw ending (ties CRLF then LF); mixed
+            // files unify to this style on save.
+            doc.line_ending = info.dominant();
+            doc.encoding = encoding;
+            doc.bom = bom;
+            doc.mixed_endings = if info.is_mixed() { Some(info) } else { None };
+            doc.buffer = TextBuffer::from_source(std::sync::Arc::new(src));
+            Ok(doc)
         }
     }
 
@@ -671,22 +662,16 @@ impl Document {
         let sym = std::fs::symlink_metadata(path);
         let followed = std::fs::metadata(path);
         let (replace_target, existing_md) = match (&sym, &followed) {
-            (Ok(sm), Ok(md))
-                if sm.file_type().is_file() && md.file_type().is_file() =>
-            {
+            (Ok(sm), Ok(md)) if sm.file_type().is_file() && md.file_type().is_file() => {
                 (Some(path.to_path_buf()), Some(md.clone()))
             }
-            (Ok(sm), Ok(md))
-                if sm.file_type().is_symlink() && md.file_type().is_file() =>
-            {
+            (Ok(sm), Ok(md)) if sm.file_type().is_symlink() && md.file_type().is_file() => {
                 match path.canonicalize() {
                     Ok(real) => (Some(real), Some(md.clone())),
                     Err(_) => (None, Some(md.clone())),
                 }
             }
-            (Err(e), _) if e.kind() == io::ErrorKind::NotFound => {
-                (Some(path.to_path_buf()), None)
-            }
+            (Err(e), _) if e.kind() == io::ErrorKind::NotFound => (Some(path.to_path_buf()), None),
             _ => (None, followed.ok()),
         };
         if let Some(target) = replace_target {
@@ -952,9 +937,14 @@ impl Document {
 
     /// Re-encode the document (the text stays the same; bytes on disk
     /// change on the next save). UTF-16 gets a BOM, Latin-1 none.
-    pub fn set_encoding(&mut self, enc: Encoding) {
+    /// Returns false without changing anything if Latin-1 cannot
+    /// represent the buffer's characters (saving would lose data).
+    pub fn set_encoding(&mut self, enc: Encoding) -> bool {
         if self.readonly || self.encoding == enc {
-            return;
+            return false;
+        }
+        if enc == Encoding::Latin1 && self.buffer.has_non_latin1() {
+            return false;
         }
         self.encoding = enc;
         self.bom = match enc {
@@ -964,6 +954,7 @@ impl Document {
         };
         self.dirty = true;
         self.revision += 1;
+        true
     }
 
     // ---- selection ----
@@ -1207,8 +1198,11 @@ impl Document {
             return;
         }
         if !text.is_empty() {
+            // Inserted/clipboard text can carry CRLF or CR endings;
+            // the buffer invariant is LF-normalized.
+            let norm = LineEnding::Lf.normalize_cow(text);
             self.multi_pattern = None;
-            self.edit_all(crate::multicursor::EditKind::Insert(text));
+            self.edit_all(crate::multicursor::EditKind::Insert(&norm));
         }
     }
 
@@ -1309,13 +1303,12 @@ impl Document {
                     let e_insert = e.removed.is_empty() && !e.inserted.is_empty();
                     let last_delete = last.inserted.is_empty() && !last.removed.is_empty();
                     let e_delete = e.inserted.is_empty() && !e.removed.is_empty();
-                    let merge = (last_insert
-                        && e_insert
-                        && advance(last.start, &last.inserted) == e.start)
-                        || (last_delete
-                            && e_delete
-                            && (advance(e.start, &e.removed) == last.start
-                                || e.start == last.start));
+                    let merge =
+                        (last_insert && e_insert && advance(last.start, &last.inserted) == e.start)
+                            || (last_delete
+                                && e_delete
+                                && (advance(e.start, &e.removed) == last.start
+                                    || e.start == last.start));
                     if merge {
                         if last_insert {
                             last.inserted.push_str(&e.inserted);
@@ -1412,25 +1405,33 @@ impl Document {
     /// Line span covered by the edits of one undo step, or None when
     /// there is none. Describes old -> new (the edit's direction).
     fn span_of_step(step: &UndoStep) -> Option<EditSpan> {
-        let mut lo = usize::MAX;
-        let mut old_l = 0usize;
-        let mut new_l = 0usize;
-        let mut hi = 0usize;
-        for e in &step.edits {
-            lo = lo.min(e.start.line);
-            old_l += e.removed.matches('\n').count();
-            new_l += e.inserted.matches('\n').count();
-            hi = hi.max(advance(e.start, &e.inserted).line);
+        // `step.edits` are in back-to-front buffer order, so each edit's
+        // `start` is an old-buffer line; only the *new* line positions
+        // shift by the line delta of earlier (lower) edits.
+        let mut old_lo = usize::MAX;
+        let mut old_hi = 0usize;
+        let mut new_lo = usize::MAX;
+        let mut new_hi = 0usize;
+        let mut delta: i64 = 0;
+        for e in step.edits.iter().rev() {
+            let removed = e.removed.matches('\n').count() as i64;
+            let inserted = e.inserted.matches('\n').count() as i64;
+            let old_start = e.start.line as i64;
+            let new_start = old_start + delta;
+            old_lo = old_lo.min(old_start.max(0) as usize);
+            old_hi = old_hi.max((old_start + removed).max(0) as usize);
+            new_lo = new_lo.min(new_start.max(0) as usize);
+            new_hi = new_hi.max((new_start + inserted).max(0) as usize);
+            delta += inserted - removed;
         }
-        if lo == usize::MAX {
+        if old_lo == usize::MAX {
             return None;
         }
-        let new_span = hi - lo + 1;
-        let old_span = (new_span + old_l).saturating_sub(new_l);
+        let line = old_lo.min(new_lo);
         Some(EditSpan {
-            line: lo,
-            old_lines: old_span,
-            new_lines: new_span,
+            line,
+            old_lines: old_hi - old_lo + 1,
+            new_lines: new_hi - new_lo + 1,
         })
     }
 
@@ -1509,12 +1510,19 @@ impl Document {
         if lo == hi && text.is_empty() {
             return;
         }
+        let norm = LineEnding::Lf.normalize_cow(text);
+        let text = &norm;
         let start_off = self.buffer.offset(lo);
         let old_end_off = self.buffer.offset(hi);
         let extras_old = self.extra_cursors.clone();
         let extras_offsets: Vec<(usize, Option<usize>)> = extras_old
             .iter()
-            .map(|c| (self.buffer.offset(c.caret), c.anchor.map(|a| self.buffer.offset(a))))
+            .map(|c| {
+                (
+                    self.buffer.offset(c.caret),
+                    c.anchor.map(|a| self.buffer.offset(a)),
+                )
+            })
             .collect();
         let caret_before = self.caret;
         let anchor_before = self.anchor;
@@ -2584,7 +2592,10 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "one\nXtwo\nthree\n");
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "one\nXtwo\nthree\n"
+        );
         assert_eq!(doc.text(), "one\nXtwo\nthree\n");
         assert!(doc.mapped);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2689,6 +2700,25 @@ mod tests {
         // A reload has no span: a cache must rebuild.
         d.revision += 1;
         assert_eq!(d.spans_since(rev), None);
+    }
+
+    #[test]
+    fn multi_cursor_span_covers_all_edited_lines() {
+        let mut d = doc(&(0..=12)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"));
+        let rev = d.revision;
+        d.set_caret(Pos::new(0, 0), false);
+        d.add_cursor(Pos::new(10, 0), None);
+        d.insert("\n");
+        let spans = d.spans_since(rev).expect("history covers the edit");
+        assert_eq!(spans.len(), 1);
+        // Both cursors' lines (0 and 10) are affected, and the two
+        // inserted newlines grow the range by two lines.
+        assert_eq!(spans[0].line, 0);
+        assert_eq!(spans[0].old_lines, 11);
+        assert_eq!(spans[0].new_lines, 13);
     }
 
     #[test]

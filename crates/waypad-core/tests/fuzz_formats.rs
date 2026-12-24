@@ -6,11 +6,22 @@ use waypad_core::{Document, Encoding, LineEnding, Pos};
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0
     }
-    fn n(&mut self, n: usize) -> usize { if n == 0 { 0 } else { (self.next() >> 33) as usize % n } }
-    fn b(&mut self) -> bool { self.next() & 1 != 0 }
+    fn n(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() >> 33) as usize % n
+        }
+    }
+    fn b(&mut self) -> bool {
+        self.next() & 1 != 0
+    }
 }
 
 #[test]
@@ -20,7 +31,12 @@ fn fuzz_open_mapped_matches_open_and_saves_same_bytes() {
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("src.bin");
     let mut r = Rng(0xfeed_beef_1234_5678);
-    let encs = [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Latin1];
+    let encs = [
+        Encoding::Utf8,
+        Encoding::Utf16Le,
+        Encoding::Utf16Be,
+        Encoding::Latin1,
+    ];
     let texts = [
         "hello\nworld\n",
         "héllo\nwörld\n",
@@ -62,11 +78,19 @@ fn fuzz_open_mapped_matches_open_and_saves_same_bytes() {
         std::fs::write(&src, &bytes).unwrap();
         let normal = Document::open("a", &src).unwrap();
         let mapped = Document::open_mapped("b", &src).unwrap();
-        assert_eq!(mapped.text(), normal.text(), "case {case} enc {enc:?} bom {bom} le {le:?}");
+        assert_eq!(
+            mapped.text(),
+            normal.text(),
+            "case {case} enc {enc:?} bom {bom} le {le:?}"
+        );
         assert_eq!(mapped.encoding, normal.encoding, "case {case} enc");
         assert_eq!(mapped.bom, normal.bom, "case {case} bom");
         assert_eq!(mapped.line_ending, normal.line_ending, "case {case} le");
-        assert_eq!(mapped.mixed_endings.is_some(), normal.mixed_endings.is_some(), "case {case} mixed");
+        assert_eq!(
+            mapped.mixed_endings.is_some(),
+            normal.mixed_endings.is_some(),
+            "case {case} mixed"
+        );
         // Save both after same edit and compare bytes.
         let mut a = normal;
         let mut b = mapped;
@@ -88,7 +112,10 @@ fn fuzz_open_mapped_matches_open_and_saves_same_bytes() {
         b.save_to(&outb).unwrap();
         let ba = std::fs::read(&outa).unwrap();
         let bb = std::fs::read(&outb).unwrap();
-        assert_eq!(ba, bb, "case {case} saved bytes differ enc {enc:?} bom {bom} le {le:?} text {text:?}");
+        assert_eq!(
+            ba, bb,
+            "case {case} saved bytes differ enc {enc:?} bom {bom} le {le:?} text {text:?}"
+        );
         assert_eq!(b.text(), a.text(), "case {case} edited text");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -136,5 +163,79 @@ fn fuzz_open_mapped_mixed_endings_and_prefix_cut() {
     assert_eq!(b.encoding, Encoding::Latin1);
     assert_eq!(b.text(), a.text());
     assert_eq!(b.text(), "hello café");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mapped_open_validates_whole_file_not_just_prefix() {
+    let dir = std::env::temp_dir().join(format!("waypad-fuzz-whole-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.bin");
+    let out = dir.join("out.bin");
+
+    // Invalid UTF-8 and CRs after the 64 KiB prefix must select the
+    // transcoding path, matching Document::open.
+    let cases: Vec<Vec<u8>> = vec![
+        {
+            let mut v = vec![b'a'; 70_000];
+            v.extend_from_slice(b"\n\xC0\xAFxyzwqrs\nSECOND LINE\n");
+            v
+        },
+        {
+            let mut v = vec![b'a'; 70_000];
+            v.extend_from_slice(b"\r\nb\r\nc\r\n");
+            v
+        },
+    ];
+    for bytes in cases {
+        std::fs::write(&src, &bytes).unwrap();
+        let mut a = Document::open("a", &src).unwrap();
+        let mut b = Document::open_mapped("b", &src).unwrap();
+        assert_eq!(b.encoding, a.encoding);
+        assert_eq!(b.line_ending, a.line_ending);
+        assert_eq!(b.text(), a.text());
+        b.set_caret(waypad_core::Pos::new(1, 0), false);
+        a.set_caret(waypad_core::Pos::new(1, 0), false);
+        b.insert("MARK");
+        a.insert("MARK");
+        assert_eq!(b.text(), a.text());
+        b.save_to(&out).unwrap();
+        a.save_to(&out).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn latin1_conversion_refuses_unrepresentable_chars() {
+    let mut d = Document::from_text("d", "café → 😀", None);
+    assert!(!d.set_encoding(Encoding::Latin1));
+    assert_eq!(d.encoding, Encoding::Utf8);
+    assert!(!d.dirty);
+    let mut e = Document::from_text("e", "café", None);
+    assert!(e.set_encoding(Encoding::Latin1));
+    assert_eq!(e.encoding, Encoding::Latin1);
+    assert!(e.dirty);
+}
+
+#[test]
+fn inserted_and_pasted_crlf_is_normalized() {
+    let dir = std::env::temp_dir().join(format!("waypad-fuzz-insert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.txt");
+    std::fs::write(&src, b"a\r\nb\r\n").unwrap();
+    let mut d = Document::open("d", &src).unwrap();
+    d.set_caret(waypad_core::Pos::new(0, 1), false);
+    d.insert("X\r\nY");
+    assert_eq!(d.text(), "aX\nY\nb\n");
+    assert_eq!(d.len_lines(), 4);
+    d.save().unwrap();
+    assert_eq!(std::fs::read(&src).unwrap(), b"aX\r\nY\r\nb\r\n");
+
+    let mut e = Document::open("e", &src).unwrap();
+    e.set_caret(waypad_core::Pos::new(0, 0), false);
+    e.paste_multi("one\r\ntwo\r\n");
+    assert_eq!(e.text(), "one\ntwo\naX\nY\nb\n");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -24,6 +24,11 @@ pub fn encode_message(msg: &Value) -> Vec<u8> {
     encode_frame(&msg.to_string())
 }
 
+/// Upper bound on one LSP message body (256 MiB). A bogus or hostile
+/// `Content-Length` must never make us allocate unbounded memory or
+/// overflow `body_start + n`.
+const MAX_FRAME_BODY: usize = 256 * 1024 * 1024;
+
 /// Incremental `Content-Length` frame parser: feed arbitrary chunks
 /// (a frame may split anywhere), get whole message bodies back.
 #[derive(Default)]
@@ -51,20 +56,30 @@ impl FrameParser {
             let header = String::from_utf8_lossy(&self.buf[..head_end]).into_owned();
             let len = parse_content_length(&header);
             match len {
-                Some(n) if self.buf.len() >= body_start + n => {
-                    let body =
-                        String::from_utf8_lossy(&self.buf[body_start..body_start + n]).into_owned();
-                    self.buf.drain(..body_start + n);
-                    out.push(body);
-                }
-                Some(_) => break, // body not complete yet
-                None => {
-                    // Malformed header: drop it and resync on the next.
-                    self.buf.drain(..body_start);
+                Some(n) if n <= MAX_FRAME_BODY => match body_start.checked_add(n) {
+                    Some(end) if self.buf.len() >= end => {
+                        let body = String::from_utf8_lossy(&self.buf[body_start..end]).into_owned();
+                        self.buf.drain(..end);
+                        out.push(body);
+                    }
+                    Some(_) => break, // body not complete yet
+                    None => {
+                        self.resync_header(body_start);
+                    }
+                },
+                Some(_) | None => {
+                    // Malformed or absurd header: drop it and resync on
+                    // the next one instead of panicking or buffering forever.
+                    self.resync_header(body_start);
                 }
             }
         }
         out
+    }
+
+    /// Discard an unusable header so the next frame can be parsed.
+    fn resync_header(&mut self, body_start: usize) {
+        self.buf.drain(..body_start);
     }
 }
 
@@ -78,7 +93,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn parse_content_length(header: &str) -> Option<usize> {
     for line in header.lines() {
         let mut parts = line.splitn(2, ':');
-        let name = parts.next()?.trim();
+        let name = parts.next().unwrap_or("").trim();
         if name.eq_ignore_ascii_case("content-length") {
             return parts.next()?.trim().parse().ok();
         }
@@ -758,6 +773,55 @@ mod tests {
         ]));
         assert_eq!(locs[0].uri, "file:///tmp/c.rs");
         assert!(parse_locations(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn frame_parser_rejects_absurd_content_length() {
+        let mut p = FrameParser::new();
+        // usize::MAX would overflow body_start + n (or OOM).
+        assert!(p
+            .push(b"Content-Length: 18446744073709551615\r\n\r\n")
+            .is_empty());
+        // After discarding the malformed header, a valid frame parses.
+        assert_eq!(p.push(b"Content-Length: 2\r\n\r\n{}"), vec!["{}"]);
+    }
+
+    #[test]
+    fn frame_parser_fuzz_arbitrary_chunks_and_headers() {
+        let mut state: u64 = 0x5eed_1234_5678_9abc;
+        let mut rnd = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n.max(1)
+        };
+        let mut parser = FrameParser::new();
+        let mut collected = String::new();
+        for _ in 0..4000 {
+            let chunk_len = 1 + rnd(32);
+            let mut chunk = Vec::with_capacity(chunk_len);
+            for _ in 0..chunk_len {
+                let b = match rnd(12) {
+                    0 => b'\r',
+                    1 => b'\n',
+                    2 => b':',
+                    3 => b' ',
+                    4..=6 => b'0' + (rnd(10) as u8),
+                    _ => b'a' + (rnd(26) as u8),
+                };
+                chunk.push(b);
+            }
+            for body in parser.push(&chunk) {
+                // Every returned body was explicitly framed by a
+                // parseable, bounded Content-Length header.
+                assert!(body.len() <= MAX_FRAME_BODY);
+                collected.push_str(&body);
+            }
+        }
+        let _ = collected;
+        // A clean stream still parses from a fresh parser.
+        let mut clean = FrameParser::new();
+        assert_eq!(clean.push(b"Content-Length: 3\r\n\r\n hi"), vec![" hi"]);
     }
 
     #[test]

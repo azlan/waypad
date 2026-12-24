@@ -284,3 +284,70 @@ invariants plus exact undo/redo restoration. Findings fixed so far:
   shifts every affected endpoint by a tab stop, unindent subtracts the
   removed whitespace per line and keeps the selected range, with undo
   redo state synced.
+
+## Round 3 (third review + visual testing + fuzzing)
+
+Code review (core crate, LSP/Wayland plumbing, editor/UI), structured
+visual tests under headless sway (quick open, find/replace, multi-cursor,
+keyboard menus/submenus, split panes, fake LSP diagnostics, kill -9
+restart), randomized visual fuzzing (seeds 101, 202; 35 steps each;
+progress logged per step) and expanded deterministic fuzzing. Fixed:
+
+- [x] `open_mapped` no longer decides UTF-8/LF from a 64 KiB prefix:
+  the whole mapping is validated (no copy) before taking the direct
+  path, so invalid UTF-8 or CR bytes later select transcoding and
+  match `Document::open` (no char-offset or double-CR corruption).
+- [x] `set_encoding(Latin1)` refuses buffers with characters above
+  U+00FF (streaming check, so mapped huge files stay constant memory)
+  and the Encoding menu reports the refusal instead of silently
+  saving `?` replacements with a clean flag.
+- [x] `Document::insert`, `paste_multi` and `replace_range` normalize
+  incoming CRLF/CR to LF, preserving the LF-normalized buffer invariant.
+- [x] `FrameParser::push` rejects oversized `Content-Length` values
+  with checked arithmetic and resyncs on malformed headers instead of
+  panicking/OOMing on a hostile LSP server.
+- [x] Per-line counts use `u64` (8 B/line), removing the `u32`
+  truncation on single lines longer than 4 GiB chars.
+- [x] `span_of_step` computes old/new line spans from the actual
+  per-edit line transitions (tracking cumulative new-line deltas)
+  instead of mixing old starts with aggregate delta counts.
+- [x] LSP hub: `pending_change` is keyed per `(client, uri)` and
+  cleared on server death, and stale entries are purged in `sync`, so
+  a dead server can no longer leave a zero-timeout entry spinning the
+  event loop at 100%; diagnostics of dead servers are cleared too.
+- [x] LSP client writes frames on a dedicated writer thread fed by an
+  mpsc channel (reader-thread auto-replies enqueue too), so a slow
+  server cannot deadlock the Wayland loop; failed sends mark the
+  client dead, prune pending requests and get reported once.
+- [x] LSP hub diff is per `(client, uri)` pair and materializes text
+  per client that needs `didOpen`/`didChange`, so changing workspace
+  roots closes the old server's view and opens the new one with real
+  text instead of an empty buffer and racing diagnostics.
+- [x] `--no-session` no longer acquires the session flock, so a
+  persistent instance launched alongside it still owns `session.json`.
+- [x] Key-repeat catch-up caps backlog after long event-loop stalls
+  (one repeat per tick instead of a burst of synthetic keystrokes).
+- [x] `tick` reaps only this process's `--window` child pids instead
+  of `waitpid(-1)`, and `LspClient` treats `Err`/already-exited
+  `try_wait` as no-kill, avoiding LSP status theft and SIGKILL to a
+  recycled pid.
+- [x] `restore_tab` drops an unusable journal backup and resets
+  `backup_rev` so `sync_tab_backups` replaces it with a valid backup.
+- [x] Global Ctrl chords (Ctrl+S/N/O/W/Q) no longer fire behind modal
+  dialogs or open menus.
+- [x] Sharing/mirroring is decided from *live* panes: `merge_pane`
+  no longer drops a live tab because closed-tab history holds its
+  `DocId`, and tab strips show `⇄` only for real live mirrors.
+- [x] Text-field selection highlight is clipped to the field; find-bar
+  In-files and Replace modes are mutually exclusive; Replace One
+  honours Whole word; Enter in the Find-in-Files dir field runs Find All;
+  find-results rows no longer overdraw the panel border.
+- [x] Preview-tab reuse and split-pane merge preserve the active tab;
+  sidebar resize ignores presses while a modal dialog is open;
+  LSP hover dwell does not fire behind a modal.
+- [x] Keyboard navigation enters and selects submenu items (Right or
+  Return enters, Up/Down navigate, Left closes, Return executes),
+  distinguished from pointer-hover submenus.
+- [x] Added regression tests for all of the above plus seeded
+  `FrameParser` chunk fuzzing and expanded `fuzz_ops` seeds; full suite
+  green (331 passed).

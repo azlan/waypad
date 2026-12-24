@@ -60,11 +60,7 @@ fn random_pos(r: &mut Rng, d: &Document) -> Pos {
 fn check_cursors(doc: &Document, label: &str) {
     let end = doc.buffer.doc_end();
     for c in doc.all_cursors() {
-        assert!(
-            c.caret <= end,
-            "{label}: caret {:?} > end {end:?}",
-            c.caret
-        );
+        assert!(c.caret <= end, "{label}: caret {:?} > end {end:?}", c.caret);
         assert_eq!(
             doc.buffer.clamp(c.caret),
             c.caret,
@@ -73,11 +69,7 @@ fn check_cursors(doc: &Document, label: &str) {
         );
         if let Some(a) = c.anchor {
             assert!(a <= end, "{label}: anchor {a:?} > end {end:?}");
-            assert_eq!(
-                doc.buffer.clamp(a),
-                a,
-                "{label}: anchor unclamped {a:?}"
-            );
+            assert_eq!(doc.buffer.clamp(a), a, "{label}: anchor unclamped {a:?}");
         }
     }
 }
@@ -178,7 +170,7 @@ fn random_document_editing_ops_keep_cursors_valid_and_undoable() {
 
 #[test]
 fn random_multi_cursor_ops_keep_invariants() {
-    for seed in 1..=80u64 {
+    for seed in 1..=160u64 {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut d = Document::from_text("t", &rand_text(&mut r).repeat(r.n(4) + 1), None);
         let initial = d.text();
