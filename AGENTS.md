@@ -29,12 +29,20 @@ crates/waypad-core/   BACKEND, platform-agnostic, zero GUI deps
                       per-pane tabs, caret/scroll, settings
   persist.rs          XDG paths, atomic session.json save, per-buffer
                       backup files, crash-orphan recovery
+  lsp.rs              LSP protocol model: Content-Length framing,
+                      UTF-16<->char positions, file URIs, message
+                      builders/parsers, known-server table + PATH
+                      resolution (pure; no processes)
 crates/waypad/        FRONTEND (Linux/Wayland): raw Wayland
   ui.rs               VENDORED from hhd: immediate-mode widget toolkit
                       (buttons, fields, combos, menus, dialogs,
                       splitters, scroll regions)
   editor.rs           text editor view: rendering (gutter, text,
-                      selection, caret), hit testing, key handling
+                      selection, caret, diagnostic squiggles), hit
+                      testing, key handling
+  lsp_client.rs       LSP client: spawns external language servers
+                      (one per command+root), reader threads, hub
+                      diffing open buffers into didOpen/Change/Close
   app.rs              application model: panes/tabs/layout tree,
                       menus, find bar, dialogs, session wiring
   main.rs             Wayland plumbing (registry, xdg-shell, SHM
@@ -166,7 +174,9 @@ close buttons, drag-to-move, double-click title to maximize, and
 8px edge-resize bands with matching cursors. Layout per frame:
 
 ```
-menu bar (File Edit View Tabs Encoding Help)
+menu bar (File Edit Goto View Tabs Encoding Help; navigation --
+quick open, LSP definition/references/hover, line/bracket,
+bookmarks -- lives in Goto, Alt+G)
 toolbar (drawn icons, hover tooltips)
 pane area ── layout tree of panes separated by draggable splitters
   each pane: tab strip (tabs + ×) over the editor view
@@ -283,6 +293,43 @@ merging its pane drops the view instead of moving it. Session
 snapshots write both tabs with the same document id, and restore
 re-acquires the first restored document for the second view
 (`restore_tab`'s shared-docs map) instead of reopening the file.
+
+## Language servers (LSP client)
+
+Waypad is an LSP *client*: it spawns external servers per buffer
+language (table in core `lsp.rs`: rust-analyzer, clangd, gopls,
+pyright-langserver/pylsp, typescript-language-server, jdtls,
+lua-language-server; resolved on PATH, overridable per language via
+`WAYPAD_LSP_<LANG>`, wholly disabled by `WAYPAD_DISABLE_LSP=1` or
+View > LSP, persisted as `EditorSettings.lsp_enabled`).
+
+- One child per (command line, workspace root): root = folder
+  sidebar if open, else the file's directory. Full-document sync
+  (`didOpen`/`didChange`/`didClose`/`didSave`); changes debounce
+  300 ms in the hub (`lsp_client.rs`). The hub diff is recomputed
+  from the live tab set each tick, so open/close/save-as/reload/
+  mirror need no per-site hooks beyond `didSave` on save.
+- Syncable means: file-backed, known server binary found, not
+  read-only/mapped/large. A missing or crashing server degrades to
+  a one-line status note and never blocks editing; spawn failures
+  are remembered per session (no respawn loop), exit of a server
+  is surfaced once via the status bar.
+- Transport: reader thread per server parses `Content-Length`
+  frames, auto-replies null to server->client requests
+  (`workspace/configuration` gets one null per item), and pokes a
+  wake pipe polled alongside the Wayland fd in `dispatch_timed`,
+  so responses wake the loop with no idle polling. Diagnostics
+  arrive as squiggles + status counts; hover is pointer-dwell
+  (~700 ms) or Edit > Show Hover at the caret; go-to-definition
+  is F12 / Edit menu / editor context menu (Ctrl+click stays
+  multi-cursor); find-all-references is Shift+F12, shown in the
+  Find-in-Files results panel (hits carry the caret word as the
+  find query so OpenHit selects the symbol). Positions convert
+  UTF-16<->char per line in core.
+- Tests must not spawn real servers: the hub's `allow_spawn` is off
+  under `cfg(test)` (the app only syncs from its event-loop tick,
+  which tests never run); protocol is covered with a fake python
+  server in `lsp_client` tests, app effects in `app` tests.
 
 ## Conventions
 

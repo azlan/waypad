@@ -13,6 +13,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable", "stagi
 wayland-scanner = "0.31"
 # Referenced by fully-qualified path in the generated session bindings.
 wayland-backend = "0.3"
+serde_json.workspace = true
 cairo-rs = { version = "0.22", features = ["png"] }
 xkbcommon = "0.9"
 libc = "0.2"

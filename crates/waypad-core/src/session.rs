@@ -306,6 +306,10 @@ pub struct EditorSettings {
     pub word_wrap: bool,
     pub show_indent_guides: bool,
     pub show_whitespace: bool,
+    /// Spawn external language servers for supported files
+    /// (diagnostics, hover, go-to-definition). Missing server
+    /// binaries are silently skipped.
+    pub lsp_enabled: bool,
 }
 
 impl Default for EditorSettings {
@@ -318,6 +322,7 @@ impl Default for EditorSettings {
             word_wrap: false,
             show_indent_guides: true,
             show_whitespace: false,
+            lsp_enabled: true,
         }
     }
 }

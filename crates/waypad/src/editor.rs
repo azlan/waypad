@@ -833,9 +833,21 @@ fn rgba(c: crate::ui::Rgb, a: f64) -> (f64, f64, f64, f64) {
     (c.0, c.1, c.2, a)
 }
 
+/// Severity colour for a diagnostic squiggle.
+fn diag_color(sev: waypad_core::lsp::Severity) -> (f64, f64, f64) {
+    use waypad_core::lsp::Severity;
+    match sev {
+        Severity::Error => (0.85, 0.15, 0.15),
+        Severity::Warning => (0.9, 0.55, 0.1),
+        Severity::Information => (0.2, 0.45, 0.9),
+        Severity::Hint => (0.55, 0.55, 0.55),
+    }
+}
+
 /// Draw one editor view. `active` controls caret/current-line chrome;
 /// `matches` are find-bar hits to tint (only for the active tab);
-/// `syntax` enables per-line highlighting when the language is known.
+/// `syntax` enables per-line highlighting when the language is known;
+/// `diags` are language-server diagnostics to underline.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut Ui,
@@ -852,6 +864,7 @@ pub fn draw(
     width: &mut WidthCache,
     large: bool,
     bookmarks: &std::collections::BTreeSet<usize>,
+    diags: &[waypad_core::lsp::Diagnostic],
 ) {
     use crate::ui::Rgb;
     let m = metrics(ui, doc, rect, style);
@@ -1054,6 +1067,42 @@ pub fn draw(
                 m.font_size,
                 pal.text,
             );
+        }
+        // Diagnostics: a squiggle under the offending span (clipped
+        // to this visual row, like the find washes above).
+        for d in diags {
+            if line_i < d.start.line || line_i > d.end.line {
+                continue;
+            }
+            let ds = if line_i == d.start.line {
+                display_col(&line, d.start.col, m.tab_width)
+            } else {
+                0
+            };
+            let de = if line_i == d.end.line {
+                display_col(&line, d.end.col, m.tab_width)
+            } else {
+                char_len(&expanded)
+            };
+            let (s, e) = (ds.max(start), de.min(end));
+            if e <= s {
+                continue;
+            }
+            let (x0, x1) = (x_at(ui, s), x_at(ui, e));
+            if x1 <= x0 {
+                continue;
+            }
+            let (r, g, b) = diag_color(d.severity);
+            ui.ctx.set_source_rgba(r, g, b, 0.9);
+            ui.ctx.set_line_width(1.0);
+            let yb = y + m.line_h - 2.0;
+            ui.ctx.move_to(x0, yb);
+            let steps = ((x1 - x0) / 3.0).ceil().max(1.0) as usize;
+            for i in 1..=steps {
+                let x = (x0 + i as f64 * 3.0).min(x1);
+                ui.ctx.line_to(x, if i % 2 == 0 { yb - 1.5 } else { yb });
+            }
+            let _ = ui.ctx.stroke();
         }
         if style.show_whitespace && !large {
             for (dc, wd, is_tab) in whitespace_marks(&line, m.tab_width, start, end) {
@@ -1782,6 +1831,7 @@ mod tests {
             &mut width,
             false,
             &bookmarks,
+            &[],
         );
         assert_eq!(ui.st.caret_rects.len(), 1, "only the visible caret");
         // Scrolled past both carets: nothing recorded.
@@ -1801,6 +1851,7 @@ mod tests {
             &mut width,
             false,
             &bookmarks,
+            &[],
         );
         assert!(
             ui.st.caret_rects.is_empty(),
@@ -1965,6 +2016,7 @@ mod tests {
             &mut width,
             false,
             &std::collections::BTreeSet::new(),
+            &[],
         );
         assert!(
             width.visible_max() <= 10,
@@ -2002,6 +2054,7 @@ mod tests {
             &mut width,
             false,
             &std::collections::BTreeSet::new(),
+            &[],
         );
         drop(ui);
         drop(ctx);

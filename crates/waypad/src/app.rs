@@ -398,6 +398,9 @@ fn ctx_items(tab: &Tab, docs: &DocumentStore) -> Vec<CtxItem> {
         CtxItem::act("Duplicate Line", Action::DuplicateLine, true),
         CtxItem::act("Delete Line", Action::DeleteLine, true),
         CtxItem::Sep,
+        CtxItem::act("Go to Definition", Action::GotoDefinition, true),
+        CtxItem::act("Find All References", Action::FindReferences, true),
+        CtxItem::act("Show Hover", Action::ShowHover, true),
         CtxItem::act("Find...", Action::Find, true),
     ]
 }
@@ -510,6 +513,10 @@ pub enum Action {
     LowerCase,
     SetEncoding(waypad_core::Encoding),
     SetLineEnding(LineEnding),
+    ToggleLsp,
+    GotoDefinition,
+    ShowHover,
+    FindReferences,
 }
 
 struct FrameCtx<'a> {
@@ -580,6 +587,41 @@ fn parse_le(s: &str) -> LineEnding {
         "cr" => LineEnding::Cr,
         _ => LineEnding::Lf,
     }
+}
+
+/// Absolute form of a document path (LSP URIs must be absolute;
+/// CLI-opened relative paths are made absolute against the cwd).
+fn abs_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    }
+}
+
+fn doc_uri(doc: &Document) -> Option<String> {
+    doc.path
+        .as_deref()
+        .map(|p| waypad_core::lsp::path_to_uri(&abs_path(p)))
+}
+
+/// One line (0-based) of a file, streamed (for reference results in
+/// files that are not open). Long lines are truncated for display.
+fn file_line(path: &Path, want: usize) -> Option<String> {
+    use std::io::BufRead as _;
+    let f = std::fs::File::open(path).ok()?;
+    for (i, line) in std::io::BufReader::new(f).lines().enumerate() {
+        if i == want {
+            let line = line.ok()?;
+            return Some(line.chars().take(4096).collect());
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------- startup
@@ -832,6 +874,10 @@ impl App {
             closed_cap: 20,
             find_matches: Vec::new(),
             find_cache_key: None,
+            lsp: crate::lsp_client::LspHub::new(),
+            lsp_hover: None,
+            lsp_dwell: None,
+            lsp_dwell_pos: None,
             drop_offer: None,
             drop_mimes: Vec::new(),
             pending_source_actions: None,
@@ -1321,6 +1367,7 @@ impl App {
                 if let Some(b) = backup {
                     let _ = self.store.remove_backup(&b);
                 }
+                self.lsp_send_save(&path);
                 self.status_msg = Some(format!("Saved {}", path.display()));
                 self.session_dirty = true;
                 self.note_recent(&path);
@@ -1373,6 +1420,7 @@ impl App {
                 if let Some(b) = backup {
                     let _ = self.store.remove_backup(&b);
                 }
+                self.lsp_send_save(path);
                 self.status_msg = Some(format!("Saved {}", path.display()));
                 self.session_dirty = true;
                 self.note_recent(path);
@@ -1970,6 +2018,7 @@ impl App {
         Some(match sym {
             s if s == KEY_f => "File",
             s if s == KEY_e => "Edit",
+            s if s == KEY_g => "Goto",
             s if s == KEY_v => "View",
             s if s == KEY_t => "Tabs",
             s if s == KEY_n => "Encoding",
@@ -2174,6 +2223,10 @@ impl App {
                 self.ui.open_submenu = None;
                 return;
             }
+            if self.lsp_hover.is_some() {
+                self.lsp_hover = None;
+                return;
+            }
             if self.find.open {
                 self.find.open = false;
                 self.ui.focus = None;
@@ -2360,6 +2413,14 @@ impl App {
             });
             return;
         }
+        if sym == KEY_F12 && !ctrl && !alt {
+            self.exec_action(if shift {
+                Action::FindReferences
+            } else {
+                Action::GotoDefinition
+            });
+            return;
+        }
         if sym == KEY_F2 {
             let (pi, ti) = (self.active_pane, self.panes[self.active_pane].active);
             let mut jumped = false;
@@ -2484,6 +2545,7 @@ impl App {
                 self.pending_ensure = true;
                 self.backup_due = true;
                 self.reset_blink();
+                self.lsp_hover = None;
             }
             EditEffect::Copy => {
                 let text = self.selected_or_line_text();
@@ -2666,6 +2728,430 @@ impl App {
             doc.set_caret(Pos::new(line, 0), false);
         }
         self.pending_ensure = true;
+    }
+
+    // ---- language servers (LSP) ----
+
+    /// Workspace root for a document: the open folder if any, else
+    /// the document's own directory.
+    fn lsp_root(&self, doc_path: &Path) -> PathBuf {
+        if let Some(sb) = self
+            .sidebar
+            .as_ref()
+            .filter(|s| s.visible && s.root.is_dir())
+        {
+            return abs_path(&sb.root);
+        }
+        abs_path(doc_path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// Feed the hub the current set of syncable buffers: file-backed,
+    /// supported language, not read-only/mapped/large. The buffer
+    /// text is only copied when the hub revision differs.
+    fn lsp_sync(&mut self) {
+        if !self.settings.lsp_enabled || std::env::var_os("WAYPAD_DISABLE_LSP").is_some() {
+            if self.lsp.has_clients() {
+                self.lsp.shutdown_all();
+                self.lsp_hover = None;
+                self.lsp_dwell_pos = None;
+            }
+            return;
+        }
+        let mut seen: HashSet<DocId> = HashSet::new();
+        let mut wanted: Vec<crate::lsp_client::SyncDoc> = Vec::new();
+        for pane in &self.panes {
+            for tab in &pane.tabs {
+                if !seen.insert(tab.doc_id) {
+                    continue; // mirrored views sync once per document
+                }
+                let doc = tab.doc(&self.docs);
+                if doc.path.is_none() || doc.readonly || doc.mapped || tab.large {
+                    continue;
+                }
+                let path = doc.path.as_deref().unwrap();
+                let Some(spec) = waypad_core::lsp::server_for_path(path) else {
+                    continue;
+                };
+                let Some(language_id) = waypad_core::lsp::language_id_for_path(path) else {
+                    continue;
+                };
+                let Some(command) = waypad_core::lsp::resolve_command(spec) else {
+                    continue;
+                };
+                let uri = doc_uri(doc).unwrap();
+                let root = self.lsp_root(path);
+                let text = if self.lsp.doc_sent_revision(&uri) == Some(doc.revision) {
+                    String::new()
+                } else {
+                    doc.text()
+                };
+                wanted.push(crate::lsp_client::SyncDoc {
+                    uri,
+                    language_id: language_id.to_string(),
+                    root_uri: waypad_core::lsp::path_to_uri(&root),
+                    root_name: root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "workspace".to_string()),
+                    server_name: waypad_core::lsp::command_name(&command),
+                    command,
+                    revision: doc.revision,
+                    text,
+                });
+            }
+        }
+        for effect in self.lsp.sync(wanted) {
+            self.lsp_apply(effect);
+        }
+    }
+
+    fn lsp_apply(&mut self, effect: crate::lsp_client::LspEffect) {
+        use crate::lsp_client::LspEffect;
+        match effect {
+            LspEffect::Diagnostics { uri, diagnostics } => {
+                // Convert UTF-16 ranges to char columns with the
+                // document's current lines (diagnostics for a doc
+                // that has since closed convert against nothing and
+                // are dropped by storing an empty set).
+                let converted: Vec<waypad_core::lsp::Diagnostic> = {
+                    let found = self.panes.iter().flat_map(|p| p.tabs.iter()).find_map(|t| {
+                        let d = t.doc(&self.docs);
+                        (doc_uri(d).as_deref() == Some(uri.as_str())).then(|| {
+                            let last = d.len_lines().saturating_sub(1);
+                            let line_text = |l: u32| d.buffer.line((l as usize).min(last));
+                            diagnostics
+                                .iter()
+                                .map(|dg| waypad_core::lsp::Diagnostic {
+                                    start: waypad_core::lsp::lsp_to_pos(
+                                        &line_text(dg.start_line),
+                                        dg.start_line.min(last as u32),
+                                        dg.start_char,
+                                    ),
+                                    end: waypad_core::lsp::lsp_to_pos(
+                                        &line_text(dg.end_line),
+                                        dg.end_line.min(last as u32),
+                                        dg.end_char,
+                                    ),
+                                    severity: dg.severity,
+                                    message: dg.message.clone(),
+                                    source: dg.source.clone(),
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                    found.unwrap_or_default()
+                };
+                self.lsp.set_diagnostics(uri, converted);
+                self.mark_dirty();
+            }
+            LspEffect::Hover { anchor, text } => {
+                self.lsp_hover = Some((
+                    text,
+                    anchor.0,
+                    anchor.1,
+                    Instant::now() + std::time::Duration::from_secs(6),
+                ));
+                self.mark_dirty();
+            }
+            LspEffect::Definition(loc) => self.lsp_goto_location(loc),
+            LspEffect::References(locations) => self.lsp_show_references(locations),
+            LspEffect::Status(s) => {
+                self.status_msg = Some(s);
+                self.mark_dirty();
+            }
+        }
+    }
+
+    fn lsp_goto_location(&mut self, loc: waypad_core::lsp::LspLocation) {
+        let Some(path) = waypad_core::lsp::uri_to_path(&loc.uri) else {
+            self.status_msg = Some("LSP: definition is not a file".to_string());
+            return;
+        };
+        if !path.is_file() {
+            self.status_msg = Some(format!("LSP: no such file: {}", path.display()));
+            return;
+        }
+        self.open_path(&path);
+        let canon = std::fs::canonicalize(&path).ok();
+        for (pi, pane) in self.panes.iter().enumerate() {
+            for (ti, tab) in pane.tabs.iter().enumerate() {
+                let same = match (&tab.doc(&self.docs).path, &canon) {
+                    (Some(a), Some(b)) => std::fs::canonicalize(a).ok().as_ref() == Some(b),
+                    (Some(a), None) => a == &path,
+                    _ => false,
+                };
+                if same {
+                    self.active_pane = pi;
+                    self.panes[pi].active = ti;
+                    if let Some(doc) = self.tab_doc_mut(pi, ti) {
+                        let last = doc.len_lines().saturating_sub(1);
+                        let line = (loc.line as usize).min(last);
+                        let text = doc.buffer.line(line);
+                        let pos = waypad_core::lsp::lsp_to_pos(
+                            &text,
+                            loc.line.min(last as u32),
+                            loc.character,
+                        );
+                        doc.set_caret(pos, false);
+                    }
+                    self.pending_ensure = true;
+                    self.mark_dirty();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Show reference locations in the Find-in-Files results panel
+    /// (clicking a hit opens it via the existing OpenHit path; the
+    /// query word gives OpenHit its selection length).
+    fn lsp_show_references(&mut self, locations: Vec<waypad_core::lsp::LspLocation>) {
+        if locations.is_empty() {
+            self.status_msg = Some("No references found".to_string());
+            return;
+        }
+        // Word at the caret: the find field shows it, and OpenHit
+        // selects this many chars at each hit.
+        let word = self
+            .active_doc()
+            .map(|d| {
+                let (lo, hi) = d.buffer.word_span(d.caret);
+                d.buffer.slice(lo, hi)
+            })
+            .unwrap_or_default();
+        // Resolve lines/columns first (open buffers win over disk,
+        // so unsaved text is what gets shown and clicked). Line
+        // texts are cached per (path, line): references repeat files.
+        let mut resolved: Vec<waypad_core::Hit> = Vec::new();
+        let mut line_cache: Vec<((PathBuf, usize), Option<String>)> = Vec::new();
+        for loc in &locations {
+            let Some(path) = waypad_core::lsp::uri_to_path(&loc.uri) else {
+                continue;
+            };
+            let line_no = loc.line as usize;
+            let cached = line_cache
+                .iter()
+                .find(|((p, l), _)| *p == path && *l == line_no)
+                .map(|(_, t)| t.clone());
+            let text = match cached {
+                Some(t) => t,
+                None => {
+                    let canon = path.canonicalize().ok();
+                    let open = self.panes.iter().flat_map(|p| p.tabs.iter()).find_map(|t| {
+                        let d = t.doc(&self.docs);
+                        let same = match (d.path.as_deref(), &canon) {
+                            (Some(a), Some(b)) => {
+                                std::fs::canonicalize(a).ok().as_ref() == Some(b)
+                            }
+                            (Some(a), None) => a == path.as_path(),
+                            _ => false,
+                        };
+                        same.then(|| {
+                            d.buffer
+                                .line(line_no.min(d.len_lines().saturating_sub(1)))
+                                .into_owned()
+                        })
+                    });
+                    let text = open.or_else(|| file_line(&path, line_no));
+                    line_cache.push(((path.clone(), line_no), text.clone()));
+                    text
+                }
+            };
+            let (col, line_text) = match &text {
+                Some(t) => (waypad_core::lsp::utf16_to_char(t, loc.character), t.clone()),
+                // File unreadable (deleted since?): keep the raw
+                // UTF-16 column as a best-effort char column.
+                None => (loc.character as usize, String::new()),
+            };
+            resolved.push(waypad_core::Hit {
+                path,
+                line: line_no,
+                col,
+                text: line_text,
+            });
+        }
+        let mut hits = resolved;
+        hits.sort_by_key(|h| (h.path.clone(), h.line, h.col));
+        if hits.is_empty() {
+            self.status_msg = Some("No references found".to_string());
+            return;
+        }
+        self.find.query = word;
+        self.find.dir = hits
+            .first()
+            .and_then(|h| h.path.parent().map(|p| p.display().to_string()))
+            .unwrap_or_default();
+        self.find.hits = hits;
+        self.find.hits_scroll = 0.0;
+        self.find.open = true;
+        self.find.in_files = true;
+        self.find.replace = false;
+        self.ui.focus = None;
+        self.status_msg = Some(format!("{} reference(s)", self.find.hits.len()));
+        self.mark_dirty();
+    }
+
+    /// (uri, line, utf16 char) at the active caret, for requests.
+    fn lsp_caret_request(&self) -> Option<(String, u32, u32)> {
+        let doc = self.active_doc()?;
+        let uri = doc_uri(doc)?;
+        let line_text = doc.buffer.line(doc.caret.line);
+        let (line, character) = waypad_core::lsp::pos_to_lsp(&line_text, doc.caret);
+        Some((uri, line, character))
+    }
+
+    fn lsp_request_definition(&mut self) {
+        if !self.settings.lsp_enabled || std::env::var_os("WAYPAD_DISABLE_LSP").is_some() {
+            self.status_msg = Some("LSP is disabled (View menu)".to_string());
+            return;
+        }
+        match self.lsp_caret_request() {
+            Some((uri, line, character)) if self.lsp.request_definition(&uri, line, character) => {}
+            _ => {
+                self.status_msg = Some("No LSP server for this file".to_string());
+            }
+        }
+    }
+
+    fn lsp_request_references(&mut self) {
+        if !self.settings.lsp_enabled || std::env::var_os("WAYPAD_DISABLE_LSP").is_some() {
+            self.status_msg = Some("LSP is disabled (View menu)".to_string());
+            return;
+        }
+        match self.lsp_caret_request() {
+            Some((uri, line, character)) if self.lsp.request_references(&uri, line, character) => {}
+            _ => {
+                self.status_msg = Some("No LSP server for this file".to_string());
+            }
+        }
+    }
+
+    fn lsp_request_hover_at_caret(&mut self) {
+        if !self.settings.lsp_enabled || std::env::var_os("WAYPAD_DISABLE_LSP").is_some() {
+            self.status_msg = Some("LSP is disabled (View menu)".to_string());
+            return;
+        }
+        let anchor = self
+            .ui
+            .caret_rects
+            .first()
+            .map(|r| (r.x, r.y))
+            .unwrap_or((10.0, 10.0));
+        match self.lsp_caret_request() {
+            Some((uri, line, character))
+                if self.lsp.request_hover(&uri, line, character, anchor) => {}
+            _ => {
+                self.status_msg = Some("No LSP server for this file".to_string());
+            }
+        }
+    }
+
+    fn lsp_send_save(&mut self, path: &Path) {
+        let uri = waypad_core::lsp::path_to_uri(&abs_path(path));
+        self.lsp.send_did_save(&uri);
+    }
+
+    /// Mouse-dwell hover: while the pointer rests over the active
+    /// editor for ~700 ms, ask the server about the word under it
+    /// (once per position). Moving away dismisses the popup.
+    fn lsp_hover_dwell(&mut self, ui: &Ui) {
+        let (px, py) = ui.st.pointer;
+        if let Some((_, ax, ay, _)) = self.lsp_hover {
+            if (px - ax).abs() > 6.0 || (py - ay).abs() > 6.0 {
+                self.lsp_hover = None;
+            }
+        }
+        let eligible = self.settings.lsp_enabled
+            && self.dialog.is_none()
+            && self.ctx_menu.is_none()
+            && ui.st.open_menu.is_none()
+            && ui.st.focus.is_none()
+            && !self.left_down;
+        if !eligible {
+            self.lsp_dwell = None;
+            return;
+        }
+        let target: Option<(String, u32, u32)> = {
+            let Some(pane) = self.panes.get_mut(self.active_pane) else {
+                return;
+            };
+            if pane.tabs.is_empty() || !pane.editor_rect.contains(px, py) {
+                None
+            } else {
+                let style = EditorStyle {
+                    font_size: self.settings.font_size,
+                    tab_width: self.settings.tab_width,
+                    show_line_numbers: self.settings.show_line_numbers,
+                    word_wrap: self.settings.word_wrap,
+                    show_indent_guides: self.settings.show_indent_guides,
+                    show_whitespace: self.settings.show_whitespace,
+                };
+                let tab = &mut pane.tabs[pane.active];
+                let pos = editor::pos_at_point(
+                    ui,
+                    tab.doc(&self.docs),
+                    pane.editor_rect,
+                    tab.scroll,
+                    tab.scroll_x,
+                    &style,
+                    &mut tab.wrap,
+                    px,
+                    py,
+                );
+                let doc = tab.doc(&self.docs);
+                doc_uri(doc).map(|uri| {
+                    let line_text = doc.buffer.line(pos.line);
+                    let (line, character) = waypad_core::lsp::pos_to_lsp(&line_text, pos);
+                    (uri, line, character)
+                })
+            }
+        };
+        let Some((uri, line, character)) = target else {
+            self.lsp_dwell = None;
+            self.lsp_dwell_pos = None;
+            return;
+        };
+        match self.lsp_dwell {
+            Some((x, y, since)) if (px - x).abs() <= 2.0 && (py - y).abs() <= 2.0 => {
+                if since.elapsed() >= std::time::Duration::from_millis(700)
+                    && self.lsp_dwell_pos.as_ref().is_none_or(|(u, p)| {
+                        *u != uri || *p != Pos::new(line as usize, character as usize)
+                    })
+                {
+                    // Record by char pos approximation: the stored
+                    // key only needs to differ when the pointer moves
+                    // to a new word; utf16 char is close enough to
+                    // distinguish positions on one line (monotonic).
+                    if self.lsp.request_hover(&uri, line, character, (px, py)) {
+                        self.lsp_dwell_pos =
+                            Some((uri, Pos::new(line as usize, character as usize)));
+                    }
+                }
+            }
+            _ => {
+                self.lsp_dwell = Some((px, py, Instant::now()));
+                self.lsp_dwell_pos = None;
+            }
+        }
+    }
+
+    /// Event-loop tick work for language servers (called from
+    /// `App::tick`): drain the wake pipe, apply responses, sync.
+    pub fn lsp_tick(&mut self) {
+        self.lsp.drain_wake();
+        for effect in self.lsp.poll() {
+            self.lsp_apply(effect);
+        }
+        self.lsp_sync();
+        if let Some((_, _, _, until)) = &self.lsp_hover {
+            if Instant::now() >= *until {
+                self.lsp_hover = None;
+                self.mark_dirty();
+            }
+        }
     }
 
     // ---- actions ----
@@ -2855,6 +3341,19 @@ impl App {
                 self.settings.dark_theme = !self.settings.dark_theme;
                 self.session_dirty = true;
             }
+            Action::ToggleLsp => {
+                self.settings.lsp_enabled = !self.settings.lsp_enabled;
+                self.session_dirty = true;
+                if !self.settings.lsp_enabled {
+                    self.lsp.shutdown_all();
+                    self.lsp_hover = None;
+                    self.lsp_dwell_pos = None;
+                }
+                self.mark_dirty();
+            }
+            Action::GotoDefinition => self.lsp_request_definition(),
+            Action::ShowHover => self.lsp_request_hover_at_caret(),
+            Action::FindReferences => self.lsp_request_references(),
             Action::ZoomIn => {
                 self.settings.font_size = (self.settings.font_size + 1.0).min(32.0);
                 self.session_dirty = true;
@@ -3444,6 +3943,9 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        // Language servers are not persistence: shut them down even
+        // for ephemeral windows that skip the save below.
+        self.lsp.shutdown_all();
         if !self.persist_enabled {
             return;
         }
@@ -3809,6 +4311,7 @@ impl App {
                         find_matches,
                         &mut fcx,
                         &mut self.docs,
+                        &self.lsp,
                     );
                 }
             }
@@ -3881,11 +4384,20 @@ impl App {
                 self.find = find;
             }
 
+            // LSP hover dwell (may queue a hover request this frame).
+            self.lsp_hover_dwell(&ui);
+
             // ---- status bar ----
             draw_status_bar(&mut ui, self, Rect::new(0.0, h - STATUS_H, w, STATUS_H));
             // Tooltip above everything except menus/dialogs.
             if let Some((label, br)) = tab_hint.or(tool_hint) {
                 draw_tooltip(&mut ui, &label, br);
+            }
+            // LSP hover popup, above the tooltip layer.
+            if let Some((text, ax, ay, until)) = &self.lsp_hover {
+                if Instant::now() < *until {
+                    draw_lsp_hover(&mut ui, text, *ax, *ay, w, h);
+                }
             }
             if let Some(msg) = &self.status_msg {
                 let mw = ui.measure(msg, FontKind::Sans, 12.0);
@@ -4092,7 +4604,6 @@ impl App {
                         MenuItem::action("Close Window", "Ctrl+Shift+W"),
                         MenuItem::action("Open...", "Ctrl+O"),
                         MenuItem::action("Open Folder...", "Ctrl+K Ctrl+O"),
-                        MenuItem::action("Quick Open...", "Ctrl+P"),
                         MenuItem::sep(),
                         MenuItem::action("Save", "Ctrl+S"),
                         MenuItem::action("Save As...", "Ctrl+Shift+S"),
@@ -4142,11 +4653,6 @@ impl App {
                     MenuItem::action("Lowercase", ""),
                     MenuItem::sep(),
                     MenuItem::action("Toggle Comment", "Ctrl+/"),
-                    MenuItem::action("Go to Matching Bracket", "Ctrl+B"),
-                    MenuItem::sep(),
-                    MenuItem::action("Toggle Bookmark", "Ctrl+F2"),
-                    MenuItem::action("Next Bookmark", "F2"),
-                    MenuItem::action("Previous Bookmark", "Shift+F2"),
                     MenuItem::sep(),
                     MenuItem::action("Join Lines", "Ctrl+J"),
                     MenuItem::action("Remove Empty Lines", ""),
@@ -4172,7 +4678,25 @@ impl App {
                     MenuItem::action("Find...", "Ctrl+F"),
                     MenuItem::action("Replace...", "Ctrl+H"),
                     MenuItem::action("Replace All in All Documents", ""),
+                ],
+            },
+            // Navigation lives in its own menu (Sublime-style), kept
+            // out of Edit: quick open, LSP jumps, line/bracket and
+            // bookmark navigation.
+            MenuDef {
+                label: "Goto",
+                items: vec![
+                    MenuItem::action("Quick Open...", "Ctrl+P"),
+                    MenuItem::action("Go to Definition", "F12"),
+                    MenuItem::action("Find All References", "Shift+F12"),
+                    MenuItem::action("Show Hover", ""),
+                    MenuItem::sep(),
                     MenuItem::action("Go to Line...", "Ctrl+G"),
+                    MenuItem::action("Go to Matching Bracket", "Ctrl+B"),
+                    MenuItem::sep(),
+                    MenuItem::action("Toggle Bookmark", "Ctrl+F2"),
+                    MenuItem::action("Next Bookmark", "F2"),
+                    MenuItem::action("Previous Bookmark", "Shift+F2"),
                 ],
             },
             MenuDef {
@@ -4197,6 +4721,7 @@ impl App {
                             .collect(),
                     ),
                     MenuItem::check_sc("Dark Theme", "", self.settings.dark_theme),
+                    MenuItem::check_sc("LSP", "", self.settings.lsp_enabled),
                     MenuItem::sub("Language", {
                         let cur = self
                             .panes
@@ -4716,6 +5241,7 @@ fn tab_width(ui: &Ui, tab: &Tab, docs: &DocumentStore) -> f64 {
     (ui.measure(&tab_title(tab, docs), FontKind::Sans, 13.0) + 54.0).clamp(90.0, 220.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pane(
     ui: &mut Ui,
     pane: &mut Pane,
@@ -4724,6 +5250,7 @@ fn draw_pane(
     find_matches: &[(Pos, Pos)],
     fcx: &mut FrameCtx,
     docs: &mut DocumentStore,
+    lsp: &crate::lsp_client::LspHub,
 ) {
     let strip = pane.strip_rect;
     let editor_rect = pane.editor_rect;
@@ -5264,6 +5791,13 @@ fn draw_pane(
         } else {
             Some((lang, &mut tab.lex))
         };
+        let diags: &[waypad_core::lsp::Diagnostic] = if large {
+            &[]
+        } else {
+            doc_uri(docs.get(tab.doc_id).expect("tab document alive"))
+                .map(|u| lsp.diagnostics_for(&u))
+                .unwrap_or(&[])
+        };
         editor::draw(
             ui,
             docs.get(tab.doc_id).expect("tab document alive"),
@@ -5283,6 +5817,7 @@ fn draw_pane(
             &mut tab.width,
             large,
             &tab.bookmarks,
+            diags,
         );
     }
 }
@@ -5503,6 +6038,55 @@ impl App {
             }
         }
         TITLE_H
+    }
+}
+
+/// LSP hover popup: plain text lines in a panel near the pointer,
+/// clamped into the window (flipping above the anchor when needed).
+fn draw_lsp_hover(ui: &mut Ui, text: &str, ax: f64, ay: f64, win_w: f64, win_h: f64) {
+    let max_w = 480.0f64.min((win_w - 16.0).max(80.0));
+    let font = 12.0;
+    let line_h = 16.0;
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines().take(14) {
+        let mut line = raw.to_string();
+        while line.len() > 1 && ui.measure(&line, FontKind::Sans, font) > max_w - 16.0 {
+            line.pop();
+        }
+        if line.len() < raw.len() {
+            line.push('…');
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    let width = lines
+        .iter()
+        .map(|l| ui.measure(l, FontKind::Sans, font))
+        .fold(0.0f64, f64::max)
+        + 16.0;
+    let height = lines.len() as f64 * line_h + 12.0;
+    let x = (ax + 10.0).min((win_w - width - 4.0).max(4.0)).max(4.0);
+    let mut y = ay + 18.0;
+    if y + height > win_h - 4.0 && ay - height - 6.0 >= 4.0 {
+        y = ay - height - 6.0;
+    }
+    y = y.min((win_h - height - 4.0).max(4.0)).max(4.0);
+    let r = Rect::new(x, y, width, height);
+    ui.panel_shadow(r, 4.0);
+    ui.fill_rrect(r, 4.0, ui.st.palette.surface);
+    ui.stroke_rrect(r, 4.0, ui.st.palette.border, 1.0);
+    for (i, line) in lines.iter().enumerate() {
+        let row = Rect::new(r.x, r.y + 6.0 + i as f64 * line_h, r.w, line_h);
+        ui.text(
+            r.x + 8.0,
+            ui.line_top(row, font),
+            line,
+            FontKind::Sans,
+            font,
+            ui.st.palette.text,
+        );
     }
 }
 
@@ -6031,6 +6615,29 @@ fn draw_status_bar(ui: &mut Ui, app: &App, r: Rect) {
     if lang != crate::syntax::Lang::Plain {
         parts.push(lang.name().to_string());
     }
+    if let Some(uri) = doc_uri(doc) {
+        let diags = app.lsp.diagnostics_for(&uri);
+        let (mut errors, mut warnings) = (0usize, 0usize);
+        for d in diags {
+            match d.severity {
+                waypad_core::lsp::Severity::Error => errors += 1,
+                waypad_core::lsp::Severity::Warning => warnings += 1,
+                _ => {}
+            }
+        }
+        if errors > 0 || warnings > 0 {
+            let mut labels = Vec::new();
+            if errors > 0 {
+                labels.push(format!("{errors} err"));
+            }
+            if warnings > 0 {
+                labels.push(format!("{warnings} warn"));
+            }
+            parts.push(labels.join(", "));
+        } else if app.lsp.has_server_for(&uri) {
+            parts.push("LSP".to_string());
+        }
+    }
     if doc.cursor_count() > 1 {
         parts.push(format!("{} cursors", doc.cursor_count()));
     }
@@ -6077,7 +6684,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("File", "Close Window") => Action::CloseWindow,
         ("File", "Open...") => Action::Open,
         ("File", "Open Folder...") => Action::OpenFolder,
-        ("File", "Quick Open...") => Action::QuickOpen,
+        ("Goto", "Quick Open...") => Action::QuickOpen,
         ("File", "Save") => Action::Save,
         ("File", "Save As...") => Action::SaveAs,
         ("File", "Reload from Disk") => Action::Reload,
@@ -6103,10 +6710,14 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Uppercase") => Action::UpperCase,
         ("Edit", "Lowercase") => Action::LowerCase,
         ("Edit", "Toggle Comment") => Action::ToggleComment,
-        ("Edit", "Go to Matching Bracket") => Action::GotoBracket,
-        ("Edit", "Toggle Bookmark") => Action::ToggleBookmark,
-        ("Edit", "Next Bookmark") => Action::NextBookmark,
-        ("Edit", "Previous Bookmark") => Action::PrevBookmark,
+        ("Goto", "Go to Matching Bracket") => Action::GotoBracket,
+        ("Goto", "Go to Definition") => Action::GotoDefinition,
+        ("Goto", "Find All References") => Action::FindReferences,
+        ("Goto", "Show Hover") => Action::ShowHover,
+        ("View", "LSP") => Action::ToggleLsp,
+        ("Goto", "Toggle Bookmark") => Action::ToggleBookmark,
+        ("Goto", "Next Bookmark") => Action::NextBookmark,
+        ("Goto", "Previous Bookmark") => Action::PrevBookmark,
         ("Edit", "Join Lines") => Action::JoinLines,
         ("Edit", "Remove Empty Lines") => Action::RemoveEmptyLines,
         ("Edit", "Remove Duplicate Lines") => Action::RemoveDuplicateLines,
@@ -6128,7 +6739,7 @@ fn menu_action(path: &[String]) -> Option<Action> {
         ("Edit", "Find...") => Action::Find,
         ("Edit", "Replace...") => Action::Replace,
         ("Edit", "Replace All in All Documents") => Action::ReplaceAllDocs,
-        ("Edit", "Go to Line...") => Action::Goto,
+        ("Goto", "Go to Line...") => Action::Goto,
         ("View", "Split Right") => Action::SplitRow,
         ("View", "Split Down") => Action::SplitColumn,
         ("View", "Close Pane (merge)") => Action::ClosePane,
@@ -10921,7 +11532,7 @@ mod tests {
         let store = temp_store("quickopen");
         let mut app = App::new(store, false, true, &[]);
         app.sidebar = Some(Sidebar::new(dir.clone()));
-        let menu_path = vec!["File".to_string(), "Quick Open...".to_string()];
+        let menu_path = vec!["Goto".to_string(), "Quick Open...".to_string()];
         assert!(matches!(
             menu_action(&menu_path),
             Some(Action::QuickOpen)
@@ -11019,6 +11630,184 @@ mod tests {
         assert!(matches!(app.dialog, Some(Dialog::QuickOpen { .. })));
         app.exec_action(Action::QuickOpen);
         assert!(app.dialog.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- LSP (client effects applied to the app model) ----
+
+    fn lsp_fixture_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "waypad-{name}-{}-{:x}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn lsp_diagnostics_convert_utf16_ranges_to_chars() {
+        let store = temp_store("lsp-diag");
+        let dir = lsp_fixture_dir("lsp-diag");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, "ok\nxxBADyy\n").unwrap();
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&file);
+        let uri = doc_uri(app.active_doc().unwrap()).unwrap();
+        // Raw range in UTF-16 units over the ASCII "BAD" span.
+        app.lsp_apply(crate::lsp_client::LspEffect::Diagnostics {
+            uri: uri.clone(),
+            diagnostics: vec![waypad_core::lsp::LspDiagnostic {
+                start_line: 1,
+                start_char: 2,
+                end_line: 1,
+                end_char: 5,
+                severity: waypad_core::lsp::Severity::Error,
+                message: "bad".into(),
+                source: Some("fake".into()),
+            }],
+        });
+        let diags = app.lsp.diagnostics_for(&uri);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].start, Pos::new(1, 2));
+        assert_eq!(diags[0].end, Pos::new(1, 5));
+        assert_eq!(diags[0].message, "bad");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_definition_opens_target_and_moves_caret() {
+        let store = temp_store("lsp-def");
+        let dir = lsp_fixture_dir("lsp-def");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        std::fs::write(&a, "fn main() { target(); }\n").unwrap();
+        std::fs::write(&b, "fn target() {}\n").unwrap();
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&a);
+        app.lsp_apply(crate::lsp_client::LspEffect::Definition(
+            waypad_core::lsp::LspLocation {
+                uri: waypad_core::lsp::path_to_uri(&abs_path(&b)),
+                line: 0,
+                character: 3,
+            },
+        ));
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.path.as_deref(), Some(b.as_path()));
+        assert_eq!(doc.caret, Pos::new(0, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_references_fill_results_and_open_hit_selects() {
+        let store = temp_store("lsp-refs");
+        let dir = lsp_fixture_dir("lsp-refs");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        std::fs::write(&a, "fn target() {}\nfn main() { target(); }\n").unwrap();
+        // "target" starts at utf16 col 9 (the crab is a surrogate
+        // pair) = char col 8 on this line.
+        std::fs::write(&b, "let \u{1F980} = target;\n").unwrap();
+        let mut app = App::new(store, false, true, &[]);
+        app.open_path(&a);
+        app.active_doc_mut()
+            .unwrap()
+            .set_caret(Pos::new(0, 3), false);
+        let loc = |p: &Path, line: u32, character: u32| waypad_core::lsp::LspLocation {
+            uri: waypad_core::lsp::path_to_uri(&abs_path(p)),
+            line,
+            character,
+        };
+        app.lsp_apply(crate::lsp_client::LspEffect::References(vec![
+            loc(&b, 0, 9),
+            loc(&a, 1, 12),
+            loc(&a, 0, 3),
+        ]));
+        // Results panel shows, sorted, with char columns converted.
+        assert!(app.find.open && app.find.in_files);
+        assert_eq!(app.find.query, "target");
+        assert_eq!(app.find.hits.len(), 3);
+        assert_eq!(
+            app.find
+                .hits
+                .iter()
+                .map(|h| (h.path.file_name().unwrap().to_string_lossy().into_owned(), h.line, h.col))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a.rs".to_string(), 0, 3),
+                ("a.rs".to_string(), 1, 12),
+                ("b.rs".to_string(), 0, 8),
+            ]
+        );
+        // Clicking (OpenHit) the b.rs hit opens it and selects the word.
+        app.exec_action(Action::OpenHit(2));
+        let doc = app.active_doc().unwrap();
+        assert_eq!(doc.path.as_deref(), Some(b.as_path()));
+        assert_eq!(doc.selection_range(), Some((Pos::new(0, 8), Pos::new(0, 14))));
+        // Empty results only set a status note.
+        app.lsp_apply(crate::lsp_client::LspEffect::References(vec![]));
+        assert_eq!(app.status_msg.as_deref(), Some("No references found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_menu_mapping_and_toggle() {
+        let path = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        assert!(matches!(
+            menu_action(&path("Goto", "Go to Definition")),
+            Some(Action::GotoDefinition)
+        ));
+        assert!(matches!(
+            menu_action(&path("Goto", "Show Hover")),
+            Some(Action::ShowHover)
+        ));
+        assert!(matches!(
+            menu_action(&path("Goto", "Find All References")),
+            Some(Action::FindReferences)
+        ));
+        assert!(matches!(
+            menu_action(&path("View", "LSP")),
+            Some(Action::ToggleLsp)
+        ));
+        let store = temp_store("lsp-toggle");
+        let dir = lsp_fixture_dir("lsp-toggle");
+        let mut app = App::new(store, false, true, &[]);
+        assert!(app.settings.lsp_enabled);
+        app.exec_action(Action::ToggleLsp);
+        assert!(!app.settings.lsp_enabled);
+        app.exec_action(Action::ToggleLsp);
+        assert!(app.settings.lsp_enabled);
+        // Navigation moved out of Edit/File into the Goto menu.
+        let menus = app.build_menus();
+        let labels: Vec<&str> = menus.iter().map(|m| m.label).collect();
+        assert_eq!(labels, vec!["File", "Edit", "Goto", "View", "Tabs", "Encoding", "Help"]);
+        let item_labels = |menu: &str| -> Vec<String> {
+            menus
+                .iter()
+                .find(|m| m.label == menu)
+                .unwrap()
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    MenuItem::Action { label, .. } => Some(label.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let edit_items = item_labels("Edit");
+        assert!(!edit_items.iter().any(|l| l == "Go to Definition"));
+        assert!(!edit_items.iter().any(|l| l == "Go to Line..."));
+        let goto_items = item_labels("Goto");
+        for want in [
+            "Quick Open...",
+            "Go to Definition",
+            "Find All References",
+            "Go to Line...",
+            "Go to Matching Bracket",
+            "Toggle Bookmark",
+        ] {
+            assert!(goto_items.iter().any(|l| l == want), "Goto missing {want}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

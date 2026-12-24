@@ -6,6 +6,7 @@
 
 mod app;
 mod editor;
+mod lsp_client;
 mod session_mgmt;
 mod syntax;
 mod ui;
@@ -317,6 +318,16 @@ pub struct App {
     /// revision, query, match case, whole word).
     pub find_matches: Vec<(Pos, Pos)>,
     pub find_cache_key: Option<(String, u64, String, bool, bool)>,
+    /// LSP hub: external language servers for the open buffers
+    /// (diagnostics, hover, go-to-definition). Inert when every
+    /// buffer's language has no installed server.
+    pub lsp: crate::lsp_client::LspHub,
+    /// Hover popup on screen: (text, anchor x, anchor y, expiry).
+    pub lsp_hover: Option<(String, f64, f64, Instant)>,
+    /// Pointer dwell tracking for hover: (x, y, since).
+    pub lsp_dwell: Option<(f64, f64, Instant)>,
+    /// (uri, pos) the last hover request was made for.
+    pub lsp_dwell_pos: Option<(String, Pos)>,
 }
 
 // ---------------------------------------------------------------- timers
@@ -380,6 +391,9 @@ impl App {
         if self.backup_due || self.session_dirty {
             let elapsed = self.last_autosave.elapsed().as_millis() as i64;
             t = t.min((250 - elapsed).clamp(0, 250));
+        }
+        if let Some(d) = self.lsp.next_due() {
+            t = t.min(d.as_millis() as i64);
         }
         if t >= 1_000_000 {
             -1
@@ -454,6 +468,10 @@ impl App {
         {
             self.autosave();
         }
+        // Language servers: sync buffers, collect responses. The
+        // reader threads wake the loop through a pipe (see
+        // `dispatch_timed`), so this costs nothing while idle.
+        self.lsp_tick();
     }
 
     /// Mark the frame dirty for a full repaint.
@@ -672,7 +690,14 @@ impl App {
             self.applied_scale = self.scale;
         }
         surface.attach(Some(&buffer), 0, 0);
-        damage(&surface, self.scale.max(1) as u32, 0, 0, bw as i32, bh as i32);
+        damage(
+            &surface,
+            self.scale.max(1) as u32,
+            0,
+            0,
+            bw as i32,
+            bh as i32,
+        );
         surface.commit();
         self.pending_redraw = false;
         true
@@ -2145,13 +2170,26 @@ fn dispatch_timed(
     queue.flush().map_err(|e| e.to_string())?;
     if let Some(guard) = queue.prepare_read() {
         let fd = guard.connection_fd();
-        let mut pfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if r > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+        // The second fd is the LSP wake pipe: a language server's
+        // reader thread pokes it per message, so responses wake the
+        // loop immediately without periodic polling. It is drained
+        // in `App::tick` (via `lsp_tick`).
+        let wake_fd = state.lsp.wake_fd();
+        let mut pfds = [
+            libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if wake_fd.is_some() { 2 } else { 1 };
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if r > 0 && (pfds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
             match guard.read() {
                 Ok(_) => {}
                 Err(e) => {
@@ -2221,6 +2259,12 @@ fn main() {
             "--help" | "-h" => {
                 println!("Waypad {}", env!("CARGO_PKG_VERSION"));
                 println!("usage: waypad [--no-session] [--version] [files...]");
+                println!(
+                    "LSP: installed servers on PATH are used automatically \
+                     (rust-analyzer, clangd, gopls, pyright-langserver, \
+                     typescript-language-server); WAYPAD_DISABLE_LSP=1 disables, \
+                     WAYPAD_LSP_<LANG> overrides a command line."
+                );
                 return;
             }
             s if s.starts_with("--window=") => {

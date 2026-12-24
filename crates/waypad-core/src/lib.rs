@@ -14,6 +14,7 @@ pub mod document;
 pub mod filepicker;
 pub mod findfiles;
 pub mod largefile;
+pub mod lsp;
 pub mod multicursor;
 pub mod persist;
 pub mod piece_table;
@@ -30,6 +31,7 @@ pub use document::{
 };
 pub use findfiles::{find_in_files, Hit, SearchOptions};
 pub use largefile::{LargeFile, LineIndex, LineView, MappedFile, TranscodeKind, TranscodedSource};
+pub use lsp::{Diagnostic, LspDiagnostic, Severity};
 pub use multicursor::Cursor;
 pub use persist::{Paths, Store};
 pub use piece_table::{ByteSource, PieceLines, PieceTable};

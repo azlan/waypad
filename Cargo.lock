@@ -447,6 +447,7 @@ version = "0.5.0"
 dependencies = [
  "cairo-rs",
  "libc",
+ "serde_json",
  "wayland-backend",
  "wayland-client",
  "wayland-cursor",

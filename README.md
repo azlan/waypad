@@ -47,6 +47,18 @@ open buffer - including unsaved changes - survives a restart.
 - **Syntax highlighting** for Rust, C/C++, Python, JavaScript/
   TypeScript, JSON, Shell, TOML, Markdown, HTML/XML, CSS, SQL, YAML,
   Go and Java - with a per-tab language override.
+- **Language servers (LSP)**: installed servers on PATH are used
+  automatically - rust-analyzer, clangd, gopls, pyright-langserver/
+  pylsp, typescript-language-server, jdtls, lua-language-server -
+  for diagnostics (underlined spans, counts in the status bar),
+  hover (rest the pointer on a word, or Edit > Show Hover),
+  go-to-definition (F12), and find all references (Shift+F12,
+  results in the clickable panel above the find bar). Buffers
+  sync live as you type. Toggle with
+  View > LSP; `WAYPAD_DISABLE_LSP=1` disables entirely and
+  `WAYPAD_LSP_RUST` / `WAYPAD_LSP_GO` / ... override a command line.
+  With no server installed for a language, the editor behaves
+  exactly as before.
 - **Encodings and line endings**: UTF-8, UTF-16 LE/BE and ISO-8859-1,
   BOM preserved, LF/CRLF/CR preserved and convertible, mixed line
   endings detected and offered for conversion.
@@ -94,6 +106,7 @@ State lives in `~/.config/waypad/` (session) and
 | Ctrl++ / Ctrl+- / Ctrl+0 | zoom in / out / reset |
 | Ctrl+/ | toggle comment |
 | Ctrl+B / Shift+Ctrl+B | go to matching bracket / select between brackets |
+| F12 / Shift+F12 | go to definition / find all references (LSP) |
 | Ctrl+J | join lines |
 | Ctrl+D | add next occurrence |
 | Ctrl+Shift+D | duplicate line |
