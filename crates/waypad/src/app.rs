@@ -8386,6 +8386,41 @@ mod tests {
     /// Pixel check: each box's left edge must clear the previous
     /// label's measured width plus a gap.
     #[test]
+    fn editor_text_area_registers_ibeam_cursor() {
+        let store = temp_store("editorcursor");
+        let mut app = App::new(store, false, true, &[]);
+        app.active_doc_mut()
+            .unwrap()
+            .insert("hello world\nsecond line\n");
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 600).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 900.0, 600.0);
+        }
+        let er = app.panes[0].editor_rect;
+        let top_at = |x: f64, y: f64| {
+            app.ui
+                .cursor_rects
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(x, y))
+                .map(|(_, k)| *k)
+        };
+        // Text columns show the I-beam cursor, not the arrow.
+        assert_eq!(
+            top_at(er.x + 120.0, er.y + 30.0),
+            Some(crate::ui::CursorKind::Text),
+            "editor text area must use the I-beam cursor"
+        );
+        // The line-number/bookmark gutter stays non-text (arrow).
+        assert_ne!(
+            top_at(er.x + 4.0, er.y + 30.0),
+            Some(crate::ui::CursorKind::Text),
+            "gutter keeps the default arrow"
+        );
+    }
+
+    #[test]
     fn find_bar_controls_do_not_overlap() {
         let store = temp_store("findbar");
         let mut app = App::new(store, false, true, &[]);

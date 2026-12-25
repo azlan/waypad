@@ -43,7 +43,7 @@ use xkbcommon::xkb::{
 
 use app::{CtxMenu, Dialog, FindState, Pane, SplitterHit};
 use session_mgmt::client::{xdg_session_manager_v1, xdg_session_v1, xdg_toplevel_session_v1};
-use ui::UiState;
+use ui::{CursorKind, UiState};
 use waypad_core::{Paths, Pos, Store};
 
 // ---------------------------------------------------------------- SHM pool
@@ -1120,8 +1120,17 @@ impl App {
         force: bool,
     ) {
         let (x, y) = self.ui.pointer;
-        let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
-        let in_link = self.ui.click_rects.iter().any(|r| r.contains(x, y));
+        // Topmost (last pushed) cursor hit rect from the shared
+        // waygui registry: text fields/editor text area register
+        // Text, links register Pointer, dialogs/overlays register
+        // Default so they mask sidebar/splitter affordances beneath.
+        let cursor_at = self
+            .ui
+            .cursor_rects
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, k)| *k);
         // When we draw our own frame (CSD), the window edges are
         // resize affordances; they win over text/link shapes.
         let edge = if self.csd_active {
@@ -1137,10 +1146,16 @@ impl App {
         };
         let desired = if let Some(s) = edge {
             s
-        } else if in_text {
-            CursorShape::Text
-        } else if in_link {
-            CursorShape::Pointer
+        } else if let Some(kind) = cursor_at {
+            match kind {
+                CursorKind::Text => CursorShape::Text,
+                CursorKind::Pointer => CursorShape::Pointer,
+                CursorKind::EwResize => CursorShape::EwResize,
+                CursorKind::NsResize => CursorShape::NsResize,
+                CursorKind::NwseResize => CursorShape::NwseResize,
+                CursorKind::NeswResize => CursorShape::NeswResize,
+                _ => CursorShape::Arrow,
+            }
         } else if self.sidebar_edge_at(x, y) {
             CursorShape::EwResize
         } else if self.splitter_at(x, y).is_some() {

@@ -6,7 +6,7 @@
 use waypad_core::buffer::{byte_of, char_len};
 use waypad_core::{Document, Movement, Pos};
 
-use crate::ui::{FontKind, Rect, Ui};
+use crate::ui::{CursorKind, FontKind, Rect, Ui};
 
 #[derive(Clone, Debug)]
 pub struct EditorStyle {
@@ -81,6 +81,14 @@ pub fn metrics_for(ui: &Ui, line_count: usize, rect: Rect, style: &EditorStyle) 
         view_h: rect.h,
         tab_width: style.tab_width,
     }
+}
+
+/// Register the I-beam cursor over the editable text columns (the
+/// line-number gutter/bookmark margin keeps the default arrow).
+fn register_text_cursor(ui: &mut Ui, rect: Rect, m: &Metrics) {
+    let x = m.text_x;
+    let w = (rect.right() - x).max(0.0);
+    ui.set_cursor(Rect::new(x, rect.y, w, rect.h), CursorKind::Text);
 }
 
 /// Expand tabs to spaces using tab stops every `tab_width` columns.
@@ -877,6 +885,7 @@ pub fn draw(
 ) {
     use crate::ui::Rgb;
     let m = metrics(ui, doc, rect, style);
+    register_text_cursor(ui, rect, &m);
     let pal = ui.st.palette;
     let bg: Rgb = pal.field_bg;
     ui.fill(rect, bg);
@@ -1266,6 +1275,7 @@ pub fn draw_mapped(
     style: &EditorStyle,
 ) {
     let m = metrics_for(ui, view.line_count(), rect, style);
+    register_text_cursor(ui, rect, &m);
     let pal = ui.st.palette;
     ui.fill(rect, pal.field_bg);
     ui.fill(Rect::new(rect.x, rect.y, m.gutter_w, rect.h), pal.window);
