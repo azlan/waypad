@@ -351,3 +351,21 @@ progress logged per step) and expanded deterministic fuzzing. Fixed:
 - [x] Added regression tests for all of the above plus seeded
   `FrameParser` chunk fuzzing and expanded `fuzz_ops` seeds; full suite
   green (331 passed).
+
+## Round 4 (post-pull review + visual testing + fuzzing)
+
+Reviewed the pulled commits (`b6e2574` bounded shared-grace LSP
+shutdown, `943f7e6` adjustable sidebar font, `da05f4b` gutter text
+pad), plus headless-sway visual testing, keyboard fuzzing (seeds
+303, 404; 30 steps each) and `kill -9` restore. Fixed:
+
+- [x] `reap_briefly` and its unit test no longer claim that the event
+  loop reaps killed LSP children via `waitpid(-1)`: `tick` only reaps
+  this process's `--window` children, so a slow-to-die child is
+  bounded to one zombie reaped by init on exit.
+- [x] Verified visually: 2px gutter pad, sidebar font 8..24 via
+  `Ctrl+Alt+=/-/0` and View menu (header/row heights scale, editor
+  zoom stays independent), shared-grace shutdown of a hung LSP server
+  (window closed in ~0.3 s, no lingering server), 0 crashes/blank
+  frames/panics across both fuzz seeds, and exact settings/tab restore
+  after `kill -9`. Full suite green (334 passed).

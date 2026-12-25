@@ -153,10 +153,10 @@ fn auto_reply(msg: &Value) -> Value {
 /// Reap a killed child for at most a few milliseconds. Even
 /// SIGKILLed, a busy server can take ~100 ms to become waitable,
 /// and shutdown must not stall the close on that. Dropping the
-/// handle without a wait is safe: the dying child is reaped by
-/// init when we exit, or by the event loop's `waitpid(-1)` while
-/// running. Callers must only call this on a still-running child
-/// they just killed - never signal a pid of unknown state.
+/// handle after that is safe: if the child is still dying, init
+/// reaps it when the editor exits (bounded to one zombie per
+/// slow server). Callers must only call this on a still-running
+/// child they just killed - never signal a pid of unknown state.
 fn reap_briefly(child: &mut Child) {
     let deadline = Instant::now() + Duration::from_millis(10);
     loop {
@@ -1284,8 +1284,7 @@ while True:
         );
         // Shutdown may return before the killed child is reaped;
         // it must still be gone promptly (SIGKILL cannot be ignored).
-        // Reap it ourselves here: in the app the event loop's tick
-        // (`waitpid(-1)`) does this, a unit test has no tick.
+        // Reap it ourselves here so the test leaves no zombie behind.
         let proc_dir = format!("/proc/{pid}");
         let deadline = Instant::now() + Duration::from_secs(5);
         while std::path::Path::new(&proc_dir).exists() && Instant::now() < deadline {
