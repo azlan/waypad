@@ -7,10 +7,12 @@ changing code. Keep it in sync when architecture decisions change.
 
 **Waypad** is a fast and small text editor for Wayland, written in
 Rust with a hand-made GUI: raw Wayland protocol (SHM painting), no
-toolkit (no GTK/Qt/egui). The GUI widget toolkit is
-reused from the sibling project **hhd** (`../hhd`,
-`crates/hhd-wayland/src/ui.rs`, MIT) and vendored as
-`crates/waypad/src/ui.rs` with attribution.
+toolkit (no GTK/Qt/egui). The GUI widget toolkit is the shared
+**waygui** crate (sibling `../waypaint/crates/waygui`, MIT;
+originally hhd's `ui.rs`, evolved here) — `crates/waypad/src/ui.rs`
+is now a re-export shim over it, and hhd-wayland does the same, so
+all three programs share one implementation. A waypaint checkout
+must sit next to this repo for the path dependency to resolve.
 
 Top-priority feature: **persistent buffers**. Every open buffer
 (file-backed or untitled, clean or modified) survives a program
@@ -34,7 +36,8 @@ crates/waypad-core/   BACKEND, platform-agnostic, zero GUI deps
                       builders/parsers, known-server table + PATH
                       resolution (pure; no processes)
 crates/waypad/        FRONTEND (Linux/Wayland): raw Wayland
-  ui.rs               VENDORED from hhd: immediate-mode widget toolkit
+  ui.rs               re-export shim: the toolkit is the shared
+                        waygui crate (../waypaint/crates/waygui)
                       (buttons, fields, combos, menus, dialogs,
                       splitters, scroll regions)
   editor.rs           text editor view: rendering (gutter, text,
@@ -243,7 +246,7 @@ WAYLAND_DEBUG timestamps, and treat an exactly periodic gap (e.g.
 - [x] Stage 2: session model + persistence (backup/session files,
       orphan recovery) with unit tests
 - [x] Stage 3: Wayland plumbing (window, SHM double buffer, input,
-      clipboard) + vendored ui.rs
+      clipboard) + shared waygui widgets
 - [x] Stage 4: editor view (render, caret, selection, scrolling,
       typing, shortcuts)
 - [x] Stage 5: tabs, multipane splits, menus, find/replace, dialogs
