@@ -8,11 +8,12 @@ changing code. Keep it in sync when architecture decisions change.
 **Waypad** is a fast and small text editor for Wayland, written in
 Rust with a hand-made GUI: raw Wayland protocol (SHM painting), no
 toolkit (no GTK/Qt/egui). The GUI widget toolkit is the shared
-**waygui** crate (sibling `../waypaint/crates/waygui`, MIT;
+**waygui** crate (sibling repo `../waygui`, MIT;
 originally hhd's `ui.rs`, evolved here) — `crates/waypad/src/ui.rs`
 is now a re-export shim over it, and hhd-wayland does the same, so
-all three programs share one implementation. A waypaint checkout
-must sit next to this repo for the path dependency to resolve.
+all three programs share one implementation. Sibling checkouts
+(waypad/waypaint/hhd/waygui side by side) are required for the
+path dependency to resolve.
 
 Top-priority feature: **persistent buffers**. Every open buffer
 (file-backed or untitled, clean or modified) survives a program
@@ -37,7 +38,7 @@ crates/waypad-core/   BACKEND, platform-agnostic, zero GUI deps
                       resolution (pure; no processes)
 crates/waypad/        FRONTEND (Linux/Wayland): raw Wayland
   ui.rs               re-export shim: the toolkit is the shared
-                        waygui crate (../waypaint/crates/waygui)
+                        waygui crate (sibling repo ../waygui)
                       (buttons, fields, combos, menus, dialogs,
                       splitters, scroll regions)
   editor.rs           text editor view: rendering (gutter, text,
