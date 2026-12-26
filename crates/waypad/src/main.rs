@@ -2,7 +2,8 @@
 //!
 //! Frontend split: this file owns the Wayland connection and window
 //! plumbing, `app.rs` the editor model and drawing, `editor.rs` the
-//! text view, and `ui.rs` the vendored hhd widget toolkit.
+//! text view, and `ui.rs` a re-export shim over the shared
+//! `waygui` crate (sibling repo ../waygui).
 
 mod app;
 mod editor;
@@ -709,6 +710,15 @@ impl App {
         );
         surface.commit();
         self.pending_redraw = false;
+        // Layout may have changed under a stationary pointer (dialog
+        // opened/closed by keyboard): refresh the cursor shape from
+        // this frame's rects instead of waiting for motion.
+        if self.last_enter_serial != 0 {
+            if let (Some(ptr), Some(conn)) = (self.pointer_proxy.clone(), self.conn_stored.clone())
+            {
+                self.update_pointer_cursor(&ptr, &conn, qh, false);
+            }
+        }
         true
     }
 
@@ -1046,10 +1056,11 @@ impl App {
         let mut rd = unsafe { File::from_raw_fd(fds[0]) };
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
-        let mut idle = 0;
+        let mut eof = false;
         // Bounded wait: a clipboard owner that never writes must not
         // freeze the event loop for seconds. The request may still be
-        // queued, so flush on every idle poll.
+        // queued, so flush on every idle poll. Only an EOF-terminated
+        // transfer counts as complete (no truncated pastes).
         let deadline = Instant::now() + Duration::from_millis(500);
         for _ in 0..400 {
             if Instant::now() >= deadline {
@@ -1062,26 +1073,24 @@ impl App {
             };
             let r = unsafe { libc::poll(&mut pfd, 1, 10) };
             if r > 0 {
-                idle = 0;
                 match rd.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
                     Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(_) => break,
                 }
             } else {
-                // Give slow clipboard owners a few polls, then stop.
-                idle += 1;
-                if idle > 3 {
-                    break;
-                }
                 // The receive request may still be queued.
                 let _ = conn.flush();
             }
         }
-        if out.is_empty() {
-            None
-        } else {
+        if eof && !out.is_empty() {
             Some(String::from_utf8_lossy(&out).into_owned())
+        } else {
+            None
         }
     }
 
@@ -2151,7 +2160,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
 impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     fn event(
         state: &mut Self,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
         _: &(),
         _: &Connection,
@@ -2169,10 +2178,17 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
                 });
             }
             wl_data_source::Event::Cancelled => {
-                if let Some(old) = state.data_source.take() {
-                    old.destroy();
+                // A delayed Cancelled from a replaced source must not
+                // destroy the current clipboard source.
+                let is_current = state.data_source.as_ref().is_some_and(|cur| cur == source);
+                if is_current {
+                    if let Some(old) = state.data_source.take() {
+                        old.destroy();
+                    }
+                    state.own_clipboard = false;
+                } else {
+                    source.destroy();
                 }
-                state.own_clipboard = false;
             }
             _ => {}
         }

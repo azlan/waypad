@@ -20,7 +20,7 @@ use waypad_core::{
 };
 
 use crate::editor::{self, EditEffect, EditorStyle};
-use crate::ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Ui};
+use crate::ui::{CursorKind, FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Ui};
 use crate::App;
 
 pub const TAB_H: f64 = 30.0;
@@ -4505,7 +4505,11 @@ impl App {
                 };
                 ui.fill_rrect(grip, 1.0, ui.st.palette.border_strong);
                 if let Some((px, py)) = ui.st.press {
-                    if sp.rect.contains(px, py) && !ui.st.press_claimed && !ui.st.modal {
+                    if sp.rect.contains(px, py)
+                        && !ui.st.press_claimed
+                        && !ui.st.modal
+                        && !ui.st.blocked(px, py)
+                    {
                         ui.st.press_claimed = true;
                         self.dragging_split = Some(sp.path.clone());
                     }
@@ -4618,6 +4622,7 @@ impl App {
                 ui.st.wheel_x = wheel_saved.1;
                 ui.st.modal = false;
                 dialog_action = draw_dialog(&mut ui, dlg, w, h);
+                ui.dialog_end();
                 ui.st.modal = true;
             }
 
@@ -5714,7 +5719,7 @@ fn draw_pane(
                 &mut tab.wrap,
             ) {
                 if let Some((px, py)) = ui.st.press {
-                    if g.track.contains(px, py) && !ui.st.press_claimed {
+                    if g.track.contains(px, py) && !ui.st.press_claimed && !ui.st.blocked(px, py) {
                         ui.st.press_claimed = true;
                         if g.thumb.contains(px, py) {
                             *fcx.sb_drag = Some((pane_idx, i, false, py - g.thumb.y));
@@ -5763,7 +5768,7 @@ fn draw_pane(
                 &mut tab.width,
             ) {
                 if let Some((px, py)) = ui.st.press {
-                    if track.contains(px, py) && !ui.st.press_claimed {
+                    if track.contains(px, py) && !ui.st.press_claimed && !ui.st.blocked(px, py) {
                         ui.st.press_claimed = true;
                         if thumb.contains(px, py) {
                             *fcx.sb_drag = Some((pane_idx, i, true, px - thumb.x));
@@ -6677,6 +6682,7 @@ fn draw_ctx_menu(
     let item_h = 24.0;
     let r = ctx_menu_rect(m, w, h);
     ui.block_press(r);
+    ui.set_cursor(r, CursorKind::Default);
     ui.panel_shadow(r, 6.0);
     ui.fill_rrect(r, 6.0, ui.st.palette.surface);
     ui.stroke_rrect(r, 6.0, ui.st.palette.border, 1.0);
@@ -7245,6 +7251,9 @@ fn draw_file_picker(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         13.0,
         ui.st.palette.text,
     );
+    if *mode != FileMode::OpenFolder && ui.st.focus.is_none() {
+        ui.st.focus = Some("fp_name".to_string());
+    }
     let out = ui.text_field("fp_name", fr, name, true);
     // The picker returns before the generic dialog key drain, so
     // Escape must be handled here: the field reports it as Cancelled,
@@ -7325,6 +7334,7 @@ fn draw_quick_open(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         return DialogAction::None;
     };
     ui.block_press(win);
+    ui.set_cursor(win, CursorKind::Default);
     ui.fill_rgba(win, (0.0, 0.0, 0.0, 0.18));
     let dw = (win.w - 24.0).max(80.0).min(660.0);
     let dh = (win.h - 16.0).max(80.0).min(360.0);
@@ -7382,6 +7392,9 @@ fn draw_quick_open(ui: &mut Ui, dlg: &mut Dialog, win: Rect) -> DialogAction {
         }
     });
 
+    if ui.st.focus.is_none() {
+        ui.st.focus = Some("quickopen_q".to_string());
+    }
     let out = ui.text_field("quickopen_q", field, query, true);
     let mut fallback_escape = false;
     let mut fallback_submit = false;
@@ -7588,6 +7601,7 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
         return draw_quick_open(ui, dlg, win);
     }
     ui.fill_rgba(win, (0.0, 0.0, 0.0, 0.28));
+    ui.set_cursor(win, CursorKind::Default);
     let dw = 460.0f64.min(w - 40.0);
     let (dh, _title): (f64, String) = match dlg {
         Dialog::About => (170.0, "About Waypad".into()),
@@ -7672,6 +7686,9 @@ fn draw_dialog(ui: &mut Ui, dlg: &mut Dialog, w: f64, h: f64) -> DialogAction {
                 ui.st.palette.text,
             );
             let fr = Rect::new(r.x + 20.0, r.y + 42.0, dw - 40.0, 26.0);
+            if ui.st.focus.is_none() {
+                ui.st.focus = Some("goto_field".to_string());
+            }
             let out = ui.text_field("goto_field", fr, text, true);
             if out == FieldOutcome::Cancelled {
                 close = true;

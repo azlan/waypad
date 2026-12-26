@@ -1244,6 +1244,7 @@ pub fn draw(
             rgba(pal.border_strong, if hovered { 0.95 } else { 0.55 }),
         );
     }
+    ui.set_cursor(track, CursorKind::Default);
     // No horizontal scrollbar while wrapping: the wrapped view never
     // scrolls sideways, so the bar would be inert (and steal presses
     // over the text's bottom rows).
@@ -1253,6 +1254,7 @@ pub fn draw(
         hscrollbar(ui, doc, rect, scroll_x, style, width)
     };
     if let Some((track, thumb)) = hsb {
+        ui.set_cursor(track, CursorKind::Default);
         let hovered = ui.hovered(track);
         if hovered {
             ui.fill_rrect_rgba(track, 3.0, rgba(pal.border, 0.18));
@@ -1302,7 +1304,13 @@ pub fn draw_mapped(
         let clean: String = raw
             .trim_end_matches('\r')
             .chars()
-            .map(|c| if c.is_control() && c != '\t' { '\u{FFFD}' } else { c })
+            .map(|c| {
+                if c.is_control() && c != '\t' {
+                    '\u{FFFD}'
+                } else {
+                    c
+                }
+            })
             .collect();
         let text = expand_tabs(&clean, m.tab_width);
         ui.text(

@@ -11,8 +11,7 @@ toolkit (no GTK/Qt/egui). The GUI widget toolkit is the shared
 **waygui** crate (sibling repo `../waygui`, MIT;
 originally hhd's `ui.rs`, evolved here) — `crates/waypad/src/ui.rs`
 is now a re-export shim over it, and hhd-wayland does the same, so
-all three programs share one implementation. Sibling checkouts
-(waypad/waypaint/hhd/waygui side by side) are required for the
+all three programs share one implementation. Only the sibling `../waygui` checkout is required for the
 path dependency to resolve.
 
 Top-priority feature: **persistent buffers**. Every open buffer

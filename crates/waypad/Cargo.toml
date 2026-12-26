@@ -7,7 +7,7 @@ description = "Waypad text editor frontend (direct Wayland)"
 
 [dependencies]
 waypad-core.workspace = true
-# Shared widget toolkit (sibling waypaint checkout); was vendored
+# Shared widget toolkit (sibling waygui repo); was vendored
 # here as src/ui.rs.
 waygui = { path = "../../../waygui" }
 wayland-client = "0.31"
